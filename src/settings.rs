@@ -1,6 +1,9 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use ratatui::buffer::Buffer;
+use ratatui::style::{Color, Modifier, Style};
+
 use crate::config::{color_index, color_name, colors_mode, Config, PALETTE};
 use crate::term::{KEY_CHAR, KEY_DOWN, KEY_ENTER, KEY_LEFT, KEY_RIGHT, KEY_UP};
 
@@ -490,47 +493,48 @@ impl SettingsUi {
         self.clamp_sel(cfg);
     }
 
-    pub fn draw(&mut self, cfg: &Config, out: &mut Vec<u8>, cap: usize, rows: u32, pw: usize) {
+    pub fn draw(&mut self, cfg: &Config, buf: &mut Buffer, rows: u32, pw: usize) {
         if self.confirm_reset && now_ms() > self.confirm_deadline_ms {
             self.confirm_reset = false;
         }
         self.clamp_sel(cfg);
-        panel_row(out, cap, 1, pw, "sharkvis settings", None, None);
+        panel_row(buf, 1, pw, "sharkvis settings", None, None);
         let mut y = 6;
         for id in Self::visible_rows(cfg) {
             let val = format_value(cfg, id);
-            panel_row(
-                out,
-                cap,
-                y,
-                pw,
-                LABELS[id],
-                Some(&val),
-                if id == self.sel { Some("\x1b[7m") } else { None },
-            );
+            let row_style = if id == self.sel {
+                Some(Style::default().add_modifier(Modifier::REVERSED))
+            } else {
+                None
+            };
+            panel_row(buf, y, pw, LABELS[id], Some(&val), row_style);
             y += 1;
             if id == S_MODE {
-                append_esc(out, cap, format!("\x1b[0m\x1b[{};1H{}", y, "─".repeat(pw)).as_bytes());
+                fill_row(buf, y, pw, &"─".repeat(pw), Style::default());
                 y += 1;
             }
         }
         if self.confirm_reset {
-            panel_row(out, cap, y, pw, "Are you sure?", Some("press → again"), Some("\x1b[41m\x1b[97m"));
+            let style = Style::default().fg(Color::White).bg(Color::Red);
+            panel_row(buf, y, pw, "Are you sure?", Some("press → again"), Some(style));
         } else if self.sel == S_CHARSET {
-            panel_row(out, cap, y, pw, "edit bar symbols", Some("enter = nano"), None);
+            panel_row(buf, y, pw, "edit bar symbols", Some("enter = nano"), None);
         } else {
-            panel_row(
-                out,
-                cap,
-                y,
-                pw,
-                "reset to defaults",
-                Some("press →"),
-                if self.sel == S_RESET { Some("\x1b[7m") } else { None },
-            );
+            let row_style = if self.sel == S_RESET {
+                Some(Style::default().add_modifier(Modifier::REVERSED))
+            } else {
+                None
+            };
+            panel_row(buf, y, pw, "reset to defaults", Some("press →"), row_style);
         }
-        for yy in 1..=rows {
-            append_esc(out, cap, format!("\x1b[0m\x1b[{};{}H│", yy, pw).as_bytes());
+        let bx = pw.saturating_sub(1);
+        for yy in 1..=rows.min(buf.area.height as u32) {
+            if let (Ok(xx), Ok(yy0)) = (u16::try_from(bx), u16::try_from(yy - 1)) {
+                if let Some(cell) = buf.cell_mut((xx, yy0)) {
+                    cell.reset();
+                    cell.set_symbol("│");
+                }
+            }
         }
     }
 }
@@ -602,26 +606,30 @@ fn format_value(cfg: &Config, id: usize) -> String {
     }
 }
 
-fn append_esc(out: &mut Vec<u8>, cap: usize, bytes: &[u8]) {
-    if out.len() >= cap {
+fn fill_row(buf: &mut Buffer, y: u32, pw: usize, text: &str, style: Style) {
+    if y == 0 || y > buf.area.height as u32 || pw == 0 {
         return;
     }
-    let room = cap - out.len();
-    let take = bytes.len().min(room);
-    out.extend_from_slice(&bytes[..take]);
+    let yy = (y - 1) as u16;
+    let width = pw.min(buf.area.width as usize);
+    for x in 0..width {
+        let cell = &mut buf[(x as u16, yy)];
+        cell.reset();
+        cell.set_symbol(" ");
+        cell.set_style(style);
+    }
+    buf.set_stringn(0, yy, text, width, style);
 }
 
 fn panel_row(
-    out: &mut Vec<u8>,
-    cap: usize,
+    buf: &mut Buffer,
     y: u32,
     pw: usize,
     label: &str,
     val: Option<&str>,
-    style: Option<&str>,
+    style: Option<Style>,
 ) {
-    let mut text: Vec<u8>;
-    if let Some(v) = val {
+    let text = if let Some(v) = val {
         let mut lw = pw as i64 - 13;
         if lw < 4 {
             lw = 4;
@@ -629,44 +637,11 @@ fn panel_row(
         if lw > 16 {
             lw = 16;
         }
-        text = format!("  {:<lw$} {:<10}", label, v, lw = lw as usize).into_bytes();
-    while text.len() > 256 {
-        text.pop();
-    }
+        format!("  {:<lw$} {:<10}", label, v, lw = lw as usize)
     } else {
-        text = format!("  {}", label).into_bytes();
-    }
-    let len = text.len();
-
-    let mut emit = 0usize;
-    let mut vis = 0usize;
-    let mut p = 0usize;
-    while p < len && vis < pw {
-        let c = text[p];
-        let seq = if c < 0x80 {
-            1
-        } else if (c & 0xE0) == 0xC0 {
-            2
-        } else if (c & 0xF0) == 0xE0 {
-            3
-        } else {
-            4
-        };
-        if vis + 1 > pw {
-            break;
-        }
-        vis += 1;
-        emit += seq;
-        p += seq;
-    }
-
-    let header = format!("\x1b[0m\x1b[{};1H{}", y, style.unwrap_or(""));
-    append_esc(out, cap, header.as_bytes());
-    append_esc(out, cap, &text[..emit]);
-    for _ in vis..pw {
-        append_esc(out, cap, b" ");
-    }
-    append_esc(out, cap, b"\x1b[0m");
+        format!("  {}", label)
+    };
+    fill_row(buf, y, pw, &text, style.unwrap_or_default());
 }
 #[cfg(test)]
 mod tests {

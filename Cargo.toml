@@ -11,6 +11,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 serde_json = "1"
 rustfft = "6.4.1"
 unifont = "1.1.0"
+ratatui = "0.29"
 
 [profile.release]
 opt-level = 3

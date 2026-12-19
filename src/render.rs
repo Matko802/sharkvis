@@ -1,3 +1,6 @@
+use ratatui::buffer::Buffer;
+use ratatui::style::{Color, Modifier};
+
 use crate::config::DEFAULT_CHARS;
 
 #[derive(PartialEq, Clone, Copy)]
@@ -27,18 +30,9 @@ pub struct Renderer {
     pub grad_idx: Option<(String, String)>,
     pub mode: RenderMode,
     x_off: usize,
-    prev: Vec<u8>,
-    rowbuf: Vec<u8>,
-    db_x0: usize,
-    db_y0: usize,
-    db_x1: usize,
-    db_y1: usize,
-    row_col: Vec<Vec<u8>>,
+    row_col: Vec<Color>,
     grad_sig: (u32, u32, bool, usize, u32, Option<(String, String)>),
-    barstr: [Vec<u8>; 9],
-    spacestr: Vec<u8>,
-    barstr_bw: usize,
-    glyphs: Vec<Vec<u8>>,
+    glyphs: Vec<String>,
     wave_buf: Vec<f64>,
     wave_cap: usize,
     wave_pos: usize,
@@ -75,66 +69,56 @@ pub struct Renderer {
     spin_t0: Option<std::time::Instant>,
 }
 
-#[derive(Default)]
-struct ColorState {
-    active: bool,
-    col: Vec<u8>,
-}
-
-struct Out<'a> {
-    buf: &'a mut Vec<u8>,
-    cap: usize,
-}
-
-impl Out<'_> {
-    fn s(&mut self, bytes: &[u8]) {
-        let room = self.cap - self.buf.len();
-        if room > 0 {
-            let take = bytes.len().min(room);
-            self.buf.extend_from_slice(&bytes[..take]);
+fn put_cell(buf: &mut Buffer, x: usize, y: usize, symbol: &str, fg: Color, modifier: Modifier) {
+    if let (Ok(xx), Ok(yy)) = (u16::try_from(x), u16::try_from(y)) {
+        if let Some(cell) = buf.cell_mut((xx, yy)) {
+            cell.set_symbol(symbol);
+            cell.set_fg(fg);
+            cell.bg = Color::Reset;
+            cell.modifier = modifier;
         }
     }
-    fn u(&mut self, mut v: u32) {
-        let mut d = [0u8; 16];
-        let mut n = 0;
-        loop {
-            d[n] = b'0' + (v % 10) as u8;
-            v /= 10;
-            n += 1;
-            if v == 0 {
-                break;
-            }
-        }
-        let room = self.cap - self.buf.len();
-        let take = n.min(room);
-        let start = self.buf.len();
-        self.buf.resize(start + take, 0);
-        for k in 0..take {
-            self.buf[start + k] = d[n - 1 - k];
-        }
-    }
-}
-
-fn seek_cell(r: u32, c: u32, out: &mut Out) {
-    out.s(b"\x1b[");
-    out.u(r + 1);
-    out.s(b";");
-    out.u(c + 1);
-    out.s(b"H");
 }
 
 impl Renderer {
-    fn index_color(&self, lo: &str, hi: &str, t: f64) -> Vec<u8> {
-        if let Some(spec) = crate::palette::ramp_spec(lo, hi, t) {
-            return format!("\x1b[{}m", spec).into_bytes();
+    fn index_color(&self, lo: &str, hi: &str, t: f64) -> Color {
+        let spec = match crate::palette::ramp_spec(lo, hi, t) {
+            Some(s) => s,
+            None => {
+                let s = if t < 0.5 { lo } else { hi };
+                s.trim().to_string()
+            }
+        };
+        match crate::palette::spec_index(&spec) {
+            Some(idx) => match idx {
+                0 => Color::Black,
+                1 => Color::Red,
+                2 => Color::Green,
+                3 => Color::Yellow,
+                4 => Color::Blue,
+                5 => Color::Magenta,
+                6 => Color::Cyan,
+                7 => Color::Gray,
+                8 => Color::DarkGray,
+                9 => Color::LightRed,
+                10 => Color::LightGreen,
+                11 => Color::LightYellow,
+                12 => Color::LightBlue,
+                13 => Color::LightMagenta,
+                14 => Color::LightCyan,
+                15 => Color::White,
+                n => Color::Indexed(n),
+            },
+            None => match crate::config::color_to_rgb_any(&spec) {
+                Some((r, g, b)) => Color::Rgb(r as u8, g as u8, b as u8),
+                None => Color::Reset,
+            },
         }
-        let spec = if t < 0.5 { lo } else { hi };
-        format!("\x1b[{}m", spec).into_bytes()
     }
 
-    fn render_glyph(&self, gi: i32) -> &[u8] {
+    fn render_glyph(&self, gi: i32) -> &str {
         if gi <= 0 || self.glyphs.is_empty() {
-            return b" ";
+            return " ";
         }
         let n = self.glyphs.len() as i32;
         let mut idx = ((gi - 1) as f64 * (n - 1) as f64 / 7.0 + 0.5) as i32;
@@ -143,7 +127,7 @@ impl Renderer {
         } else if idx >= n {
             idx = n - 1;
         }
-        &self.glyphs[idx as usize]
+        self.glyphs[idx as usize].as_str()
     }
 
     pub fn set_glyphs(&mut self, src: Option<&[u8]>) {
@@ -171,15 +155,15 @@ impl Renderer {
                 p += 1;
                 i += 1;
             }
-            self.glyphs.push(dst);
+            self.glyphs
+                .push(String::from_utf8_lossy(&dst).into_owned());
         }
         if self.glyphs.is_empty() {
-            self.glyphs.push(vec![b' ']);
+            self.glyphs.push(" ".to_string());
         }
-        self.barstr_bw = 0;
     }
 
-    fn bar_color(&self, from_bottom: u32, rows: u32) -> Vec<u8> {
+    fn bar_color(&self, from_bottom: u32, rows: u32) -> Color {
         let mut frac = if rows > 1 {
             from_bottom as f64 / (rows - 1) as f64
         } else {
@@ -213,22 +197,12 @@ impl Renderer {
         if cb > 255 {
             cb = 255;
         }
-        let mut o = Vec::with_capacity(20);
         if self.color_256 {
             let idx = 16 + 36 * ((cr * 6) / 256) + 6 * ((cg * 6) / 256) + (cb * 6) / 256;
-            o.extend_from_slice(b"\x1b[38;5;");
-            o.extend_from_slice(idx.to_string().as_bytes());
-            o.push(b'm');
+            Color::Indexed(idx as u8)
         } else {
-            o.extend_from_slice(b"\x1b[38;2;");
-            o.extend_from_slice(cr.to_string().as_bytes());
-            o.push(b';');
-            o.extend_from_slice(cg.to_string().as_bytes());
-            o.push(b';');
-            o.extend_from_slice(cb.to_string().as_bytes());
-            o.push(b'm');
+            Color::Rgb(cr as u8, cg as u8, cb as u8)
         }
-        o
     }
 
     fn row_colors(&mut self) {
@@ -249,28 +223,16 @@ impl Renderer {
         }
     }
 
-    fn emit_color_state(st: &mut ColorState, pre: &[u8], out: &mut Out) {
-        if st.active && st.col.as_slice() == pre {
-            return;
-        }
-        out.s(pre);
-        st.col.clear();
-        st.col.extend_from_slice(pre);
-        st.active = true;
-    }
-
-    fn emit_cell(&mut self, y: usize, x: usize, gi: i32, st: &mut ColorState, out: &mut Out) {
-        let idx = y * self.cols + x;
-        if self.prev[idx] == gi as u8 {
-            return;
-        }
-        self.prev[idx] = gi as u8;
-        seek_cell(y as u32, x as u32, out);
-        if gi == 0 {
-            out.s(b" ");
-        } else {
-            Self::emit_color_state(st, &self.row_col[y], out);
-            out.s(self.render_glyph(gi));
+    fn clear_region(&self, buf: &mut Buffer, x_start: usize, region_w: usize) {
+        let x_end = (x_start + region_w).min(self.cols);
+        for y in 0..self.rows {
+            for x in x_start..x_end {
+                if let (Ok(xx), Ok(yy)) = (u16::try_from(x), u16::try_from(y)) {
+                    if let Some(cell) = buf.cell_mut((xx, yy)) {
+                        cell.reset();
+                    }
+                }
+            }
         }
     }
 
@@ -294,17 +256,8 @@ impl Renderer {
             grad_idx: None,
             mode: RenderMode::Bars,
             x_off: 0,
-            prev: vec![0xFF; rows * cols],
-            rowbuf: vec![0; cols],
-            db_x0: 0,
-            db_y0: 0,
-            db_x1: if cols > 0 { cols - 1 } else { 0 },
-            db_y1: if rows > 0 { rows - 1 } else { 0 },
-            row_col: vec![Vec::new(); rows],
+            row_col: vec![Color::Reset; rows],
             grad_sig: (0, 0, false, 0, 100, None),
-            barstr: Default::default(),
-            spacestr: Vec::new(),
-            barstr_bw: 0,
             glyphs: Vec::new(),
             wave_buf: Vec::new(),
             wave_cap: 0,
@@ -349,30 +302,13 @@ impl Renderer {
         self.rows = rows;
         self.cols = cols;
         self.num_bars = num_bars;
-        self.barstr_bw = 0;
-        self.prev = vec![0xFF; rows * cols];
         self.osc_glow = vec![0; rows * cols];
-        self.row_col = vec![Vec::new(); rows];
+        self.row_col = vec![Color::Reset; rows];
         self.grad_sig = (0, 0, false, 0, 100, None);
-        self.rowbuf = vec![0; cols];
-        self.db_x0 = 0;
-        self.db_y0 = 0;
-        self.db_x1 = if cols > 0 { cols - 1 } else { 0 };
-        self.db_y1 = if rows > 0 { rows - 1 } else { 0 };
     }
 
     pub fn set_offset(&mut self, x_off: usize) {
-        if self.x_off == x_off {
-            return;
-        }
         self.x_off = x_off;
-        self.prev = vec![0xFF; self.rows * self.cols];
-        self.osc_glow = vec![0; self.rows * self.cols];
-        self.rowbuf = vec![0; self.cols];
-        self.db_x0 = 0;
-        self.db_y0 = 0;
-        self.db_x1 = if self.cols > 0 { self.cols - 1 } else { 0 };
-        self.db_y1 = if self.rows > 0 { self.rows - 1 } else { 0 };
     }
 
     pub fn set_mode(&mut self, m: RenderMode) {
@@ -380,7 +316,6 @@ impl Renderer {
             return;
         }
         self.mode = m;
-        self.clear();
         if m == RenderMode::Oscilloscope {
             self.osc_glow.fill(0);
         }
@@ -392,7 +327,6 @@ impl Renderer {
         } else if name == "oscilloscope" || name == "lissajous" {
             RenderMode::Oscilloscope
         } else if name == "lyrics" || name == "text" {
-
             RenderMode::Lyrics
         } else {
             RenderMode::Bars
@@ -407,7 +341,6 @@ impl Renderer {
             self.text = v;
             self.text_dim.clear();
             self.text_hi.clear();
-            self.clear();
         }
     }
 
@@ -458,7 +391,6 @@ impl Renderer {
             self.text_dim = dim;
             self.text_hi = hi;
             self.focus = focus;
-            self.clear();
         }
     }
 
@@ -537,13 +469,7 @@ impl Renderer {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.prev.fill(0xFF);
-        self.db_x0 = 0;
-        self.db_y0 = 0;
-        self.db_x1 = if self.cols > 0 { self.cols - 1 } else { 0 };
-        self.db_y1 = if self.rows > 0 { self.rows - 1 } else { 0 };
-    }
+    pub fn clear(&mut self) {}
 
     fn block_glyph(c: char) -> [u8; 7] {
         match c.to_ascii_uppercase() {
@@ -926,12 +852,13 @@ impl Renderer {
         (elapsed_ms / 120 % 8) as usize
     }
 
-    fn draw_spinner(&mut self, x_start: usize, region_w: usize, out: &mut Out) {
+    fn draw_spinner(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
         let rows = self.rows;
         let cols = self.cols;
         if rows == 0 || region_w == 0 {
             return;
         }
+        self.clear_region(buf, x_start, region_w);
         self.row_colors();
         const POS: [(usize, usize); 8] =
             [(0, 0), (1, 0), (2, 0), (2, 1), (2, 2), (1, 2), (0, 2), (0, 1)];
@@ -946,115 +873,53 @@ impl Renderer {
         let ox = x_start + region_w.saturating_sub(2 * px + bw) / 2;
         let oy = rows.saturating_sub(2 * py + bh) / 2;
         let x_end = (x_start + region_w).min(cols);
-        let full = self.render_glyph(8).to_vec();
-        let mut boxes: Vec<(usize, usize)> = Vec::new();
+        let full = self.render_glyph(8).to_string();
         for (i, &(gc, gr)) in POS.iter().enumerate() {
             let on = i == active;
-            let marker = if on { 79 } else { 66 };
+            let modifier = if on { Modifier::empty() } else { Modifier::DIM };
             let bx = ox + gc * px;
             let by = oy + gr * py;
-            boxes.push((bx, by));
-            let mut changed = false;
-            for dy in 0..bh {
-                for dx in 0..bw {
-                    let x = bx + dx;
-                    let y = by + dy;
-                    if x >= x_end || y >= rows {
-                        continue;
-                    }
-                    if self.prev[y * cols + x] != marker {
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                continue;
-            }
             for dy in 0..bh {
                 let y = by + dy;
                 if y >= rows {
                     break;
                 }
-                seek_cell(y as u32, bx as u32, out);
-                if !on {
-                    out.s(b"\x1b[2m");
-                }
-                out.s(&self.row_col[y]);
                 for dx in 0..bw {
                     let x = bx + dx;
                     if x >= x_end {
                         break;
                     }
-                    self.prev[y * cols + x] = marker;
-                    out.s(&full);
-                }
-                if !on {
-                    out.s(b"\x1b[22m");
-                }
-            }
-        }
-        for y in 0..rows {
-            for x in x_start..x_end {
-                let mut in_box = false;
-                for &(bx, by) in boxes.iter() {
-                    if y >= by && y < by + bh && x >= bx && x < bx + bw {
-                        in_box = true;
-                        break;
-                    }
-                }
-                if in_box {
-                    continue;
-                }
-                let idx = y * cols + x;
-                if self.prev[idx] != 0 {
-                    seek_cell(y as u32, x as u32, out);
-                    out.s(b" ");
-                    self.prev[idx] = 0;
+                    put_cell(buf, x, y, &full, self.row_col[y], modifier);
                 }
             }
         }
     }
 
-    fn draw_lyrics_mode(&mut self, x_start: usize, region_w: usize, out: &mut Out) {
+    fn draw_lyrics_mode(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
         if self.loading {
-            self.draw_spinner(x_start, region_w, out);
+            self.draw_spinner(x_start, region_w, buf);
         } else {
             self.spin_t0 = None;
             if self.text_small {
-                self.draw_small_text(x_start, region_w, out);
+                self.draw_small_text(x_start, region_w, buf);
             } else {
-                self.draw_text(x_start, region_w, out);
+                self.draw_text(x_start, region_w, buf);
             }
         }
     }
 
-    fn clear_text_region(&mut self, x_start: usize, region_w: usize, out: &mut Out) {
-        let x_end = (x_start + region_w).min(self.cols);
-        for y in 0..self.rows {
-            for x in x_start..x_end {
-                let idx = y * self.cols + x;
-                if self.prev[idx] != 0 {
-                    seek_cell(y as u32, x as u32, out);
-                    out.s(b" ");
-                    self.prev[idx] = 0;
-                }
-            }
-        }
-    }
-
-    fn draw_small_text(&mut self, x_start: usize, region_w: usize, out: &mut Out) {
+    fn draw_small_text(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
         let rows = self.rows;
         let cols = self.cols;
         if rows == 0 || region_w == 0 {
             return;
         }
+        self.clear_region(buf, x_start, region_w);
         let text = self.text.clone();
         if text.is_empty() {
-            self.clear_text_region(x_start, region_w, out);
             return;
         }
         self.row_colors();
-
         let hi = self.text_hi.clone();
         let mut paras: Vec<(usize, usize)> = Vec::new();
         let mut start = 0;
@@ -1095,7 +960,6 @@ impl Renderer {
         }
         let x_end = (x_start + region_w).min(cols);
         let top = rows.saturating_sub(spans.len()) / 2;
-        let mut boxes: Vec<(usize, usize, usize)> = Vec::new();
         let mut enc = [0u8; 4];
         for (li, &(s, e)) in spans.iter().enumerate() {
             let line = &text[s..e];
@@ -1109,107 +973,40 @@ impl Renderer {
             } else {
                 x_start + region_w.saturating_sub(cells) / 2
             };
-            boxes.push((x0, y, cells.min(x_end.saturating_sub(x0))));
-            let mut changed = false;
-            let mut cx = x0;
-            for (off, c) in line.iter().enumerate() {
-                let st = hi.get(s + off).copied().unwrap_or(0);
-                let m = 70 + st;
-                for _ in 0..Self::cell_width(*c) {
-                    if cx >= x_end {
-                        break;
-                    }
-                    if self.prev[y * cols + cx] != m {
-                        changed = true;
-                        break;
-                    }
-                    cx += 1;
-                }
-                if changed || cx >= x_end {
-                    break;
-                }
-            }
-            if !changed {
-                continue;
-            }
-            seek_cell(y as u32, x0 as u32, out);
-            let first = hi.get(s).copied().unwrap_or(0);
-            let mut dim_on = first == 1;
-            let mut bold_on = first == 2;
-            if dim_on {
-                out.s(b"\x1b[2m");
-            }
-            if bold_on {
-                out.s(b"\x1b[1m");
-            }
-            out.s(&self.row_col[y]);
             let mut cx = x0;
             for (off, c) in line.iter().enumerate() {
                 if cx >= x_end {
                     break;
                 }
+                let w = Self::cell_width(*c);
+                if cx + w > x_end {
+                    break;
+                }
                 let st = hi.get(s + off).copied().unwrap_or(0);
-                let m = 70 + st;
-                let want_dim = st == 1;
-                let want_bold = st == 2;
-                if want_dim != dim_on || want_bold != bold_on {
-                    if dim_on || bold_on {
-                        out.s(b"\x1b[22m");
-                    }
-                    if want_dim {
-                        out.s(b"\x1b[2m");
-                    }
-                    if want_bold {
-                        out.s(b"\x1b[1m");
-                    }
-                    dim_on = want_dim;
-                    bold_on = want_bold;
-                }
-                for _ in 0..Self::cell_width(*c) {
-                    if cx >= x_end {
-                        break;
-                    }
-                    self.prev[y * cols + cx] = m;
-                    cx += 1;
-                }
-                out.s(c.encode_utf8(&mut enc).as_bytes());
-            }
-            if dim_on || bold_on {
-                out.s(b"\x1b[22m");
-            }
-        }
-        for y in 0..rows {
-            for x in x_start..x_end {
-                let mut in_box = false;
-                for &(x0, y0, w) in boxes.iter() {
-                    if y == y0 && x >= x0 && x < x0 + w {
-                        in_box = true;
-                        break;
-                    }
-                }
-                if in_box {
-                    continue;
-                }
-                let idx = y * cols + x;
-                if self.prev[idx] != 0 {
-                    seek_cell(y as u32, x as u32, out);
-                    out.s(b" ");
-                    self.prev[idx] = 0;
-                }
+                let modifier = if st == 1 {
+                    Modifier::DIM
+                } else if st == 2 {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                };
+                let sym = c.encode_utf8(&mut enc);
+                put_cell(buf, cx, y, sym, self.row_col[y], modifier);
+                cx += w;
             }
         }
     }
 
-    fn draw_text(&mut self, x_start: usize, region_w: usize, out: &mut Out) {
+    fn draw_text(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
         let rows = self.rows;
         let cols = self.cols;
         if rows == 0 || region_w == 0 {
             return;
         }
+        self.clear_region(buf, x_start, region_w);
         let text = self.text.clone();
         let m = text.len();
         if m == 0 {
-            self.clear_text_region(x_start, region_w, out);
             return;
         }
         self.row_colors();
@@ -1229,9 +1026,8 @@ impl Renderer {
         }
         let top = rows.saturating_sub(total_h) / 2;
         let x_end = (x_start + region_w).min(cols);
-        let full = self.render_glyph(8).to_vec();
+        let full = self.render_glyph(8).to_string();
         let hi = self.text_hi.clone();
-        let mut boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
         let mut y0 = top;
         for line in lines.iter() {
             if line.is_empty() {
@@ -1257,12 +1053,14 @@ impl Renderer {
             for (k, &ci) in line.iter().enumerate() {
                 let (g, w, _) = &gs[k];
                 let box_w = if k + 1 < line.len() { (w + 1) * s } else { w * s };
-
                 let st = hi.get(ci).copied().unwrap_or(0);
-                let v = if st == 1 { 0.35 } else { 1.0 };
-                let marker = 64 + (v * 15.0 + 0.5) as u8 + if st == 2 { 1 } else { 0 };
-                boxes.push((x0, y0, box_w, lh));
-                let mut changed = false;
+                let modifier = if st == 1 {
+                    Modifier::DIM
+                } else if st == 2 {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                };
                 for gr in 0..lh {
                     for pr in 0..sy {
                         let y = y0 + gr * sy + pr;
@@ -1274,48 +1072,9 @@ impl Renderer {
                             if x >= x_end {
                                 break;
                             }
-                            let on = Self::glyph_on(g, px / s, gr, lh);
-                            let want = if on { marker } else { 0 };
-                            if self.prev[y * cols + x] != want {
-                                changed = true;
+                            if Self::glyph_on(g, px / s, gr, lh) {
+                                put_cell(buf, x, y, &full, self.row_col[y], modifier);
                             }
-                        }
-                    }
-                }
-                if !changed {
-                    x0 += box_w;
-                    continue;
-                }
-                for gr in 0..lh {
-                    for pr in 0..sy {
-                        let y = y0 + gr * sy + pr;
-                        if y >= rows {
-                            break;
-                        }
-                        seek_cell(y as u32, x0 as u32, out);
-                        if st == 1 {
-                            out.s(b"\x1b[2m");
-                        } else if st == 2 {
-                            out.s(b"\x1b[1m");
-                        }
-                        out.s(&self.row_col[y]);
-                        for px in 0..box_w {
-                            let x = x0 + px;
-                            if x >= x_end {
-                                break;
-                            }
-                            let on = Self::glyph_on(g, px / s, gr, lh);
-                            let want = if on { marker } else { 0 };
-                            let idx = y * cols + x;
-                            self.prev[idx] = want;
-                            if on {
-                                out.s(&full);
-                            } else {
-                                out.s(b" ");
-                            }
-                        }
-                        if st == 1 || st == 2 {
-                            out.s(b"\x1b[22m");
                         }
                     }
                 }
@@ -1323,45 +1082,6 @@ impl Renderer {
             }
             y0 += (lh + 1) * sy;
         }
-        for y in 0..rows {
-            for x in x_start..x_end {
-                let mut in_box = false;
-                for &(x0, y0, w, h) in boxes.iter() {
-                    if y >= y0 && y < y0 + h * sy && x >= x0 && x < x0 + w {
-                        in_box = true;
-                        break;
-                    }
-                }
-                if in_box {
-                    continue;
-                }
-                let idx = y * cols + x;
-                if self.prev[idx] != 0 {
-                    seek_cell(y as u32, x as u32, out);
-                    out.s(b" ");
-                    self.prev[idx] = 0;
-                }
-            }
-        }
-    }
-
-    fn build_barstrings(&mut self) {
-        let mut bw = if self.bar_width == 0 { 1 } else { self.bar_width };
-        if bw > 8 {
-            bw = 8;
-        }
-        if self.barstr_bw == bw {
-            return;
-        }
-        self.barstr_bw = bw;
-        for gi in 0..=8usize {
-            let mut s = Vec::with_capacity(bw * 3);
-            for _ in 0..bw {
-                s.extend_from_slice(self.render_glyph(gi as i32));
-            }
-            self.barstr[gi] = s;
-        }
-        self.spacestr = vec![b' '; bw];
     }
 
     fn draw_bars(
@@ -1372,13 +1092,15 @@ impl Renderer {
         per_ch_l: usize,
         x_start: usize,
         region_w: usize,
-        out: &mut Out,
+        buf: &mut Buffer,
     ) {
         let rows = self.rows;
         let cols = self.cols;
         if rows == 0 || region_w == 0 {
             return;
         }
+        self.clear_region(buf, x_start, region_w);
+        self.row_colors();
 
         let bw = if self.bar_width == 0 { 1 } else { self.bar_width };
         let mut step = bw + self.bar_spacing;
@@ -1393,15 +1115,9 @@ impl Renderer {
             region_end = cols;
         }
 
-        self.build_barstrings();
-
-        let mut st = ColorState::default();
-
         for y in 0..rows {
             let fb = rows - 1 - y;
-            let mut skip = 0usize;
-            let mut wrote = false;
-            let mut color_on = false;
+            let colr = self.row_col[y];
             for b in 0..nbars {
                 let col = x_start + lead + b * step;
                 if col >= region_end {
@@ -1436,162 +1152,27 @@ impl Renderer {
                 if gi > 8 {
                     gi = 8;
                 }
-
-                let idx = y * cols + col;
-                if self.prev[idx] == gi as u8 {
-                    skip += step;
-                    continue;
-                }
-                self.prev[idx] = gi as u8;
-                let mut wvis = region_end - col;
-                if wvis > bw {
-                    wvis = bw;
-                }
-                for w in 1..wvis {
-                    self.prev[idx + w] = gi as u8;
-                }
-
-                if !wrote {
-                    seek_cell(y as u32, col as u32, out);
-                    wrote = true;
-                } else if skip > 0 {
-                    out.s(b"\x1b[");
-                    out.u(skip as u32);
-                    out.s(b"C");
-                }
-                skip = 0;
-
                 if gi > 0 {
-                    if !color_on {
-                        Self::emit_color_state(&mut st, &self.row_col[y], out);
-                        color_on = true;
+                    let glyph = self.render_glyph(gi);
+                    let mut wvis = region_end - col;
+                    if wvis > bw {
+                        wvis = bw;
                     }
-                    if wvis == bw {
-                        out.s(&self.barstr[gi as usize]);
-                    } else {
-                        for _ in 0..wvis {
-                            out.s(self.render_glyph(gi));
-                        }
-                    }
-                } else {
-                    if wvis == bw {
-                        out.s(&self.spacestr);
-                    } else {
-                        for _ in 0..wvis {
-                            out.s(b" ");
-                        }
-                    }
-                }
-
-                if self.bar_spacing != 0 && b + 1 < nbars && col + step < region_end {
-                    if self.bar_spacing == 1 {
-                        out.s(b" ");
-                    } else {
-                        out.s(b"\x1b[");
-                        out.u(self.bar_spacing as u32);
-                        out.s(b"C");
+                    for w in 0..wvis {
+                        put_cell(buf, col + w, y, glyph, colr, Modifier::empty());
                     }
                 }
             }
         }
-
-        for col in 0..region_w {
-            let in_bar = if col >= lead {
-                let t = col - lead;
-                t / step < nbars && t % step < bw
-            } else {
-                false
-            };
-            if in_bar {
-                continue;
-            }
-            let abs_col = x_start + col;
-            for y in 0..rows {
-                let idx = y * cols + abs_col;
-                if self.prev[idx] == 0xFF {
-                    continue;
-                }
-                self.emit_cell(y, abs_col, 0, &mut st, out);
-            }
-        }
     }
 
-    fn glyph_for<'g>(glyphs: &'g [Vec<u8>], gi: i32) -> &'g [u8] {
-        if gi <= 0 || glyphs.is_empty() {
-            return b" ";
+    fn draw_wave(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
+        if self.rows < 3 || region_w == 0 {
+            return;
         }
-        let n = glyphs.len() as i32;
-        let mut idx = ((gi - 1) as f64 * (n - 1) as f64 / 7.0 + 0.5) as i32;
-        if idx < 0 {
-            idx = 0;
-        } else if idx >= n {
-            idx = n - 1;
-        }
-        &glyphs[idx as usize]
-    }
-
-    fn emit_row_raw(
-        prev: &mut [u8],
-        cols: usize,
-        row_col: &[u8],
-        glyphs: &[Vec<u8>],
-        y: usize,
-        x_start: usize,
-        region_w: usize,
-        tgt: &[u8],
-        st: &mut ColorState,
-        out: &mut Out,
-    ) {
-        let mut skip = 0usize;
-        let mut wrote = false;
-        let mut color_on = false;
-        for c in 0..region_w {
-            let gi = tgt[c];
-            let idx = y * cols + x_start + c;
-            if gi == prev[idx] {
-                skip += 1;
-                continue;
-            }
-            prev[idx] = gi;
-            if !wrote {
-                seek_cell(y as u32, (x_start + c) as u32, out);
-                wrote = true;
-            } else if skip > 0 {
-                out.s(b"\x1b[");
-                out.u(skip as u32);
-                out.s(b"C");
-            }
-            skip = 0;
-            if gi > 0 {
-                if !color_on {
-                    Self::emit_color_state(st, row_col, out);
-                    color_on = true;
-                }
-                out.s(Self::glyph_for(glyphs, gi as i32));
-            } else {
-                out.s(b" ");
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    fn emit_row(
-        &mut self,
-        y: usize,
-        x_start: usize,
-        region_w: usize,
-        tgt: &[u8],
-        st: &mut ColorState,
-        out: &mut Out,
-    ) {
-        let cols = self.cols;
-        let (prev, row_col, glyphs) =
-            (&mut self.prev, &self.row_col[y], &self.glyphs);
-        Self::emit_row_raw(prev, cols, row_col, glyphs, y, x_start, region_w, tgt, st, out);
-    }
-
-    fn draw_wave(&mut self, x_start: usize, region_w: usize, out: &mut Out) {
-        if self.wave_cap == 0 || self.rows < 3 || region_w == 0 {
+        self.clear_region(buf, x_start, region_w);
+        self.row_colors();
+        if self.wave_cap == 0 {
             return;
         }
         let ncol = region_w.min(4096);
@@ -1636,7 +1217,6 @@ impl Renderer {
         let mut pl: Option<i64> = None;
         let mut pr: Option<i64> = None;
         for c in 0..ncol {
-
             let p = c as f64 * span / denom;
             let i0 = (p.floor() as usize).min(look - 1);
             let i1 = (i0 + 1).min(look - 1);
@@ -1688,63 +1268,26 @@ impl Renderer {
             pr = Some(yr);
         }
 
-        let mut st = ColorState::default();
-        let mut cy0 = self.rows;
-        let mut cy1 = 0usize;
-        for c in 0..ncol {
-            if self.sc_hi[c] >= 0 && self.sc_lo[c] <= self.sc_hi[c] {
-                let l = self.sc_lo[c] as usize;
-                let h = self.sc_hi[c] as usize;
-                if l < cy0 {
-                    cy0 = l;
-                }
-                if h > cy1 {
-                    cy1 = h;
-                }
-            }
-            if self.sc_hi2[c] >= 0 && self.sc_lo2[c] <= self.sc_hi2[c] {
-                let l = self.sc_lo2[c] as usize;
-                let h = self.sc_hi2[c] as usize;
-                if l < cy0 {
-                    cy0 = l;
-                }
-                if h > cy1 {
-                    cy1 = h;
+        let glyph = self.render_glyph(8).to_string();
+        for y in 0..self.rows {
+            let yy = y as i64;
+            let colr = self.row_col[y];
+            for c in 0..ncol {
+                if (yy >= self.sc_lo[c] && yy <= self.sc_hi[c])
+                    || (yy >= self.sc_lo2[c] && yy <= self.sc_hi2[c])
+                {
+                    put_cell(buf, x_start + c, y, &glyph, colr, Modifier::empty());
                 }
             }
         }
-        let uy0 = cy0.min(self.db_y0);
-        let uy1 = cy1.max(self.db_y1);
-        if uy1 >= uy0 {
-            let cols = self.cols;
-            for y in uy0..=uy1 {
-                for c in 0..ncol {
-                    let yy = y as i64;
-                    self.rowbuf[c] = if (yy >= self.sc_lo[c] && yy <= self.sc_hi[c])
-                        || (yy >= self.sc_lo2[c] && yy <= self.sc_hi2[c])
-                    {
-                        8
-                    } else {
-                        0
-                    };
-                }
-
-                let (prev, rowbuf, row_col, glyphs) = (
-                    &mut self.prev,
-                    &self.rowbuf[..ncol],
-                    &self.row_col[y],
-                    &self.glyphs,
-                );
-                Self::emit_row_raw(prev, cols, row_col, glyphs, y, x_start, ncol, rowbuf, &mut st, out);
-            }
-        }
-        self.db_y0 = cy0;
-        self.db_y1 = cy1;
     }
 
     fn set_beam(&mut self, x: i64, y: i64) {
         if x >= 0 && y >= 0 && (x as usize) < self.cols && (y as usize) < self.rows {
-            self.osc_glow[y as usize * self.cols + x as usize] = 255;
+            let idx = y as usize * self.cols + x as usize;
+            if idx < self.osc_glow.len() {
+                self.osc_glow[idx] = 255;
+            }
         }
     }
 
@@ -1771,8 +1314,13 @@ impl Renderer {
         }
     }
 
-    fn draw_oscilloscope(&mut self, x_start: usize, region_w: usize, out: &mut Out) {
-        if self.osc_cap == 0 || self.rows < 3 || region_w < 4 {
+    fn draw_oscilloscope(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
+        if self.rows < 3 || region_w < 4 {
+            return;
+        }
+        self.clear_region(buf, x_start, region_w);
+        self.row_colors();
+        if self.osc_cap == 0 {
             return;
         }
         let rows = self.rows;
@@ -1780,10 +1328,6 @@ impl Renderer {
 
         self.osc_glow.fill(0);
 
-        let mut cx0 = cols;
-        let mut cy0 = rows;
-        let mut cx1 = 0usize;
-        let mut cy1 = 0usize;
         let mut n = self.osc_filled;
         if n > self.osc_win {
             n = self.osc_win;
@@ -1830,64 +1374,36 @@ impl Renderer {
                 } else {
                     self.set_beam(xx, yy);
                 }
-                let uxx = xx as usize;
-                let uyy = yy as usize;
-                if uxx < cx0 {
-                    cx0 = uxx;
-                }
-                if uxx > cx1 {
-                    cx1 = uxx;
-                }
-                if uyy < cy0 {
-                    cy0 = uyy;
-                }
-                if uyy > cy1 {
-                    cy1 = uyy;
-                }
                 px = xx;
                 py = yy;
             }
         }
 
-        let mut st = ColorState::default();
-        let ux0 = cx0.min(self.db_x0);
-        let ux1 = cx1.max(self.db_x1);
-        let uy0 = cy0.min(self.db_y0);
-        let uy1 = cy1.max(self.db_y1);
-        if ux1 >= ux0 && uy1 >= uy0 {
-            let w = ux1 - ux0 + 1;
-            for y in uy0..=uy1 {
-                for x in ux0..=ux1 {
-                    self.rowbuf[x - ux0] = if self.osc_glow[y * cols + x] != 0 { 8 } else { 0 };
+        let x_end = (x_start + region_w).min(cols);
+        let glyph = self.render_glyph(8).to_string();
+        for y in 0..rows {
+            let colr = self.row_col[y];
+            for x in x_start..x_end {
+                let idx = y * cols + x;
+                if idx < self.osc_glow.len() && self.osc_glow[idx] != 0 {
+                    put_cell(buf, x, y, &glyph, colr, Modifier::empty());
                 }
-                let (prev, rowbuf, row_col, glyphs) = (
-                    &mut self.prev,
-                    &self.rowbuf[..w],
-                    &self.row_col[y],
-                    &self.glyphs,
-                );
-                Self::emit_row_raw(prev, cols, row_col, glyphs, y, ux0, w, rowbuf, &mut st, out);
             }
         }
-        self.db_x0 = cx0;
-        self.db_x1 = cx1;
-        self.db_y0 = cy0;
-        self.db_y1 = cy1;
     }
 
-    pub fn draw(&mut self, values: &[f64], out: &mut Vec<u8>, cap: usize) {
+    pub fn draw(&mut self, values: &[f64], buf: &mut Buffer) {
         let region = self.cols.saturating_sub(self.x_off);
         if region == 0 {
             return;
         }
         self.row_colors();
-        let mut o = Out { buf: out, cap };
         match self.mode {
-            RenderMode::Wave => self.draw_wave(self.x_off, region, &mut o),
-            RenderMode::Oscilloscope => self.draw_oscilloscope(self.x_off, region, &mut o),
-            RenderMode::Lyrics => self.draw_lyrics_mode(self.x_off, region, &mut o),
+            RenderMode::Wave => self.draw_wave(self.x_off, region, buf),
+            RenderMode::Oscilloscope => self.draw_oscilloscope(self.x_off, region, buf),
+            RenderMode::Lyrics => self.draw_lyrics_mode(self.x_off, region, buf),
             RenderMode::Bars => {
-                self.draw_bars(values, None, self.num_bars, self.num_bars, self.x_off, region, &mut o)
+                self.draw_bars(values, None, self.num_bars, self.num_bars, self.x_off, region, buf)
             }
         }
     }
@@ -1898,19 +1414,17 @@ impl Renderer {
         right: &[f64],
         per_ch_l: usize,
         _per_ch_r: usize,
-        out: &mut Vec<u8>,
-        cap: usize,
+        buf: &mut Buffer,
     ) {
         let region = self.cols.saturating_sub(self.x_off);
         if region == 0 {
             return;
         }
         self.row_colors();
-        let mut o = Out { buf: out, cap };
         match self.mode {
-            RenderMode::Wave => self.draw_wave(self.x_off, region, &mut o),
-            RenderMode::Oscilloscope => self.draw_oscilloscope(self.x_off, region, &mut o),
-            RenderMode::Lyrics => self.draw_lyrics_mode(self.x_off, region, &mut o),
+            RenderMode::Wave => self.draw_wave(self.x_off, region, buf),
+            RenderMode::Oscilloscope => self.draw_oscilloscope(self.x_off, region, buf),
+            RenderMode::Lyrics => self.draw_lyrics_mode(self.x_off, region, buf),
             RenderMode::Bars => self.draw_bars(
                 left,
                 Some(right),
@@ -1918,14 +1432,41 @@ impl Renderer {
                 per_ch_l,
                 self.x_off,
                 region,
-                &mut o,
+                buf,
             ),
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::{Color, Modifier};
+
+    fn blank(r: &Renderer) -> Buffer {
+        Buffer::empty(Rect::new(0, 0, r.cols as u16, r.rows as u16))
+    }
+
+    fn row_text(buf: &Buffer, y: usize) -> String {
+        (0..buf.area.width)
+            .map(|x| buf[(x, y as u16)].symbol())
+            .collect()
+    }
+
+    fn lit_colors(buf: &Buffer) -> Vec<Color> {
+        let mut out = Vec::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                if c.symbol() != " " {
+                    out.push(c.fg);
+                }
+            }
+        }
+        out
+    }
 
     #[test]
     fn block_font_shapes() {
@@ -1954,7 +1495,7 @@ mod tests {
     fn lyric_punctuation_folds_to_chunky() {
         for c in [
             '\u{2019}', '\u{2018}', '\u{201c}', '\u{201d}', '\u{2013}', '\u{2014}',
-            '\u{2026}', 'ß', ' ', '¡', '¿', '&', '"', '@',
+            '\u{2026}', 'ß', ' ', '¡', '¿', '&', '"', '@',
         ] {
             let (_, w, h) = Renderer::resolve_glyph(c);
             assert_eq!((w, h), (5, 7), "{:?} must stay chunky", c);
@@ -1969,7 +1510,7 @@ mod tests {
 
     #[test]
     fn truly_unknown_stays_blank_narrow() {
-        assert_eq!(Renderer::glyph_wh(' '), (5, 7));
+        assert_eq!(Renderer::glyph_wh(' '), (5, 7));
         match Renderer::resolve_glyph('􏿿') {
             (BigGlyph::Blank, _, _) => {}
             _ => panic!("unassigned codepoints must stay blank"),
@@ -1979,7 +1520,6 @@ mod tests {
     #[test]
     fn mode_parses_lyrics() {
         assert!(Renderer::mode_parse("lyrics") == RenderMode::Lyrics);
-
         assert!(Renderer::mode_parse("text") == RenderMode::Lyrics);
         assert!(Renderer::mode_parse("wave") == RenderMode::Wave);
         assert!(Renderer::mode_parse("nope") == RenderMode::Bars);
@@ -1999,11 +1539,15 @@ mod tests {
             l[i] = (2.0 * PI * 440.0 * i as f64 / 48000.0).sin() * 0.8;
         }
         r.feed(Some(&l), Some(&rr), n);
-        let mut out = Vec::new();
-        r.draw_wave(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        assert!(!out.is_empty(), "snapshot must emit cells");
-        let mut out = Vec::new();
-        r.draw_wave(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
+        let mut buf = blank(&r);
+        r.draw_wave(0, 80, &mut buf);
+        let glyph = r.render_glyph(8).to_string();
+        assert!(
+            buf.content.iter().any(|c| c.symbol() == glyph),
+            "snapshot must paint cells"
+        );
+        let mut buf2 = blank(&r);
+        r.draw_wave(0, 80, &mut buf2);
 
         let lo = *r.sc_lo.iter().min().unwrap();
         let hi = *r.sc_hi.iter().max().unwrap();
@@ -2038,22 +1582,25 @@ mod tests {
             l[i] = (2.0 * PI * 440.0 * i as f64 / 48000.0).sin() * 0.8;
         }
         r.feed(Some(&l), Some(&rr), n);
-        let mut out = Vec::new();
-        r.draw_wave(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        assert!(!out.is_empty());
+        let mut buf = blank(&r);
+        r.draw_wave(0, 80, &mut buf);
+        let glyph = r.render_glyph(8).to_string();
+        assert!(buf.content.iter().any(|c| c.symbol() == glyph));
         let loud: Vec<f64> = r.sm_l.clone();
         assert!(loud.iter().any(|&v| v.abs() > 0.01));
         let zeros = vec![0.0; n];
         r.feed(Some(&zeros), Some(&zeros), n);
         for _ in 0..12 {
-            let mut out = Vec::new();
-            r.draw_wave(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
+            let mut out = blank(&r);
+            r.draw_wave(0, 80, &mut out);
         }
         assert!(r.sm_l.iter().all(|&v| v.abs() < 0.01));
         assert!(r.sm_r.iter().all(|&v| v.abs() < 0.01));
-        let mut out = Vec::new();
-        r.draw_wave(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        assert!(out.is_empty(), "settled flat line must emit nothing");
+        let mut out1 = blank(&r);
+        r.draw_wave(0, 80, &mut out1);
+        let mut out2 = blank(&r);
+        r.draw_wave(0, 80, &mut out2);
+        assert_eq!(out1, out2, "settled flat line must produce unchanged frames");
     }
 
     #[test]
@@ -2062,29 +1609,45 @@ mod tests {
         r.set_text("AB");
         r.grad_lo = 0x000000;
         r.grad_hi = 0xffffff;
-        let mut out = Vec::new();
-        r.draw_text(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        let text = String::from_utf8_lossy(&out);
-        assert!(text.contains('█'), "lit letters must emit full blocks");
-        assert!(out.windows(2).any(|w| w == b"\x1b["));
+        let mut buf = blank(&r);
+        r.draw_text(0, 80, &mut buf);
+        let full = r.render_glyph(8).to_string();
+        let mut seen = false;
+        for y in 0..r.rows {
+            for x in 0..r.cols {
+                let c = &buf[(x as u16, y as u16)];
+                if c.symbol() == full {
+                    assert_eq!(c.fg, r.row_col[y]);
+                    seen = true;
+                }
+            }
+        }
+        assert!(seen, "lit letters must draw full blocks with row colors");
     }
 
     #[test]
     fn lyrics_ignore_audio_levels() {
-
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.set_text("AB");
         r.grad_lo = 0x000000;
         r.grad_hi = 0xffffff;
-        let mut out = Vec::new();
-        r.draw_text(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        let text = String::from_utf8_lossy(&out).into_owned();
-        let first = String::from_utf8_lossy(&r.row_col[8]).into_owned();
-        let last = String::from_utf8_lossy(&r.row_col[14]).into_owned();
-        assert!(text.contains(&first), "top row color, got {:?}", &text[..text.len().min(200)]);
-        assert!(text.contains(&last), "bottom row color, got {:?}", &text[..text.len().min(200)]);
-        assert!(!text.contains("19;19;19"), "no audio-driven dimming");
-        assert!(!text.contains("\x1b[2m"), "normal lyrics are not faint");
+        let mut buf = blank(&r);
+        r.draw_text(0, 80, &mut buf);
+        let lit = lit_colors(&buf);
+        assert!(
+            lit.contains(&r.row_col[8]),
+            "top row color, got {:?}",
+            &lit[..lit.len().min(20)]
+        );
+        assert!(
+            lit.contains(&r.row_col[14]),
+            "bottom row color, got {:?}",
+            &lit[..lit.len().min(20)]
+        );
+        assert!(
+            buf.content.iter().all(|c| !c.modifier.contains(Modifier::DIM)),
+            "normal lyrics are not faint"
+        );
     }
 
     #[test]
@@ -2093,14 +1656,18 @@ mod tests {
         r.set_text("A\nZY");
         r.grad_lo = 0x000000;
         r.grad_hi = 0xffffff;
-        let mut out = Vec::new();
-        r.draw_text(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        let text = String::from_utf8_lossy(&out).into_owned();
-        let top = String::from_utf8_lossy(&r.row_col[4]).into_owned();
-        let bottom = String::from_utf8_lossy(&r.row_col[18]).into_owned();
-        assert!(text.contains(&top), "first line uses the top row color, got {:?}", &text[..text.len().min(200)]);
-        assert!(text.contains(&bottom), "second line uses the bottom row color, got {:?}", &text[..text.len().min(200)]);
-        assert_ne!(top, bottom, "lines must not restart a horizontal gradient");
+        let mut buf = blank(&r);
+        r.draw_text(0, 80, &mut buf);
+        let lit = lit_colors(&buf);
+        assert!(
+            lit.contains(&r.row_col[4]),
+            "first line uses the top row color"
+        );
+        assert!(
+            lit.contains(&r.row_col[18]),
+            "second line uses the bottom row color"
+        );
+        assert_ne!(r.row_col[4], r.row_col[18], "lines must not restart a horizontal gradient");
     }
 
     #[test]
@@ -2108,11 +1675,11 @@ mod tests {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.grad_idx = Some(("34".to_string(), "36".to_string()));
         r.grad_amt = 2;
-        assert_eq!(r.bar_color(0, 8), b"\x1b[34m".to_vec());
-        assert_eq!(r.bar_color(7, 8), b"\x1b[36m".to_vec());
+        assert_eq!(r.bar_color(0, 8), Color::Blue);
+        assert_eq!(r.bar_color(7, 8), Color::Cyan);
         r.grad_idx = Some(("36".to_string(), "36".to_string()));
-        assert_eq!(r.bar_color(0, 8), b"\x1b[36m".to_vec());
-        assert_eq!(r.bar_color(7, 8), b"\x1b[36m".to_vec());
+        assert_eq!(r.bar_color(0, 8), Color::Cyan);
+        assert_eq!(r.bar_color(7, 8), Color::Cyan);
     }
 
     #[test]
@@ -2121,21 +1688,24 @@ mod tests {
         r.color_256 = true;
         r.grad_idx = Some(("38;5;32".to_string(), "38;5;221".to_string()));
         r.grad_amt = 2;
-        assert_eq!(r.bar_color(0, 8), b"\x1b[38;5;32m".to_vec());
-        assert_eq!(r.bar_color(7, 8), b"\x1b[38;5;221m".to_vec());
+        assert_eq!(r.bar_color(0, 8), Color::Indexed(32));
+        assert_eq!(r.bar_color(7, 8), Color::Indexed(221));
         r.grad_amt = 256;
-        assert_eq!(r.bar_color(0, 8), b"\x1b[38;5;32m".to_vec());
-        assert_eq!(r.bar_color(7, 8), b"\x1b[38;5;221m".to_vec());
-        let parse = |v: &[u8]| -> u8 {
-            let s = std::str::from_utf8(v).unwrap();
-            s.rsplit(';').next().unwrap().trim_end_matches('m').parse().unwrap()
+        assert_eq!(r.bar_color(0, 8), Color::Indexed(32));
+        assert_eq!(r.bar_color(7, 8), Color::Indexed(221));
+        let mid = match r.bar_color(3, 8) {
+            Color::Indexed(v) => v,
+            other => panic!("expected indexed color, got {:?}", other),
         };
-        let mid = parse(&r.bar_color(3, 8));
         assert_ne!(mid, 32);
         assert_ne!(mid, 221);
-        assert_ne!(mid, parse(&r.bar_color(6, 8)));
+        let mid2 = match r.bar_color(6, 8) {
+            Color::Indexed(v) => v,
+            other => panic!("expected indexed color, got {:?}", other),
+        };
+        assert_ne!(mid, mid2);
         r.grad_idx = Some(("38;5;105".to_string(), "38;5;105".to_string()));
-        assert_eq!(r.bar_color(0, 8), b"\x1b[38;5;105m".to_vec());
+        assert_eq!(r.bar_color(0, 8), Color::Indexed(105));
     }
 
     #[test]
@@ -2144,14 +1714,20 @@ mod tests {
         r.set_text("AB");
         r.grad_lo = 0x000000;
         r.grad_hi = 0xffffff;
-        let mut out = Vec::new();
-        r.draw_text(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        let text = String::from_utf8_lossy(&out).into_owned();
-        let top = String::from_utf8_lossy(&r.row_col[8]).into_owned();
-        let bottom = String::from_utf8_lossy(&r.row_col[14]).into_owned();
-        assert!(text.contains(&top), "fixed top row color, got {:?}", &text[..text.len().min(200)]);
-        assert!(text.contains(&bottom), "fixed bottom row color, got {:?}", &text[..text.len().min(200)]);
-        assert!(!text.contains("19;19;19"), "no audio-driven dimming");
+        let mut buf = blank(&r);
+        r.draw_text(0, 80, &mut buf);
+        let lit = lit_colors(&buf);
+        assert!(
+            lit.contains(&r.row_col[8]),
+            "fixed top row color, got {:?}",
+            &lit[..lit.len().min(20)]
+        );
+        assert!(
+            lit.contains(&r.row_col[14]),
+            "fixed bottom row color, got {:?}",
+            &lit[..lit.len().min(20)]
+        );
+        assert!(!buf.content.iter().any(|c| c.fg == Color::Rgb(19, 19, 19)));
     }
 
     #[test]
@@ -2163,14 +1739,23 @@ mod tests {
         r.grad_hi = 0xffffff;
         let left = vec![0.001; 64];
         let right = vec![0.001; 64];
-        let mut out = Vec::new();
-        r.draw_stereo(&left, &right, 4, 4, &mut out, 1 << 20);
-        let text = String::from_utf8_lossy(&out).into_owned();
-        let top = String::from_utf8_lossy(&r.row_col[8]).into_owned();
-        let bottom = String::from_utf8_lossy(&r.row_col[14]).into_owned();
-        assert!(text.contains(&top), "fixed top row color, got {:?}", &text[..text.len().min(200)]);
-        assert!(text.contains(&bottom), "fixed bottom row color, got {:?}", &text[..text.len().min(200)]);
-        assert!(!text.contains("19;19;19"), "no audio-driven dimming");
+        let mut buf = blank(&r);
+        r.draw_stereo(&left, &right, 4, 4, &mut buf);
+        let lit = lit_colors(&buf);
+        assert!(
+            lit.contains(&r.row_col[8]),
+            "fixed top row color, got {:?}",
+            &lit[..lit.len().min(20)]
+        );
+        assert!(
+            lit.contains(&r.row_col[14]),
+            "fixed bottom row color, got {:?}",
+            &lit[..lit.len().min(20)]
+        );
+        assert!(
+            buf.content.iter().all(|c| !c.modifier.contains(Modifier::DIM)),
+            "no audio-driven dimming"
+        );
     }
 
     #[test]
@@ -2178,12 +1763,20 @@ mod tests {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.set_text("Hi there");
         r.text_small = true;
-        let mut out = Vec::new();
-        r.draw_small_text(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        let text = String::from_utf8_lossy(&out).into_owned();
-        assert!(text.contains("Hi there"), "plain line must be emitted, got {:?}", &text[..text.len().min(120)]);
-        assert!(!text.contains('█'), "small mode must not use block glyphs");
-        assert!(text.contains("\x1b[12;37H"), "8-char line centers at col 37 row 12, got {:?}", &text[..text.len().min(120)]);
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        let row = row_text(&buf, 11);
+        assert_eq!(
+            row.find("Hi there"),
+            Some(36),
+            "8-char line centers at col 36 row 11, got {:?}",
+            row
+        );
+        let block = r.render_glyph(8).to_string();
+        assert!(
+            !buf.content.iter().any(|c| c.symbol() == block),
+            "small mode must not use block glyphs"
+        );
     }
 
     #[test]
@@ -2197,16 +1790,30 @@ mod tests {
             ("tomorrow".to_string(), false),
         ]);
         r.text_small = true;
-        let mut out = Vec::new();
-        r.draw_small_text(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        let text = String::from_utf8_lossy(&out).into_owned();
-        assert!(text.contains("yesterday") && text.contains("here") && text.contains("tomorrow"), "all three lines must show, got {:?}", &text[..text.len().min(160)]);
-        let top = String::from_utf8_lossy(&r.row_col[10]).into_owned();
-        let current = String::from_utf8_lossy(&r.row_col[11]).into_owned();
-        let bottom = String::from_utf8_lossy(&r.row_col[12]).into_owned();
-        assert!(text.contains(&format!("\x1b[2m{top}")), "context line is faint but keeps the row color");
-        assert!(text.contains(&format!("\x1b[2m{bottom}")), "context line is faint but keeps the row color");
-        assert!(text.contains(&current), "current line keeps full row color");
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        assert!(row_text(&buf, 10).contains("yesterday"));
+        assert!(row_text(&buf, 11).contains("here"));
+        assert!(row_text(&buf, 12).contains("tomorrow"));
+        for y in [10usize, 12] {
+            let mut seen = false;
+            for x in 0..r.cols {
+                let c = &buf[(x as u16, y as u16)];
+                if c.symbol() != " " {
+                    seen = true;
+                    assert_eq!(c.fg, r.row_col[y]);
+                    assert_eq!(c.modifier, Modifier::DIM, "context line is faint");
+                }
+            }
+            assert!(seen);
+        }
+        for x in 0..r.cols {
+            let c = &buf[(x as u16, 11u16)];
+            if c.symbol() != " " {
+                assert_eq!(c.fg, r.row_col[11]);
+                assert_eq!(c.modifier, Modifier::empty(), "current line keeps full style");
+            }
+        }
     }
 
     #[test]
@@ -2214,16 +1821,26 @@ mod tests {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.set_rich_rows(&[("one two three".to_string(), true, 4, 4, 7)]);
         r.text_small = true;
-        let mut out = Vec::new();
-        r.draw_small_text(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        let text = String::from_utf8_lossy(&out).into_owned();
-        assert!(text.contains("one "));
-        assert!(text.contains("two"));
-        assert!(text.contains(" three"));
-        assert!(text.contains("\x1b[1m"), "current word is bright, got {:?}", &text[..text.len().min(160)]);
-        assert!(text.contains("\x1b[2m"), "upcoming words are grey, got {:?}", &text[..text.len().min(160)]);
-        assert!(!text.contains("\x1b[4m"), "lyrics must not underline words");
-        assert!(!text.contains("\x1b[24m"), "lyrics must not reset underline");
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        let row = row_text(&buf, 11);
+        let x0 = row.find("one two three").expect("line must be visible");
+        assert!(row.contains("one ") && row.contains("two") && row.contains(" three"));
+        for i in 0..13usize {
+            let c = &buf[((x0 + i) as u16, 11u16)];
+            let want = if i < 4 {
+                Modifier::empty()
+            } else if i < 7 {
+                Modifier::BOLD
+            } else {
+                Modifier::DIM
+            };
+            assert_eq!(c.modifier, want, "word progress at {}", i);
+        }
+        assert!(
+            buf.content.iter().all(|c| !c.modifier.contains(Modifier::UNDERLINED)),
+            "lyrics must not underline words"
+        );
     }
 
     #[test]
@@ -2237,22 +1854,33 @@ mod tests {
             ("tomorrow".to_string(), false),
         ]);
         r.text_small = true;
-        let mut out = Vec::new();
-        r.draw_small_text(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        let text = String::from_utf8_lossy(&out).into_owned();
-        let top = String::from_utf8_lossy(&r.row_col[10]).into_owned();
-        let current = String::from_utf8_lossy(&r.row_col[11]).into_owned();
-        let bottom = String::from_utf8_lossy(&r.row_col[12]).into_owned();
-        assert_eq!(top, "\x1b[36m");
-        assert_eq!(current, "\x1b[36m");
-        assert_eq!(bottom, "\x1b[34m");
-        assert!(text.contains(&format!("\x1b[2m{top}")), "context line uses the top terminal color");
-        assert!(text.contains(&current), "current line uses the same rule as the visualizer");
-        assert!(text.contains(&format!("\x1b[2m{bottom}")), "context line uses the bottom terminal color");
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        assert_eq!(r.row_col[10], Color::Cyan);
+        assert_eq!(r.row_col[11], Color::Cyan);
+        assert_eq!(r.row_col[12], Color::Blue);
+        for y in [10usize, 12] {
+            let mut seen = false;
+            for x in 0..r.cols {
+                let c = &buf[(x as u16, y as u16)];
+                if c.symbol() != " " {
+                    seen = true;
+                    assert_eq!(c.fg, r.row_col[y]);
+                    assert_eq!(c.modifier, Modifier::DIM);
+                }
+            }
+            assert!(seen);
+        }
+        for x in 0..r.cols {
+            let c = &buf[(x as u16, 11u16)];
+            if c.symbol() != " " {
+                assert_eq!(c.fg, Color::Cyan);
+                assert_eq!(c.modifier, Modifier::empty());
+            }
+        }
         assert!(
-            !text.contains("\x1b[38;2;") && !text.contains("\x1b[38;5;"),
-            "lyrics must use the same two terminal colors as bars, got {:?}",
-            &text[..text.len().min(240)]
+            buf.content.iter().all(|c| !matches!(c.fg, Color::Rgb(_, _, _))),
+            "lyrics must use the same two terminal colors as bars"
         );
     }
 
@@ -2261,12 +1889,13 @@ mod tests {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.set_text("");
         r.text_small = true;
-        let mut out = Vec::new();
-        r.draw_small_text(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        assert!(!String::from_utf8_lossy(&out).contains('█'));
-        let mut out2 = Vec::new();
-        r.draw_small_text(0, 80, &mut Out { buf: &mut out2, cap: 1 << 20 });
-        assert!(out2.is_empty(), "clean region draws nothing");
+        let mut buf = blank(&r);
+        buf[(10, 5)].set_symbol("X");
+        r.draw_small_text(0, 80, &mut buf);
+        assert_eq!(buf, blank(&r));
+        let mut buf2 = blank(&r);
+        r.draw_small_text(0, 80, &mut buf2);
+        assert_eq!(buf2, blank(&r));
     }
 
     #[test]
@@ -2302,10 +1931,13 @@ mod tests {
     fn cjk_draws_lit_pixels() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.set_text("中文");
-        let mut out = Vec::new();
-        r.draw_text(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        let text = String::from_utf8_lossy(&out).into_owned();
-        assert!(text.contains('█'), "CJK fallback must light pixels");
+        let mut buf = blank(&r);
+        r.draw_text(0, 80, &mut buf);
+        let full = r.render_glyph(8).to_string();
+        assert!(
+            buf.content.iter().any(|c| c.symbol() == full),
+            "CJK fallback must light pixels"
+        );
     }
 
     #[test]
@@ -2329,31 +1961,38 @@ mod tests {
     fn spinner_ring_has_hollow_center() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.loading = true;
-        let mut out = Vec::new();
-        r.draw_lyrics_mode(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        let text = String::from_utf8_lossy(&out).into_owned();
-        assert!(text.contains('█'), "spinner must draw boxes");
-        assert_eq!(r.prev[8 * 80 + 32], 79, "first box active at t=0");
-        assert_eq!(r.prev[8 * 80 + 38], 66, "other boxes dim");
-        assert_eq!(r.prev[12 * 80 + 40], 0, "center square stays empty");
+        let mut buf = blank(&r);
+        r.draw_lyrics_mode(0, 80, &mut buf);
+        let full = r.render_glyph(8).to_string();
+        assert!(
+            buf.content.iter().any(|c| c.symbol() == full),
+            "spinner must draw boxes"
+        );
+        let first = &buf[(32, 8)];
+        assert_eq!(first.symbol(), full);
+        assert_eq!(first.modifier, Modifier::empty(), "first box active at t=0");
+        let second = &buf[(38, 8)];
+        assert_eq!(second.symbol(), full);
+        assert_eq!(second.modifier, Modifier::DIM, "other boxes dim");
+        assert_eq!(buf[(40, 12)].symbol(), " ", "center square stays empty");
     }
 
-        #[test]
+    #[test]
     fn text_empty_text_clears_region() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.set_text("");
-        let mut out = Vec::new();
-        r.draw_text(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        let text = String::from_utf8_lossy(&out).into_owned();
-        assert!(!text.contains('█'), "empty text must leave no lit pixels");
-        assert!(text.contains(' '), "empty text must wipe stale glyphs");
-        let mut out2 = Vec::new();
-        r.draw_text(0, 80, &mut Out { buf: &mut out2, cap: 1 << 20 });
-        assert!(out2.is_empty(), "clean region draws nothing");
+        let mut buf = blank(&r);
+        buf[(5, 5)].set_symbol("X");
+        r.draw_text(0, 80, &mut buf);
+        assert_eq!(buf, blank(&r));
+        let mut buf2 = blank(&r);
+        r.draw_text(0, 80, &mut buf2);
+        assert_eq!(buf2, blank(&r));
         r.text_small = true;
-        let mut out3 = Vec::new();
-        r.draw_small_text(0, 80, &mut Out { buf: &mut out3, cap: 1 << 20 });
-        assert!(out3.is_empty(), "clean region draws nothing in small mode");
+        let mut buf3 = blank(&r);
+        buf3[(3, 3)].set_symbol("X");
+        r.draw_small_text(0, 80, &mut buf3);
+        assert_eq!(buf3, blank(&r));
     }
 }
 
@@ -2472,6 +2111,8 @@ mod layout_tests {
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
 
     #[test]
     fn probe_stereo_ramps() {
@@ -2479,9 +2120,8 @@ mod probe_tests {
         r.set_text("AB");
         r.grad_lo = 0x000000;
         r.grad_hi = 0xffffff;
-        let mut out = Vec::new();
-        r.draw_text(0, 80, &mut Out { buf: &mut out, cap: 1 << 20 });
-        let text = String::from_utf8_lossy(&out).into_owned();
-        println!("RAMPS-OUT: {:?}", text);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        r.draw_text(0, 80, &mut buf);
+        println!("RAMPS-BUF: {:?}", buf);
     }
 }
