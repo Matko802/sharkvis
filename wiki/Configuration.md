@@ -88,12 +88,18 @@ panel save automatically when you close it.
   `custom` or `mpris` and back returns to the same jefetch pair. While
   this mode is active jefetch leaves its own logo in its normal theme
   colors, so only the sharkvis visualizer picks up the pair.
-- `mpris`: two vivid colors extracted from the playing track's album
-  cover (the active MPRIS player's `mpris:artUrl`, fetched to
-  `~/.cache/sharkvis/covers/`). Unreadable art is retried instead of
-  being remembered as missing. Without a cover — nothing playing, no
-  art URL, or a cover too plain to yield two distinct colors — it falls
-  back to the configured gradient. Switching to a track without art
+- `mpris`: gradient ends derived from the playing track's album cover
+  (the active MPRIS player's `mpris:artUrl`, fetched to
+  `~/.cache/sharkvis/covers/`). When `shark-colors` (sharkshell's
+  Material You color engine) is on `PATH`, sharkvis uses its automatic
+  scheme and takes `primary` / `primaryContainer` as the two ends, so
+  colored covers get a coherent Material tonal ramp and black & white
+  covers get a neutral gray ramp. Without it, sharkvis falls back to
+  built-in hue extraction, with the darkest and lightest cover shades as
+  a black & white ramp for colorless covers. Unreadable art is retried
+  instead of being remembered as missing. Without a usable cover —
+  nothing playing, no art URL, or an image that yields no colors — it
+  falls back to the configured gradient. Switching to a track without art
   drops back to the fallback colors, not the previous cover's.
 
 Gradient ends may also be palette indexes like `38;5;196`. Pairs of

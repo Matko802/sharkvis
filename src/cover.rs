@@ -1,6 +1,6 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -9,9 +9,16 @@ type Pair = (Rgb, Rgb);
 
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy)]
+enum Extract {
+    Pair(Pair),
+    Plain,
+    Failed,
+}
+
 pub struct CoverWorker {
     tx: Sender<(String, String)>,
-    rx: Receiver<(String, String, Option<Pair>)>,
+    rx: Receiver<(String, String, Extract)>,
     last: Option<Pair>,
     last_target: Option<(String, String)>,
     pending: Option<String>,
@@ -24,8 +31,8 @@ impl CoverWorker {
     pub fn new() -> CoverWorker {
         let (tx, job_rx): (Sender<(String, String)>, Receiver<(String, String)>) = mpsc::channel();
         let (res_tx, rx): (
-            Sender<(String, String, Option<Pair>)>,
-            Receiver<(String, String, Option<Pair>)>,
+            Sender<(String, String, Extract)>,
+            Receiver<(String, String, Extract)>,
         ) = mpsc::channel();
         std::thread::spawn(move || {
             for (key, url) in job_rx {
@@ -83,13 +90,24 @@ impl CoverWorker {
             if got != key || got_art != art {
                 continue;
             }
-            if pair.is_some() {
-                self.last = pair;
-                self.last_target = Some((got, got_art));
-                changed = true;
-                self.retry_at = None;
-            } else {
-                self.retry_at = Some(Instant::now() + RETRY_AFTER);
+            match pair {
+                Extract::Pair(pair) => {
+                    self.last = Some(pair);
+                    self.last_target = Some((got, got_art));
+                    changed = true;
+                    self.retry_at = None;
+                }
+                Extract::Plain => {
+                    if self.last.is_some() {
+                        self.last = None;
+                        changed = true;
+                    }
+                    self.last_target = Some((got, got_art));
+                    self.retry_at = None;
+                }
+                Extract::Failed => {
+                    self.retry_at = Some(Instant::now() + RETRY_AFTER);
+                }
             }
             self.pending = None;
             break;
@@ -221,16 +239,54 @@ fn resolve_art(url: &str) -> Option<PathBuf> {
     }
 }
 
-fn extract_art(url: &str) -> Option<Pair> {
-    let path = resolve_art(url)?;
-    let bytes = std::fs::read(&path).ok()?;
+fn shark_colors_pair(path: &Path) -> Option<Pair> {
+    let out = std::process::Command::new("shark-colors")
+        .arg(path)
+        .args(["--mode", "auto", "--variant", "auto"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let colours = json.get("colours")?;
+    let rgb = |key: &str| -> Option<Rgb> {
+        let hex = colours.get(key)?.as_str()?;
+        let (r, g, b) = crate::config::parse_hex_rgb(hex.as_bytes())?;
+        Some((r as u8, g as u8, b as u8))
+    };
+    let primary = rgb("primary")?;
+    let container = rgb("primaryContainer")?;
+    if rgb_dist(primary, container) < 40 * 40 {
+        return None;
+    }
+    Some(if lum(primary) <= lum(container) {
+        (primary, container)
+    } else {
+        (container, primary)
+    })
+}
+
+fn extract_art(url: &str) -> Extract {
+    let Some(path) = resolve_art(url) else {
+        return Extract::Failed;
+    };
+    if let Some(pair) = shark_colors_pair(&path) {
+        return Extract::Pair(pair);
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Extract::Failed;
+    };
     let img = match image::load_from_memory(&bytes) {
         Ok(img) => img,
         Err(_) => {
             if url.starts_with("http://") || url.starts_with("https://") {
                 let _ = std::fs::remove_file(&path);
             }
-            return None;
+            return Extract::Failed;
         }
     };
     let img = img.to_rgba8();
@@ -247,7 +303,10 @@ fn extract_art(url: &str) -> Option<Pair> {
         }
         y += step_y;
     }
-    pick_pair(&out)
+    match pick_pair(&out) {
+        Some(pair) => Extract::Pair(pair),
+        None => Extract::Plain,
+    }
 }
 
 fn rgb_to_hsv(c: Rgb) -> (f32, f32, f32) {
@@ -338,14 +397,18 @@ fn boost(c: Rgb) -> Rgb {
 
 fn pick_pair(px: &[[u8; 4]]) -> Option<(Rgb, Rgb)> {
     let mut hue_bins: [Option<(f32, f32, f32, u32)>; 24] = [None; 24];
+    let mut opaque = 0usize;
+    let mut vivid = 0usize;
     for pix in px {
         if pix[3] < 128 {
             continue;
         }
+        opaque += 1;
         let (h, s, v) = rgb_to_hsv((pix[0], pix[1], pix[2]));
         if s < 0.18 || v < 0.15 {
             continue;
         }
+        vivid += 1;
         let idx = ((h * 24.0) as usize).min(23);
         let slot = &mut hue_bins[idx];
         if let Some(slot) = slot {
@@ -356,6 +419,12 @@ fn pick_pair(px: &[[u8; 4]]) -> Option<(Rgb, Rgb)> {
         } else {
             *slot = Some((pix[0] as f32, pix[1] as f32, pix[2] as f32, 1));
         }
+    }
+    if opaque == 0 {
+        return None;
+    }
+    if vivid * 50 < opaque {
+        return gray_pair(px);
     }
 
     let mut clusters = Vec::new();
@@ -383,7 +452,7 @@ fn pick_pair(px: &[[u8; 4]]) -> Option<(Rgb, Rgb)> {
     });
     clusters.truncate(12);
     let Some(first) = clusters.first().copied() else {
-        return None;
+        return gray_pair(px);
     };
     if clusters.len() < 2 {
         return single_hue_pair(first.rgb);
@@ -429,6 +498,25 @@ fn single_hue_pair(c: Rgb) -> Option<Pair> {
     Some((lo, hi))
 }
 
+fn gray_pair(px: &[[u8; 4]]) -> Option<Pair> {
+    let mut lums: Vec<u8> = px
+        .iter()
+        .filter(|p| p[3] >= 128)
+        .map(|p| clamp8(lum((p[0], p[1], p[2]))))
+        .collect();
+    if lums.len() < 4 {
+        return None;
+    }
+    lums.sort_unstable();
+    let at = |t: f32| lums[((lums.len() - 1) as f32 * t).round() as usize];
+    let lo = at(0.01);
+    let hi = at(0.99);
+    if hi.saturating_sub(lo) < 24 {
+        return None;
+    }
+    Some(((lo, lo, lo), (hi, hi, hi)))
+}
+
 fn lum(c: Rgb) -> f32 {
     let (r, g, b) = (c.0 as f32, c.1 as f32, c.2 as f32);
     r * 0.299 + g * 0.587 + b * 0.114
@@ -468,6 +556,32 @@ mod tests {
     #[test]
     fn monochrome_cover_has_no_pair() {
         assert!(pick_pair(&[px((10, 10, 10)); 16]).is_none());
+    }
+
+    #[test]
+    fn black_and_white_cover_gets_a_gray_ramp() {
+        let mut pixels = vec![px((250, 250, 250)); 100];
+        pixels.push(px((12, 12, 12)));
+        pixels.push(px((12, 12, 12)));
+        let got = pick_pair(&pixels).expect("gray pair");
+        assert_eq!(got.0, (got.0 .0, got.0 .0, got.0 .0));
+        assert_eq!(got.1, (got.1 .0, got.1 .0, got.1 .0));
+        assert!(lum(got.0) < lum(got.1));
+        assert!(lum(got.1) - lum(got.0) > 100.0);
+    }
+
+    #[test]
+    fn gray_cover_with_faint_color_noise_stays_gray() {
+        let mut pixels = vec![px((240, 240, 240)); 200];
+        for i in 0..5 {
+            pixels.push(px((20, 20, 20)));
+            if i == 0 {
+                pixels.push(px((20, 60, 140)));
+            }
+        }
+        let got = pick_pair(&pixels).expect("gray pair");
+        assert_eq!(got.0, (got.0 .0, got.0 .0, got.0 .0));
+        assert_eq!(got.1, (got.1 .0, got.1 .0, got.1 .0));
     }
 
     #[test]
@@ -617,5 +731,84 @@ mod tests {
         assert!(w.pair().is_some());
         assert_ne!(w.pair(), old, "the new cover replaces the old pair");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn black_and_white_cover_replaces_the_old_pair() {
+        let dir =
+            std::env::temp_dir().join(format!("sharkvis-cover-gray-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, a: Rgb, b: Rgb| {
+            let path = dir.join(name);
+            let mut buf = image::RgbaImage::new(16, 16);
+            for y in 0..16 {
+                for x in 0..16 {
+                    let c = if x < 8 { a } else { b };
+                    buf.put_pixel(x, y, image::Rgba([c.0, c.1, c.2, 255]));
+                }
+            }
+            buf.save(&path).unwrap();
+            path
+        };
+        let color = make("color.png", (204, 0, 0), (0, 80, 204));
+        let gray = make("gray.png", (8, 8, 8), (248, 248, 248));
+
+        let mut w = CoverWorker::new();
+        w.set_target("color", color.to_str().unwrap());
+        let mut old = None;
+        for _ in 0..300 {
+            if w.poll() {
+                old = w.pair();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(old.is_some(), "the colored cover should load");
+
+        w.set_target("gray", gray.to_str().unwrap());
+        let mut got = None;
+        for _ in 0..300 {
+            w.poll();
+            if w.last_target == Some(("gray".to_string(), gray.to_string_lossy().into_owned())) {
+                got = w.pair();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let got = got.expect("the gray cover should replace the old pair");
+        assert_ne!(Some(got), old);
+        assert_eq!(got.0, (got.0 .0, got.0 .0, got.0 .0));
+        assert_eq!(got.1, (got.1 .0, got.1 .0, got.1 .0));
+        assert!(lum(got.0) < lum(got.1));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn plain_cover_clears_the_old_pair_and_stops_retrying() {
+        let (tx, _job_rx) = mpsc::channel();
+        let (res_tx, rx) = mpsc::channel();
+        let old = ((204, 0, 0), (0, 80, 204));
+        let mut w = CoverWorker {
+            tx,
+            rx,
+            last: Some(old),
+            last_target: Some(("old".to_string(), "/old.png".to_string())),
+            pending: Some("flat".to_string()),
+            key: Some("flat".to_string()),
+            art: Some("/flat.png".to_string()),
+            retry_at: None,
+        };
+        res_tx
+            .send((
+                "flat".to_string(),
+                "/flat.png".to_string(),
+                Extract::Plain,
+            ))
+            .unwrap();
+        assert!(w.poll());
+        assert!(w.pair().is_none());
+        assert!(w.retry_at.is_none());
+        w.set_target("flat", "/flat.png");
+        assert!(w.pending.is_none());
     }
 }
