@@ -1,5 +1,7 @@
 use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
+use ratatui::widgets::Widget;
 
 use crate::config::DEFAULT_CHARS;
 
@@ -1434,6 +1436,54 @@ impl Renderer {
                 region,
                 buf,
             ),
+        }
+    }
+}
+
+pub struct RendererWidget<'a> {
+    rnd: &'a mut Renderer,
+    left: &'a [f64],
+    right: Option<&'a [f64]>,
+    pcl: usize,
+    pcr: usize,
+}
+
+impl<'a> RendererWidget<'a> {
+    pub fn new(rnd: &'a mut Renderer, left: &'a [f64]) -> Self {
+        Self {
+            rnd,
+            left,
+            right: None,
+            pcl: 0,
+            pcr: 0,
+        }
+    }
+
+    pub fn stereo(
+        rnd: &'a mut Renderer,
+        left: &'a [f64],
+        right: &'a [f64],
+        pcl: usize,
+        pcr: usize,
+    ) -> Self {
+        Self {
+            rnd,
+            left,
+            right: Some(right),
+            pcl,
+            pcr,
+        }
+    }
+}
+
+impl Widget for RendererWidget<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        match self.right {
+            Some(right) => self.rnd.draw_stereo(self.left, right, self.pcl, self.pcr, buf),
+            None => self.rnd.draw(self.left, buf),
         }
     }
 }

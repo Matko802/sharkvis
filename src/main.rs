@@ -4,14 +4,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEventKind,
 };
 use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
-use ratatui::style::Style;
-use ratatui::Terminal;
+use ratatui::crossterm::terminal::size;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Paragraph, Widget};
+use ratatui::DefaultTerminal;
 
 mod audio;
 mod config;
@@ -37,13 +41,9 @@ use crate::cover::CoverWorker;
 use crate::dsp::Dsp;
 use crate::lyrics::{FetchOpts, LyricWorker};
 use crate::mpris::{Track, TrackWorker};
-use crate::render::{RenderMode, Renderer};
-use crate::settings::{SettingsUi, CH_AUDIO, CH_DSP, CH_EDITOR, CH_LAYOUT};
-use crate::term::{
-    term_cell_aspect, term_mouse_enter, term_mouse_leave, term_raw_enter, term_raw_restore,
-    term_winsize, KEY_BACKSPACE, KEY_CHAR, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_LEFT, KEY_NONE,
-    KEY_RIGHT, KEY_UP,
-};
+use crate::render::{RenderMode, Renderer, RendererWidget};
+use crate::settings::{SettingsUi, SettingsWidget, CH_AUDIO, CH_DSP, CH_EDITOR, CH_LAYOUT};
+use crate::term::term_cell_aspect;
 
 const VIS_EPS: f64 = 0.001;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -55,10 +55,12 @@ extern "C" fn on_signal(_sig: libc::c_int) {
 }
 
 extern "C" fn on_fatal(sig: libc::c_int) {
-    const RESTORE: &[u8] = b"\x1b[?25h\x1b[0m\x1b[?1000l\x1b[?1006l\x1b[?1049l";
+    const RESTORE: &[u8] = b"\x1b[?25h\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1006l\x1b[?1049l";
     unsafe {
         let _ = libc::write(1, RESTORE.as_ptr() as *const libc::c_void, RESTORE.len());
-        term_raw_restore(0);
+    }
+    let _ = ratatui::crossterm::terminal::disable_raw_mode();
+    unsafe {
         libc::_exit(128 + sig);
     }
 }
@@ -129,58 +131,33 @@ fn per_ch_right(bars: usize, channels: u32) -> usize {
     }
 }
 
-fn is_k(key: i32, cp: &[u8], ch: u8) -> bool {
-    if key == ch as i32 {
-        return true;
+fn key_char(key: &KeyEvent) -> Option<char> {
+    if key.kind == KeyEventKind::Release {
+        return None;
     }
-    if key == KEY_CHAR && cp.first() == Some(&ch) {
-        return true;
+    if key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::ALT) {
+        return None;
     }
-    false
-}
-
-fn map_key(ev: &KeyEvent, cp: &mut [u8; 8]) -> (i32, usize) {
-    if ev.kind == KeyEventKind::Release {
-        return (KEY_NONE, 0);
-    }
-    if ev.modifiers.contains(KeyModifiers::CONTROL) {
-        if let KeyCode::Char(c) = ev.code {
-            if c.is_ascii_alphabetic() {
-                let lower = c.to_ascii_lowercase() as u8;
-                return ((lower - b'a' + 1) as i32, 0);
-            }
-            if ('4'..='7').contains(&c) {
-                return ((c as u8 - b'4' + 0x1c) as i32, 0);
-            }
-            if c == ' ' {
-                return (0, 0);
-            }
-        }
-    }
-    match ev.code {
-        KeyCode::Char(c) => {
-            let mut buf = [0u8; 4];
-            let bytes = c.encode_utf8(&mut buf).as_bytes();
-            let n = bytes.len().min(8);
-            cp[..n].copy_from_slice(&bytes[..n]);
-            (KEY_CHAR, n)
-        }
-        KeyCode::Enter => (KEY_ENTER, 0),
-        KeyCode::Backspace => (KEY_BACKSPACE, 0),
-        KeyCode::Esc => (KEY_ESC, 0),
-        KeyCode::Up => (KEY_UP, 0),
-        KeyCode::Down => (KEY_DOWN, 0),
-        KeyCode::Left => (KEY_LEFT, 0),
-        KeyCode::Right => (KEY_RIGHT, 0),
-        KeyCode::Tab => (b'\t' as i32, 0),
-        _ => (KEY_NONE, 0),
+    match key.code {
+        KeyCode::Char(c) => Some(c),
+        _ => None,
     }
 }
 
-fn run_editor(path: &str, terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) {
+fn is_k(key: &KeyEvent, ch: char) -> bool {
+    matches!(key_char(key), Some(c) if c.eq_ignore_ascii_case(&ch))
+}
+
+fn is_ctrl_c(key: &KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+}
+
+fn run_editor(path: &str, terminal: &mut DefaultTerminal) {
     let _ = terminal.show_cursor();
-    let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
-    term_raw_restore(0);
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    ratatui::restore();
 
     let old_int = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
     let pid = unsafe { libc::fork() };
@@ -207,9 +184,67 @@ fn run_editor(path: &str, terminal: &mut Terminal<CrosstermBackend<std::io::Stdo
     }
     unsafe { libc::signal(libc::SIGINT, old_int) };
 
-    term_raw_enter(0);
-    let _ = execute!(std::io::stdout(), EnterAlternateScreen);
-    let _ = terminal.clear();
+    match ratatui::try_init() {
+        Ok(t) => {
+            *terminal = t;
+            let _ = terminal.hide_cursor();
+            let _ = terminal.clear();
+            let _ = execute!(std::io::stdout(), EnableMouseCapture);
+        }
+        Err(e) => {
+            eprintln!("sharkvis: could not reinitialize terminal: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+struct SearchBar<'a> {
+    text: &'a str,
+}
+
+impl Widget for SearchBar<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        Clear.render(area, buf);
+        let line = Line::from(vec![
+            Span::styled(
+                " search ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(self.text.to_string(), Style::default().fg(Color::White)),
+            Span::styled("▌", Style::default().fg(Color::Cyan)),
+        ]);
+        Paragraph::new(line)
+            .style(Style::default().bg(Color::Reset))
+            .render(area, buf);
+    }
+}
+
+fn settings_accent(rnd: &Renderer) -> (Color, Color) {
+    fn from_u32(v: u32) -> Color {
+        Color::Rgb(((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8)
+    }
+    fn from_spec(s: &str) -> Option<Color> {
+        if let Some(idx) = crate::palette::spec_index(s) {
+            let (r, g, b) = crate::palette::pal_index_rgb(idx);
+            return Some(Color::Rgb(r, g, b));
+        }
+        crate::config::color_to_rgb_any(s)
+            .map(|(r, g, b)| Color::Rgb(r as u8, g as u8, b as u8))
+    }
+    if let Some((lo, hi)) = rnd.grad_idx.as_ref() {
+        return (
+            from_spec(lo).unwrap_or(Color::Cyan),
+            from_spec(hi).unwrap_or(Color::Magenta),
+        );
+    }
+    (from_u32(rnd.grad_lo), from_u32(rnd.grad_hi))
 }
 
 fn distinct_pair(lo: (u8, u8, u8), hi: (u8, u8, u8)) -> ((u8, u8, u8), (u8, u8, u8)) {
@@ -612,12 +647,10 @@ fn main() {
         std::process::exit(crate::raw::run_raw(&cfg, bars, fps, mode));
     }
 
-    let mut rows = 24u32;
-    let mut cols = 80u32;
-    if !term_winsize(1, &mut rows, &mut cols) {
-        rows = 24;
-        cols = 80;
-    }
+    let (mut cols, mut rows) = match size() {
+        Ok((c, r)) if c > 0 && r > 0 => (c as u32, r as u32),
+        _ => (80, 24),
+    };
 
     let mut bars = bar_count_for(cols, &cfg);
     let per = [
@@ -656,12 +689,6 @@ fn main() {
     let mut audio = Audio::new(dsp[0].render_frame_size());
     audio.start(&cfg.source, cfg.sample_rate, cfg.channels);
 
-    if !term_raw_enter(0) {
-        eprintln!("sharkvis: not a terminal");
-        audio.stop();
-        return;
-    }
-
     set_handler(libc::SIGINT, on_signal);
     set_handler(libc::SIGTERM, on_signal);
     set_handler(libc::SIGHUP, on_signal);
@@ -671,16 +698,14 @@ fn main() {
     set_handler(libc::SIGFPE, on_fatal);
     set_handler(libc::SIGILL, on_fatal);
 
-    let mut terminal = match Terminal::new(CrosstermBackend::new(std::io::stdout())) {
+    let mut terminal = match ratatui::try_init() {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("sharkvis: could not initialize terminal: {}", e);
-            term_raw_restore(0);
+            eprintln!("sharkvis: not a terminal: {}", e);
             audio.stop();
             return;
         }
     };
-    let _ = execute!(std::io::stdout(), EnterAlternateScreen);
     let _ = terminal.clear();
     let _ = terminal.hide_cursor();
 
@@ -741,34 +766,28 @@ fn main() {
         let mut t_write_us: i64 = -1;
         let mut drew = false;
 
-        let mut cp = [0u8; 8];
-        let mut key = KEY_NONE;
-        let mut clen = 0usize;
-        let mut mouse_pos: Option<(u32, u32)> = None;
+        let mut key: Option<KeyEvent> = None;
+        let mut mouse_pos: Option<(u16, u16)> = None;
         let mut pending_resize: Option<(u32, u32)> = None;
         while event::poll(Duration::ZERO).unwrap_or(false) {
             match event::read() {
                 Ok(Event::Key(kev)) => {
-                    let (k, l) = map_key(&kev, &mut cp);
-                    if k != KEY_NONE {
-                        key = k;
-                        clen = l;
+                    if kev.kind != KeyEventKind::Release {
+                        key = Some(kev);
                         break;
                     }
                 }
                 Ok(Event::Mouse(mev)) => match mev.kind {
                     MouseEventKind::Down(_) => {
-                        mouse_pos = Some((mev.column as u32 + 1, mev.row as u32 + 1));
+                        mouse_pos = Some((mev.column, mev.row));
                         break;
                     }
                     MouseEventKind::ScrollUp => {
-                        key = KEY_UP;
-                        clen = 0;
+                        key = Some(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
                         break;
                     }
                     MouseEventKind::ScrollDown => {
-                        key = KEY_DOWN;
-                        clen = 0;
+                        key = Some(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
                         break;
                     }
                     _ => {}
@@ -779,14 +798,15 @@ fn main() {
                 _ => {}
             }
         }
+        let key = key.unwrap_or(KeyEvent::new(KeyCode::Null, KeyModifiers::NONE));
 
         if search_buf.is_some() {
-            match key {
-                KEY_ESC => {
+            match key.code {
+                KeyCode::Esc => {
                     search_buf = None;
                     force_draw = true;
                 }
-                KEY_ENTER => {
+                KeyCode::Enter => {
                     if let Some(q) = search_buf.take() {
                         let q = q.trim().to_string();
                         if !q.is_empty() {
@@ -799,29 +819,28 @@ fn main() {
                         }
                     }
                 }
-                KEY_BACKSPACE => {
+                KeyCode::Backspace => {
                     if let Some(b) = search_buf.as_mut() {
                         b.pop();
                         force_draw = true;
                     }
                 }
-                KEY_CHAR => {
-                    let chunk = std::str::from_utf8(&cp[..clen]).unwrap_or("").to_string();
-                    if let Some(b) = search_buf.as_mut() {
-                        for c in chunk.chars() {
+                KeyCode::Char(c) => {
+                    if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+                        if let Some(b) = search_buf.as_mut() {
                             if !c.is_control() && b.len() < 120 {
                                 b.push(c);
                             }
+                            force_draw = true;
                         }
-                        force_draw = true;
                     }
                 }
                 _ => {}
             }
         } else if in_settings {
-            if is_k(key, &cp[..clen], b'g') || is_k(key, &cp[..clen], b'G') || key == KEY_ESC {
+            if is_k(&key, 'g') || key.code == KeyCode::Esc {
                 in_settings = false;
-                term_mouse_leave();
+                let _ = execute!(std::io::stdout(), DisableMouseCapture);
                 apply_settings(
                     &mut dsp, &mut rnd, &mut audio, &mut cfg, &mut bars, &mut heights, &mut last_h,
                     rows, cols, chmask, (chmask & CH_AUDIO) != 0, 0, cover_colors,
@@ -831,33 +850,23 @@ fn main() {
                 if !config_save(&cfg, &save_path) {
                     eprintln!("sharkvis: could not save config to {}", save_path);
                 }
-            } else if is_k(key, &cp[..clen], b'q')
-                || is_k(key, &cp[..clen], b'Q')
-                || key == 3
-            {
+            } else if is_k(&key, 'q') || is_ctrl_c(&key) {
                 break;
             } else {
                 if let Some((mx, my)) = mouse_pos {
-                    st.click(&mut cfg, my, mx, panel_width_for(cols), &mut chmask);
+                    st.click(&mut cfg, mx as u32, my as u32, &mut chmask);
                 } else {
-                    st.key(
-                        &mut cfg,
-                        key,
-                        if key == KEY_CHAR { Some(&cp[..clen]) } else { None },
-                        &mut chmask,
-                    );
+                    st.key(&mut cfg, key, &mut chmask);
                 }
                 if (chmask & CH_EDITOR) != 0 {
                     if !config_save(&cfg, &save_path) {
                         eprintln!("sharkvis: could not save config to {}", save_path);
                     }
-                    term_mouse_leave();
                     run_editor(&save_path, &mut terminal);
-                    term_mouse_enter();
                     if !config_load(&mut cfg, &save_path) {
                         eprintln!("sharkvis: error loading config {}", save_path);
                     }
-    clamp_cfg(&mut cfg);
+                    clamp_cfg(&mut cfg);
                     chmask = CH_LAYOUT | CH_DSP | CH_AUDIO;
                 }
                 if chmask != 0 {
@@ -876,22 +885,19 @@ fn main() {
                 }
             }
         } else {
-            if is_k(key, &cp[..clen], b'g') || is_k(key, &cp[..clen], b'G') {
+            if is_k(&key, 'g') {
                 in_settings = true;
                 chmask = 0;
-                term_mouse_enter();
+                let _ = execute!(std::io::stdout(), EnableMouseCapture);
                 rnd.set_offset(panel_width_for(cols));
                 force_draw = true;
-            } else if is_k(key, &cp[..clen], b'q')
-                || is_k(key, &cp[..clen], b'Q')
-                || key == 3
-            {
+            } else if is_k(&key, 'q') || is_ctrl_c(&key) {
                 break;
             } else if rnd.mode == RenderMode::Lyrics {
-                if is_k(key, &cp[..clen], b's') || is_k(key, &cp[..clen], b'S') {
+                if is_k(&key, 's') {
                     search_buf = Some(String::new());
                     force_draw = true;
-                } else if is_k(key, &cp[..clen], b'l') || is_k(key, &cp[..clen], b'L') {
+                } else if is_k(&key, 'l') {
                     let players = crate::mpris::player_list();
                     if !players.is_empty() {
                         let next = if track.player.is_empty() {
@@ -906,20 +912,20 @@ fn main() {
                         });
                         force_draw = true;
                     }
-                } else if is_k(key, &cp[..clen], b'r') || is_k(key, &cp[..clen], b'R') {
+                } else if is_k(&key, 'r') {
                     lyric.force_reload();
                     force_draw = true;
-                } else if is_k(key, &cp[..clen], b'c') || is_k(key, &cp[..clen], b'C') {
+                } else if is_k(&key, 'c') {
                     cfg.text_align = if cfg.text_align == "left" { "center".to_string() } else { "left".to_string() };
                     cfg_dirty = true;
                     if !config_save(&cfg, &save_path) {
                         eprintln!("sharkvis: could not save config to {}", save_path);
                     }
                     force_draw = true;
-                } else if is_k(key, &cp[..clen], b'a') || is_k(key, &cp[..clen], b'A') {
+                } else if is_k(&key, 'a') {
                     lyric.set_follow(!lyric.following(), track.position);
                     force_draw = true;
-                } else if is_k(key, &cp[..clen], b'p') || is_k(key, &cp[..clen], b'P') {
+                } else if is_k(&key, 'p') {
                     const ORDER: [&str; 8] = [
                         "auto",
                         "lyrio",
@@ -941,21 +947,21 @@ fn main() {
                         eprintln!("sharkvis: could not save config to {}", save_path);
                     }
                     force_draw = true;
-                } else if is_k(key, &cp[..clen], b'+') || is_k(key, &cp[..clen], b'=') {
+                } else if is_k(&key, '+') || is_k(&key, '=') {
                     cfg.lyric_offset_ms = (cfg.lyric_offset_ms + 500).clamp(-10000, 10000);
                     cfg_dirty = true;
                     if !config_save(&cfg, &save_path) {
                         eprintln!("sharkvis: could not save config to {}", save_path);
                     }
                     force_draw = true;
-                } else if is_k(key, &cp[..clen], b'-') || is_k(key, &cp[..clen], b'_') {
+                } else if is_k(&key, '-') || is_k(&key, '_') {
                     cfg.lyric_offset_ms = (cfg.lyric_offset_ms - 500).clamp(-10000, 10000);
                     cfg_dirty = true;
                     if !config_save(&cfg, &save_path) {
                         eprintln!("sharkvis: could not save config to {}", save_path);
                     }
                     force_draw = true;
-                } else if is_k(key, &cp[..clen], b'0') {
+                } else if is_k(&key, '0') {
                     cfg.lyric_offset_ms = 0;
                     cfg_dirty = true;
                     if !config_save(&cfg, &save_path) {
@@ -1303,29 +1309,33 @@ fn main() {
 
             let t_write = if g_debug { Some(Instant::now()) } else { None };
             let _ = terminal.draw(|frame| {
-                let buf = frame.buffer_mut();
-                buf.reset();
+                let area = frame.area();
+                frame.buffer_mut().reset();
                 if in_settings {
-                    st.draw(&cfg, buf, rows, panel_width_for(cols));
+                    let (lo, hi) = settings_accent(&rnd);
+                    let pw = panel_width_for(cols).min(area.width as usize) as u16;
+                    let panel = Rect::new(area.x, area.y, pw, area.height);
+                    frame.render_widget(
+                        SettingsWidget::new(&mut st, &cfg).with_accent(lo, hi),
+                        panel,
+                    );
                 }
                 if cfg.channels > 1 {
-                    rnd.draw_stereo(&heights[0], &heights[1], pcl, pcr, buf);
+                    frame.render_widget(
+                        RendererWidget::stereo(&mut rnd, &heights[0], &heights[1], pcl, pcr),
+                        area,
+                    );
                 } else {
-                    rnd.draw(&heights[0], buf);
+                    frame.render_widget(RendererWidget::new(&mut rnd, &heights[0]), area);
                 }
                 if let Some(q) = search_buf.as_ref() {
-                    if rows > 0 {
-                        let y = (rows - 1) as u16;
-                        let area = buf.area;
-                        if y < area.height {
-                            let line = format!("search: {}_", q);
-                            let reset_w = line.chars().count().min(area.width as usize);
-                            for x in 0..reset_w {
-                                buf[(x as u16, y)].reset();
-                            }
-                            buf.set_stringn(0, y, &line, area.width as usize, Style::default());
-                        }
-                    }
+                    let line = Rect::new(
+                        area.x,
+                        area.y + area.height.saturating_sub(1),
+                        area.width,
+                        1,
+                    );
+                    frame.render_widget(SearchBar { text: q }, line);
                 }
             });
             if let Some(t0) = t_write {
@@ -1365,11 +1375,10 @@ fn main() {
         }
     }
 
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
     let _ = terminal.show_cursor();
-    let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
+    ratatui::restore();
     let _ = execute!(std::io::stdout(), ratatui::crossterm::style::ResetColor);
-    term_mouse_leave();
-    term_raw_restore(0);
 
     audio.stop();
 

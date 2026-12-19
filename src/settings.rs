@@ -2,10 +2,13 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, Widget};
 
 use crate::config::{color_index, color_name, colors_mode, Config, PALETTE};
-use crate::term::{KEY_CHAR, KEY_DOWN, KEY_ENTER, KEY_LEFT, KEY_RIGHT, KEY_UP};
 
 pub const CH_LAYOUT: u32 = 1 << 0;
 pub const CH_DSP: u32 = 1 << 1;
@@ -39,26 +42,27 @@ const S_WORD: usize = 23;
 const S_COUNT: usize = 24;
 const S_RESET: usize = S_COUNT;
 const CONFIRM_TIMEOUT_MS: i64 = 5000;
+const LABEL_W: usize = 13;
 
 const LABELS: [&str; S_COUNT] = [
     "type",
     "bars",
     "bar width",
-    "bar spacing",
+    "bar gap",
     "framerate",
     "sensitivity",
     "autosens",
     "smoothing",
-    "lower cutoff",
-    "upper cutoff",
+    "low cutoff",
+    "high cutoff",
     "gradient",
     "color high",
     "color low",
     "sample rate",
     "channels",
     "charset",
-    "lyrics size",
-    "lyrics style",
+    "text size",
+    "text style",
     "provider",
     "offset ms",
     "colors",
@@ -67,7 +71,9 @@ const LABELS: [&str; S_COUNT] = [
     "word sync",
 ];
 
-const RATES: [u32; 9] = [8000, 11025, 16000, 22050, 32000, 44100, 48000, 96000, 192000];
+const RATES: [u32; 9] = [
+    8000, 11025, 16000, 22050, 32000, 44100, 48000, 96000, 192000,
+];
 const MODES: [&str; 4] = ["bars", "wave", "oscilloscope", "lyrics"];
 
 fn now_ms() -> i64 {
@@ -96,10 +102,19 @@ static COLORS_STASH: std::sync::Mutex<ColorsStash> = std::sync::Mutex::new(Color
     hi: String::new(),
 });
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    Header(&'static str),
+    Item(usize),
+}
+
 pub struct SettingsUi {
     sel: usize,
     confirm_reset: bool,
     confirm_deadline_ms: i64,
+    scroll: usize,
+    last_table: Rect,
+    last_hit: Vec<Option<usize>>,
 }
 
 impl Default for SettingsUi {
@@ -108,7 +123,240 @@ impl Default for SettingsUi {
             sel: 0,
             confirm_reset: false,
             confirm_deadline_ms: 0,
+            scroll: 0,
+            last_table: Rect::new(0, 0, 0, 0),
+            last_hit: Vec::new(),
         }
+    }
+}
+
+pub struct SettingsWidget<'a> {
+    ui: &'a mut SettingsUi,
+    cfg: &'a Config,
+    lo: Color,
+    hi: Color,
+}
+
+impl<'a> SettingsWidget<'a> {
+    pub fn new(ui: &'a mut SettingsUi, cfg: &'a Config) -> Self {
+        Self {
+            ui,
+            cfg,
+            lo: Color::Rgb(0, 200, 255),
+            hi: Color::Rgb(255, 90, 200),
+        }
+    }
+
+    pub fn with_accent(mut self, lo: Color, hi: Color) -> Self {
+        self.lo = lo;
+        self.hi = hi;
+        self
+    }
+}
+
+impl Widget for SettingsWidget<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        self.ui.render_panel(self.cfg, area, buf, self.lo, self.hi);
+    }
+}
+
+fn rgb_of(c: Color) -> (u8, u8, u8) {
+    match c {
+        Color::Rgb(r, g, b) => (r, g, b),
+        Color::Black => (0, 0, 0),
+        Color::Red => (205, 0, 0),
+        Color::Green => (0, 205, 0),
+        Color::Yellow => (205, 205, 0),
+        Color::Blue => (0, 0, 238),
+        Color::Magenta => (205, 0, 205),
+        Color::Cyan => (0, 205, 205),
+        Color::Gray => (229, 229, 229),
+        Color::DarkGray => (127, 127, 127),
+        Color::LightRed => (255, 0, 0),
+        Color::LightGreen => (0, 255, 0),
+        Color::LightYellow => (255, 255, 0),
+        Color::LightBlue => (92, 92, 255),
+        Color::LightMagenta => (255, 0, 255),
+        Color::LightCyan => (0, 255, 255),
+        Color::White => (255, 255, 255),
+        Color::Indexed(i) => crate::palette::pal_index_rgb(i),
+        Color::Reset => (200, 200, 200),
+    }
+}
+
+fn lerp_color(a: Color, b: Color, t: f64) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let (ar, ag, ab) = rgb_of(a);
+    let (br, bg, bb) = rgb_of(b);
+    let mix = |x: u8, y: u8| {
+        (x as f64 + (y as f64 - x as f64) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color::Rgb(mix(ar, br), mix(ag, bg), mix(ab, bb))
+}
+
+fn contrast_on(c: Color) -> Color {
+    let (r, g, b) = rgb_of(c);
+    let lum = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
+    if lum > 140.0 {
+        Color::Rgb(12, 12, 14)
+    } else {
+        Color::Rgb(250, 250, 250)
+    }
+}
+
+fn color_for_spec(spec: &str) -> Color {
+    if let Some(idx) = crate::palette::spec_index(spec) {
+        let (r, g, b) = crate::palette::pal_index_rgb(idx);
+        return Color::Rgb(r, g, b);
+    }
+    match crate::config::color_to_rgb_any(spec) {
+        Some((r, g, b)) => Color::Rgb(r as u8, g as u8, b as u8),
+        None => Color::DarkGray,
+    }
+}
+
+fn freq_frac(f: u32) -> f64 {
+    let lo = 20f64.ln();
+    let hi = 20000f64.ln();
+    (((f.max(20) as f64).ln() - lo) / (hi - lo)).clamp(0.0, 1.0)
+}
+
+fn progress(cfg: &Config, id: usize) -> Option<f64> {
+    Some(match id {
+        S_BARS => {
+            if cfg.bars == 0 {
+                return None;
+            }
+            (cfg.bars as f64 / 256.0).clamp(0.0, 1.0)
+        }
+        S_FPS => ((cfg.framerate as f64 - 5.0) / 235.0).clamp(0.0, 1.0),
+        S_SENS => ((cfg.sensitivity - 5.0) / 195.0).clamp(0.0, 1.0),
+        S_NOISE => cfg.noise_reduction.clamp(0.0, 1.0),
+        S_WAVESM => (cfg.wave_smoothing / 0.95).clamp(0.0, 1.0),
+        S_LOW => {
+            if cfg.lower_cutoff >= 20000 {
+                return None;
+            }
+            freq_frac(cfg.lower_cutoff)
+        }
+        S_HIGH => {
+            if cfg.higher_cutoff >= 20000 {
+                return None;
+            }
+            freq_frac(cfg.higher_cutoff)
+        }
+        S_GRAD => ((cfg.gradient_amt as f64 - 1.0) / 255.0).clamp(0.0, 1.0),
+        S_OFFSET => ((cfg.lyric_offset_ms as f64 + 10000.0) / 20000.0).clamp(0.0, 1.0),
+        S_TEXTSIZE => (cfg.text_size as f64 / 5.0).clamp(0.0, 1.0),
+        _ => return None,
+    })
+}
+
+fn gauge_spans(
+    frac: f64,
+    width: usize,
+    lo: Color,
+    hi: Color,
+    selected: bool,
+    contrast: Color,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let filled = ((frac * width as f64).round() as usize).min(width);
+    let mut spans = Vec::with_capacity(width);
+    for i in 0..width {
+        if i < filled {
+            if selected {
+                spans.push(Span::styled(
+                    "█",
+                    Style::default().fg(contrast).add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                let t = if width <= 1 {
+                    frac
+                } else {
+                    i as f64 / (width - 1) as f64
+                };
+                spans.push(Span::styled(
+                    "█",
+                    Style::default().fg(lerp_color(lo, hi, t)),
+                ));
+            }
+        } else {
+            let color = if selected {
+                contrast
+            } else {
+                Color::Rgb(64, 64, 72)
+            };
+            spans.push(Span::styled("░", Style::default().fg(color)));
+        }
+    }
+    spans
+}
+
+fn gradient_spans(width: usize, lo: Color, hi: Color) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut spans = Vec::with_capacity(width);
+    for i in 0..width {
+        let t = if width <= 1 {
+            0.0
+        } else {
+            i as f64 / (width - 1) as f64
+        };
+        spans.push(Span::styled(
+            "█",
+            Style::default().fg(lerp_color(lo, hi, t)),
+        ));
+    }
+    spans
+}
+
+fn control_spans(
+    cfg: &Config,
+    id: usize,
+    width: usize,
+    lo: Color,
+    hi: Color,
+    selected: bool,
+    contrast: Color,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    match id {
+        S_COLORS => gradient_spans(width, lo, hi),
+        S_GLO | S_GHI => {
+            let spec = if id == S_GLO {
+                cfg.gradient_low.as_str()
+            } else {
+                cfg.gradient_high.as_str()
+            };
+            let color = color_for_spec(spec);
+            vec![Span::styled("█".repeat(width), Style::default().fg(color))]
+        }
+        S_CHARSET => {
+            let text = String::from_utf8_lossy(&cfg.chars);
+            let chars: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
+            let mut out = String::new();
+            if !chars.is_empty() {
+                for i in 0..width {
+                    out.push(chars[i * chars.len() / width]);
+                }
+            }
+            vec![Span::styled(
+                out,
+                Style::default().fg(if selected { contrast } else { hi }),
+            )]
+        }
+        _ => match progress(cfg, id) {
+            Some(frac) => gauge_spans(frac, width, lo, hi, selected, contrast),
+            None => Vec::new(),
+        },
     }
 }
 
@@ -255,7 +503,6 @@ impl SettingsUi {
                 *changed |= CH_LAYOUT;
             }
             S_MODE => {
-
                 if cfg.mode == "text" {
                     cfg.mode = "lyrics".to_string();
                 }
@@ -332,11 +579,19 @@ impl SettingsUi {
                 }
             }
             S_STYLE => {
-                cfg.text_style = if cfg.text_style == "normal" { "big ahh".to_string() } else { "normal".to_string() };
+                cfg.text_style = if cfg.text_style == "normal" {
+                    "big ahh".to_string()
+                } else {
+                    "normal".to_string()
+                };
                 *changed |= CH_LAYOUT;
             }
             S_ALIGN => {
-                cfg.text_align = if cfg.text_align == "left" { "center".to_string() } else { "left".to_string() };
+                cfg.text_align = if cfg.text_align == "left" {
+                    "center".to_string()
+                } else {
+                    "left".to_string()
+                };
                 *changed |= CH_LAYOUT;
             }
             S_WORD => {
@@ -347,7 +602,14 @@ impl SettingsUi {
         }
     }
 
+    fn expire_confirm(&mut self) {
+        if self.confirm_reset && now_ms() > self.confirm_deadline_ms {
+            self.confirm_reset = false;
+        }
+    }
+
     fn handle_reset(&mut self, cfg: &mut Config, changed: &mut u32) {
+        self.expire_confirm();
         if !self.confirm_reset {
             self.confirm_reset = true;
             self.confirm_deadline_ms = now_ms() + CONFIRM_TIMEOUT_MS;
@@ -358,29 +620,70 @@ impl SettingsUi {
         *changed |= CH_LAYOUT | CH_DSP | CH_AUDIO;
     }
 
-    pub fn visible_rows(cfg: &Config) -> Vec<usize> {
-        let mut rows = vec![S_MODE, S_COLORS];
-        if colors_mode(&cfg.colors) != 1 {
-            rows.push(S_GRAD);
+    fn sections(cfg: &Config) -> Vec<(&'static str, Vec<usize>)> {
+        let mut visualizer = vec![S_MODE, S_FPS];
+        if cfg.mode == "wave" {
+            visualizer.push(S_WAVESM);
         }
-        if colors_mode(&cfg.colors) == 0 {
-            rows.push(S_GHI);
-            rows.push(S_GLO);
+        let cm = colors_mode(&cfg.colors);
+        let mut colors = vec![S_COLORS];
+        if cm != 1 {
+            colors.push(S_GRAD);
         }
-        rows.extend_from_slice(&[S_FPS, S_RATE, S_CH]);
+        if cm == 0 {
+            colors.push(S_GHI);
+            colors.push(S_GLO);
+        }
+        let mut layout = Vec::new();
+        let mut audio = vec![S_RATE, S_CH];
+        let mut lyrics = Vec::new();
         match cfg.mode.as_str() {
-            "bars" => rows.extend_from_slice(&[
-                S_BARS, S_BARW, S_SPACING, S_CHARSET, S_SENS, S_AUTO, S_NOISE, S_LOW, S_HIGH,
-            ]),
-
-            "lyrics" | "text" => {
-                rows.extend_from_slice(&[S_TEXTSIZE, S_STYLE, S_ALIGN, S_PROVIDER, S_WORD, S_OFFSET])
+            "bars" => {
+                layout.extend_from_slice(&[S_BARS, S_BARW, S_SPACING, S_CHARSET]);
+                audio.extend_from_slice(&[S_SENS, S_AUTO, S_NOISE, S_LOW, S_HIGH]);
             }
-            "wave" => rows.extend_from_slice(&[S_WAVESM]),
+            "lyrics" | "text" => {
+                lyrics.extend_from_slice(&[
+                    S_TEXTSIZE, S_STYLE, S_ALIGN, S_PROVIDER, S_WORD, S_OFFSET,
+                ]);
+            }
             _ => {}
         }
-        rows.sort_unstable();
+        let mut out = Vec::new();
+        out.push(("Visualizer", visualizer));
+        out.push(("Colors", colors));
+        if !layout.is_empty() {
+            out.push(("Layout", layout));
+        }
+        out.push(("Audio", audio));
+        if !lyrics.is_empty() {
+            out.push(("Lyrics", lyrics));
+        }
+        out
+    }
+
+    pub fn visible_rows(cfg: &Config) -> Vec<usize> {
+        let mut rows = Vec::new();
+        for (_, ids) in Self::sections(cfg) {
+            rows.extend(ids);
+        }
         rows
+    }
+
+    fn entries(cfg: &Config) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        for (title, ids) in Self::sections(cfg) {
+            if ids.is_empty() {
+                continue;
+            }
+            entries.push(Entry::Header(title));
+            for id in ids {
+                entries.push(Entry::Item(id));
+            }
+        }
+        entries.push(Entry::Header("System"));
+        entries.push(Entry::Item(S_RESET));
+        entries
     }
 
     fn nav_ids(cfg: &Config) -> Vec<usize> {
@@ -396,51 +699,81 @@ impl SettingsUi {
         }
     }
 
-    pub fn key(&mut self, cfg: &mut Config, key: i32, cp: Option<&[u8]>, changed: &mut u32) {
-        match key {
-            KEY_UP => {
+    fn move_sel(&mut self, cfg: &Config, delta: i64) {
+        let ids = Self::nav_ids(cfg);
+        if ids.is_empty() {
+            return;
+        }
+        let pos = ids.iter().position(|&id| id == self.sel).unwrap_or(0);
+        let n = ids.len() as i64;
+        let next = (pos as i64 + delta).rem_euclid(n);
+        self.sel = ids[next as usize];
+        self.confirm_reset = false;
+    }
+
+    pub fn key(&mut self, cfg: &mut Config, key: KeyEvent, changed: &mut u32) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        self.expire_confirm();
+        match key.code {
+            KeyCode::Up => self.move_sel(cfg, -1),
+            KeyCode::Down => self.move_sel(cfg, 1),
+            KeyCode::PageUp => self.move_sel(cfg, -6),
+            KeyCode::PageDown => self.move_sel(cfg, 6),
+            KeyCode::Home => {
                 let ids = Self::nav_ids(cfg);
-                let pos = ids.iter().position(|&id| id == self.sel).unwrap_or(0);
-                self.sel = ids[(pos + ids.len() - 1) % ids.len()];
+                if let Some(&id) = ids.first() {
+                    self.sel = id;
+                }
                 self.confirm_reset = false;
             }
-            KEY_DOWN => {
+            KeyCode::End => {
                 let ids = Self::nav_ids(cfg);
-                let pos = ids.iter().position(|&id| id == self.sel).unwrap_or(0);
-                self.sel = ids[(pos + 1) % ids.len()];
+                if let Some(&id) = ids.last() {
+                    self.sel = id;
+                }
                 self.confirm_reset = false;
             }
-            KEY_LEFT => {
+            KeyCode::Left => {
                 if self.sel == S_RESET {
-                    self.handle_reset(cfg, changed);
+                    self.confirm_reset = false;
                 } else {
+                    self.confirm_reset = false;
                     Self::adjust(cfg, self.sel, -1, changed);
+                    self.clamp_sel(cfg);
                 }
-                self.clamp_sel(cfg);
             }
-            KEY_RIGHT => {
+            KeyCode::Right => {
                 if self.sel == S_RESET {
                     self.handle_reset(cfg, changed);
+                    self.clamp_sel(cfg);
                 } else {
+                    self.confirm_reset = false;
                     Self::adjust(cfg, self.sel, 1, changed);
+                    self.clamp_sel(cfg);
                 }
-                self.clamp_sel(cfg);
             }
-            KEY_ENTER => {
+            KeyCode::Enter => {
                 if self.sel == S_CHARSET {
                     *changed |= CH_EDITOR;
+                } else if self.sel == S_RESET {
+                    self.handle_reset(cfg, changed);
+                    self.clamp_sel(cfg);
+                } else {
+                    self.confirm_reset = false;
+                    Self::adjust(cfg, self.sel, 1, changed);
+                    self.clamp_sel(cfg);
                 }
             }
-            KEY_CHAR => {
-                if let Some(cp) = cp {
-                    if cp.first() == Some(&b'-') {
-                        if self.sel != S_RESET {
-                            Self::adjust(cfg, self.sel, -1, changed);
-                        }
-                    } else if cp.first() == Some(&b'+') || cp.first() == Some(&b'=') {
-                        if self.sel != S_RESET {
-                            Self::adjust(cfg, self.sel, 1, changed);
-                        }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if self.sel != S_RESET {
+                    if c == '-' {
+                        self.confirm_reset = false;
+                        Self::adjust(cfg, self.sel, -1, changed);
+                    } else if c == '+' || c == '=' {
+                        self.confirm_reset = false;
+                        Self::adjust(cfg, self.sel, 1, changed);
                     }
                     self.clamp_sel(cfg);
                 }
@@ -449,39 +782,28 @@ impl SettingsUi {
         }
     }
 
-    pub fn row_at_y(cfg: &Config, y: u32) -> Option<usize> {
-        let mut yy = 6u32;
-        for id in Self::visible_rows(cfg) {
-            if yy == y {
-                return Some(id);
-            }
-            yy += 1;
-            if id == S_MODE {
-                yy += 1;
-            }
-        }
-        if yy == y {
-            return Some(S_RESET);
-        }
-        None
-    }
-
-    pub fn click(&mut self, cfg: &mut Config, y: u32, x: u32, pw: usize, changed: &mut u32) {
-        if x == 0 || x as usize > pw {
+    pub fn click(&mut self, cfg: &mut Config, x: u32, y: u32, changed: &mut u32) {
+        self.expire_confirm();
+        let t = self.last_table;
+        if t.width == 0 || t.height == 0 {
             return;
         }
-        let Some(id) = Self::row_at_y(cfg, y) else {
+        let (tx, ty, tw, th) = (t.x as u32, t.y as u32, t.width as u32, t.height as u32);
+        if x < tx || y < ty || x >= tx + tw || y >= ty + th {
+            return;
+        }
+        let idx = (y - ty) as usize;
+        let Some(Some(id)) = self.last_hit.get(idx).copied() else {
             return;
         };
+        self.sel = id;
         if id == S_RESET {
-            self.sel = S_RESET;
             self.handle_reset(cfg, changed);
             self.clamp_sel(cfg);
             return;
         }
-        self.sel = id;
         self.confirm_reset = false;
-        if x > pw as u32 / 2 {
+        if x >= tx + tw / 2 {
             if id == S_CHARSET {
                 *changed |= CH_EDITOR;
             } else {
@@ -493,48 +815,194 @@ impl SettingsUi {
         self.clamp_sel(cfg);
     }
 
-    pub fn draw(&mut self, cfg: &Config, buf: &mut Buffer, rows: u32, pw: usize) {
-        if self.confirm_reset && now_ms() > self.confirm_deadline_ms {
-            self.confirm_reset = false;
-        }
+    fn render_panel(
+        &mut self,
+        cfg: &Config,
+        area: Rect,
+        buf: &mut Buffer,
+        accent_lo: Color,
+        accent_hi: Color,
+    ) {
+        self.expire_confirm();
         self.clamp_sel(cfg);
-        panel_row(buf, 1, pw, "sharkvis settings", None, None);
-        let mut y = 6;
-        for id in Self::visible_rows(cfg) {
-            let val = format_value(cfg, id);
-            let row_style = if id == self.sel {
-                Some(Style::default().add_modifier(Modifier::REVERSED))
-            } else {
-                None
-            };
-            panel_row(buf, y, pw, LABELS[id], Some(&val), row_style);
-            y += 1;
-            if id == S_MODE {
-                fill_row(buf, y, pw, &"─".repeat(pw), Style::default());
-                y += 1;
-            }
+        let area = area.intersection(buf.area);
+        if area.width < 3 || area.height < 3 {
+            return;
         }
-        if self.confirm_reset {
-            let style = Style::default().fg(Color::White).bg(Color::Red);
-            panel_row(buf, y, pw, "Are you sure?", Some("press → again"), Some(style));
-        } else if self.sel == S_CHARSET {
-            panel_row(buf, y, pw, "edit bar symbols", Some("enter = nano"), None);
+        Clear.render(area, buf);
+        let mut title = vec![
+            Span::styled(
+                "◆ ",
+                Style::default().fg(accent_hi).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "sharkvis ",
+                Style::default().fg(accent_hi).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("settings ", Style::default().fg(accent_lo)),
+        ];
+        if area.width >= 38 {
+            title.push(Span::styled(
+                format!("· {} ", cfg.mode),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(accent_lo))
+            .title(Line::from(title))
+            .title_bottom(
+                Line::from(Span::styled(
+                    " esc · save ",
+                    Style::default().fg(Color::DarkGray),
+                ))
+                .right_aligned(),
+            );
+        let inner = block.inner(area);
+        block.render(area, buf);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let (table_area, footer_area) = if inner.height >= 2 {
+            let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+            (chunks[0], Some(chunks[1]))
         } else {
-            let row_style = if self.sel == S_RESET {
-                Some(Style::default().add_modifier(Modifier::REVERSED))
-            } else {
-                None
-            };
-            panel_row(buf, y, pw, "reset to defaults", Some("press →"), row_style);
+            (inner, None)
+        };
+
+        let entries = Self::entries(cfg);
+        let vis = table_area.height as usize;
+        let sel_line = entries
+            .iter()
+            .position(|e| matches!(e, Entry::Item(id) if *id == self.sel))
+            .unwrap_or(0);
+        if vis > 0 {
+            if sel_line < self.scroll {
+                self.scroll = sel_line;
+            } else if sel_line >= self.scroll + vis {
+                self.scroll = sel_line + 1 - vis;
+            }
+            let max_scroll = entries.len().saturating_sub(vis);
+            if self.scroll > max_scroll {
+                self.scroll = max_scroll;
+            }
+        } else {
+            self.scroll = 0;
         }
-        let bx = pw.saturating_sub(1);
-        for yy in 1..=rows.min(buf.area.height as u32) {
-            if let (Ok(xx), Ok(yy0)) = (u16::try_from(bx), u16::try_from(yy - 1)) {
-                if let Some(cell) = buf.cell_mut((xx, yy0)) {
-                    cell.reset();
-                    cell.set_symbol("│");
+
+        let contrast = contrast_on(accent_lo);
+        let three = table_area.width >= 34;
+        let widths: Vec<Constraint> = if three {
+            vec![
+                Constraint::Length(LABEL_W as u16 + 1),
+                Constraint::Min(4),
+                Constraint::Length(13),
+            ]
+        } else {
+            let w = table_area.width as usize;
+            let lw = LABEL_W.min(w.saturating_sub(8)).max(1);
+            vec![Constraint::Length(lw as u16), Constraint::Min(8)]
+        };
+        let gauge_w = if three {
+            let fixed = (LABEL_W + 1) + 13 + 2;
+            (table_area.width as usize).saturating_sub(fixed)
+        } else {
+            0
+        };
+
+        let mut rows: Vec<Row> = Vec::new();
+        let mut hit: Vec<Option<usize>> = Vec::with_capacity(vis);
+        for entry in entries.iter().skip(self.scroll).take(vis) {
+            match *entry {
+                Entry::Header(title) => {
+                    let cell = Cell::from(Line::from(Span::styled(
+                        format!(" {title}"),
+                        Style::default().fg(accent_hi).add_modifier(Modifier::BOLD),
+                    )));
+                    if three {
+                        rows.push(Row::new(vec![cell, Cell::from(""), Cell::from("")]).height(1));
+                    } else {
+                        rows.push(Row::new(vec![cell, Cell::from("")]).height(1));
+                    }
+                    hit.push(None);
+                }
+                Entry::Item(id) => {
+                    let selected = id == self.sel;
+                    let row_style = if selected {
+                        Style::default()
+                            .bg(accent_lo)
+                            .fg(contrast)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    let label = if id == S_RESET {
+                        "reset all"
+                    } else {
+                        LABELS[id]
+                    };
+                    let marker = if selected { "▸" } else { " " };
+                    let label_style = if selected {
+                        Style::default().fg(contrast).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    let label_cell = Cell::from(Line::from(Span::styled(
+                        format!("{marker} {label}"),
+                        label_style,
+                    )));
+                    let value = value_line(cfg, id, selected, accent_lo, accent_hi, contrast);
+                    if three {
+                        let control = Line::from(control_spans(
+                            cfg, id, gauge_w, accent_lo, accent_hi, selected, contrast,
+                        ));
+                        let value_cell = Cell::from(value.alignment(Alignment::Right));
+                        rows.push(
+                            Row::new(vec![label_cell, Cell::from(control), value_cell])
+                                .style(row_style)
+                                .height(1),
+                        );
+                    } else {
+                        let value_cell = Cell::from(value.alignment(Alignment::Right));
+                        rows.push(
+                            Row::new(vec![label_cell, value_cell])
+                                .style(row_style)
+                                .height(1),
+                        );
+                    }
+                    hit.push(Some(id));
                 }
             }
+        }
+        self.last_table = table_area;
+        self.last_hit = hit;
+
+        let table = Table::new(rows, widths)
+            .column_spacing(1)
+            .style(Style::default().bg(Color::Reset));
+        table.render(table_area, buf);
+
+        if let Some(fa) = footer_area {
+            let (text, style) = if self.confirm_reset {
+                (
+                    " confirm reset: press →".to_string(),
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(Color::Red)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                let ids = Self::nav_ids(cfg);
+                let pos = ids.iter().position(|&id| id == self.sel).unwrap_or(0);
+                let text = match self.sel {
+                    S_CHARSET => " enter · edit symbols".to_string(),
+                    S_RESET => " → · reset to defaults".to_string(),
+                    _ => format!(" {}/{} · ←→ change · enter", pos + 1, ids.len()),
+                };
+                (text, Style::default().fg(Color::DarkGray))
+            };
+            Paragraph::new(Line::from(Span::styled(text, style))).render(fa, buf);
         }
     }
 }
@@ -606,47 +1074,91 @@ fn format_value(cfg: &Config, id: usize) -> String {
     }
 }
 
-fn fill_row(buf: &mut Buffer, y: u32, pw: usize, text: &str, style: Style) {
-    if y == 0 || y > buf.area.height as u32 || pw == 0 {
-        return;
+fn value_line(
+    cfg: &Config,
+    id: usize,
+    selected: bool,
+    accent_lo: Color,
+    accent_hi: Color,
+    contrast: Color,
+) -> Line<'static> {
+    if id == S_RESET {
+        let style = if selected {
+            Style::default().fg(contrast).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        return Line::from(Span::styled("press →", style));
     }
-    let yy = (y - 1) as u16;
-    let width = pw.min(buf.area.width as usize);
-    for x in 0..width {
-        let cell = &mut buf[(x as u16, yy)];
-        cell.reset();
-        cell.set_symbol(" ");
-        cell.set_style(style);
+    let text = format_value(cfg, id);
+    let base = if selected {
+        Style::default().fg(contrast).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
+    if id == S_GLO || id == S_GHI {
+        let spec = if id == S_GLO {
+            cfg.gradient_low.as_str()
+        } else {
+            cfg.gradient_high.as_str()
+        };
+        let swatch = color_for_spec(spec);
+        return Line::from(vec![
+            Span::styled("■ ", Style::default().fg(swatch)),
+            Span::styled(text, base),
+        ]);
     }
-    buf.set_stringn(0, yy, text, width, style);
+    if id == S_AUTO || id == S_WORD {
+        let on = if id == S_AUTO {
+            cfg.autosens
+        } else {
+            cfg.prefer_word_synced
+        };
+        let marker = if on { "● " } else { "○ " };
+        if selected {
+            return Line::from(Span::styled(format!("{marker}{text}"), base));
+        }
+        let marker_style = Style::default().fg(if on { accent_hi } else { Color::DarkGray });
+        let text_style = if on {
+            Style::default()
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        return Line::from(vec![
+            Span::styled(marker, marker_style),
+            Span::styled(text, text_style),
+        ]);
+    }
+    let _ = accent_lo;
+    Line::from(Span::styled(text, base))
 }
 
-fn panel_row(
-    buf: &mut Buffer,
-    y: u32,
-    pw: usize,
-    label: &str,
-    val: Option<&str>,
-    style: Option<Style>,
-) {
-    let text = if let Some(v) = val {
-        let mut lw = pw as i64 - 13;
-        if lw < 4 {
-            lw = 4;
-        }
-        if lw > 16 {
-            lw = 16;
-        }
-        format!("  {:<lw$} {:<10}", label, v, lw = lw as usize)
-    } else {
-        format!("  {}", label)
-    };
-    fill_row(buf, y, pw, &text, style.unwrap_or_default());
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
+    use ratatui::layout::Rect;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn render(ui: &mut SettingsUi, cfg: &Config, w: u16, h: u16) -> Buffer {
+        let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+        SettingsWidget::new(ui, cfg).render(buf.area, &mut buf);
+        buf
+    }
+
+    fn buffer_text(buf: &Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
 
     #[test]
     fn visible_rows_per_mode() {
@@ -676,12 +1188,11 @@ mod tests {
         assert!(!unknown.contains(&S_BARS) && !unknown.contains(&S_TEXTSIZE));
         assert!(unknown.contains(&S_MODE) && unknown.contains(&S_FPS));
         for m in ["bars", "wave", "oscilloscope", "lyrics", "text", "bogus"] {
-            let mut v = rows_for(m);
+            let v = rows_for(m);
             let mut s = v.clone();
             s.sort_unstable();
             s.dedup();
             assert_eq!(v.len(), s.len(), "no dupes for {}", m);
-            v = s;
         }
     }
 
@@ -725,22 +1236,25 @@ mod tests {
     fn click_selects_and_adjusts() {
         let mut cfg = Config::default();
         cfg.mode = "bars".to_string();
-        let ids = SettingsUi::visible_rows(&cfg);
-        assert_eq!(SettingsUi::row_at_y(&cfg, 6), Some(ids[0]));
-        assert_eq!(SettingsUi::row_at_y(&cfg, 1), None);
         let mut ui = SettingsUi::default();
-        let mut changed = 0;
-        let y = (6..40)
-            .find(|&yy| SettingsUi::row_at_y(&cfg, yy) == Some(S_FPS))
-            .unwrap();
+        let buf = render(&mut ui, &cfg, 44, 30);
+        assert!(buffer_text(&buf).contains("sharkvis"));
+        let t = ui.last_table;
+        let idx = ui
+            .last_hit
+            .iter()
+            .position(|h| *h == Some(S_FPS))
+            .expect("fps row visible");
+        let y = t.y as u32 + idx as u32;
         let before = cfg.framerate;
-        ui.click(&mut cfg, y, 4, 40, &mut changed);
+        let mut changed = 0;
+        ui.click(&mut cfg, 4, y, &mut changed);
         assert_eq!(ui.sel, S_FPS);
         assert_eq!(cfg.framerate, before - 5);
         assert_eq!(changed & CH_LAYOUT, CH_LAYOUT);
-        ui.click(&mut cfg, y, 39, 40, &mut changed);
+        ui.click(&mut cfg, t.x as u32 + t.width as u32 - 2, y, &mut changed);
         assert_eq!(cfg.framerate, before);
-        ui.click(&mut cfg, y, 99, 40, &mut changed);
+        ui.click(&mut cfg, 99, y, &mut changed);
         assert_eq!(ui.sel, S_FPS);
     }
 
@@ -756,7 +1270,7 @@ mod tests {
         assert!(ids.contains(&S_RESET));
         assert!(!ids.contains(&S_BARS));
         ui.sel = S_MODE;
-        ui.key(&mut cfg, KEY_DOWN, None, &mut 0);
+        ui.key(&mut cfg, key(KeyCode::Down), &mut 0);
         assert!(SettingsUi::nav_ids(&cfg).contains(&ui.sel));
     }
 
@@ -795,5 +1309,78 @@ mod tests {
         SettingsUi::adjust(&mut cfg, S_WORD, 1, &mut changed);
         assert!(!cfg.prefer_word_synced);
         assert_ne!(changed & CH_LAYOUT, 0);
+    }
+
+    #[test]
+    fn settings_widget_shows_groups_and_selection() {
+        let mut cfg = Config::default();
+        cfg.mode = "bars".to_string();
+        let mut ui = SettingsUi::default();
+        let buf = render(&mut ui, &cfg, 44, 30);
+        let text = buffer_text(&buf);
+        assert!(text.contains("Visualizer"));
+        assert!(text.contains("Colors"));
+        assert!(text.contains("Layout"));
+        assert!(text.contains("Audio"));
+        assert!(text.contains("System"));
+        let mut found_selected = false;
+        for cell in buf.content.iter() {
+            if cell.bg == Color::Rgb(0, 200, 255) {
+                found_selected = true;
+            }
+        }
+        assert!(found_selected);
+    }
+
+    #[test]
+    fn scroll_keeps_selection_visible_in_short_panel() {
+        let mut cfg = Config::default();
+        cfg.mode = "bars".to_string();
+        let mut ui = SettingsUi::default();
+        ui.sel = S_RESET;
+        render(&mut ui, &cfg, 44, 12);
+        let t = ui.last_table;
+        assert!(ui.scroll > 0);
+        let idx = ui.last_hit.iter().position(|h| *h == Some(S_RESET));
+        assert!(
+            idx.is_some(),
+            "selected reset row should be visible, table {:?}",
+            t
+        );
+        assert!((idx.unwrap() as u16) < t.height);
+    }
+
+    #[test]
+    fn navigation_page_and_home_end_keys() {
+        let mut cfg = Config::default();
+        cfg.mode = "bars".to_string();
+        let mut ui = SettingsUi::default();
+        ui.key(&mut cfg, key(KeyCode::End), &mut 0);
+        assert_eq!(ui.sel, S_RESET);
+        ui.key(&mut cfg, key(KeyCode::Home), &mut 0);
+        assert_eq!(ui.sel, S_MODE);
+        ui.key(&mut cfg, key(KeyCode::PageDown), &mut 0);
+        assert_ne!(ui.sel, S_MODE);
+        let mut changed = 0;
+        ui.key(&mut cfg, key(KeyCode::Enter), &mut changed);
+        assert_ne!(changed, 0);
+    }
+
+    #[test]
+    fn reset_requires_confirmation() {
+        let mut cfg = Config::default();
+        cfg.framerate = 90;
+        let mut ui = SettingsUi::default();
+        ui.sel = S_RESET;
+        let mut changed = 0;
+        ui.key(&mut cfg, key(KeyCode::Right), &mut changed);
+        assert!(ui.confirm_reset);
+        assert_eq!(cfg.framerate, 90);
+        ui.key(&mut cfg, key(KeyCode::Left), &mut changed);
+        assert!(!ui.confirm_reset);
+        ui.key(&mut cfg, key(KeyCode::Right), &mut changed);
+        ui.key(&mut cfg, key(KeyCode::Right), &mut changed);
+        assert_eq!(cfg.framerate, Config::default().framerate);
+        assert_eq!(changed & CH_LAYOUT, CH_LAYOUT);
     }
 }
