@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::crypto::{base64_decode, hex_lower, hmac_sha256};
 use crate::lyrics::{
     distribute_plain, finalize_lines, normalize_name, parse_inline_words, parse_lrc, parse_ttml,
-    sanitize_query, url_encode, FetchOpts, LyricLine, LyricWord,
+    ranked_video_ids, sanitize_query, url_encode, FetchOpts, LyricLine, LyricWord,
 };
 use crate::mpris::cmd_out;
 
@@ -745,38 +745,54 @@ fn find_jwt(s: &str) -> Option<String> {
     None
 }
 
-fn fetch_limusic(opts: &FetchOpts) -> ProviderOutcome {
-    let video_id = opts.video_id.trim();
-    if video_id.len() != 11
-        || !video_id
+fn fetch_limusic(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> ProviderOutcome {
+    let raw_id = opts.video_id.trim();
+    let candidates = if limusic_video_id(raw_id).is_some() {
+        vec![raw_id.to_string()]
+    } else if !artist.trim().is_empty() && !title.trim().is_empty() {
+        ranked_video_ids(artist, title, duration)
+    } else {
+        return none(false);
+    };
+    let mut contacted = false;
+    for video_id in candidates {
+        let url = format!("https://lyrics.limusic.app/v1/lyrics/{}", video_id);
+        let Some((status, body)) = get(
+            &url,
+            &[
+                (
+                    "User-Agent",
+                    "Metrolist (https://github.com/MetrolistGroup/Metrolist)",
+                ),
+                ("Accept", "application/json"),
+            ],
+        ) else {
+            continue;
+        };
+        contacted = true;
+        if !(200..300).contains(&status) {
+            continue;
+        }
+        if let Some(lines) = parse_limusic(&body, &video_id) {
+            return ProviderOutcome {
+                lines: Some(lines),
+                contacted: true,
+                plain: false,
+            };
+        }
+    }
+    none(contacted)
+}
+
+fn limusic_video_id(id: &str) -> Option<&str> {
+    if id.len() == 11
+        && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        return none(false);
-    }
-    let url = format!("https://lyrics.limusic.app/v1/lyrics/{}", video_id);
-    let Some((status, body)) = get(
-        &url,
-        &[
-            (
-                "User-Agent",
-                "Metrolist (https://github.com/MetrolistGroup/Metrolist)",
-            ),
-            ("Accept", "application/json"),
-        ],
-    ) else {
-        return none(false);
-    };
-    if !(200..300).contains(&status) {
-        return none(true);
-    }
-    match parse_limusic(&body, video_id) {
-        Some(lines) => ProviderOutcome {
-            lines: Some(lines),
-            contacted: true,
-            plain: false,
-        },
-        None => none(true),
+        Some(id)
+    } else {
+        None
     }
 }
 
@@ -1220,7 +1236,7 @@ pub(crate) fn fetch_provider(
         "lrclib" => fetch_lrclib(artist, title, duration),
         "kugou" => fetch_kugou(artist, title, duration),
         "paxsenix" => fetch_paxsenix(artist, title, duration),
-        "limusic" => fetch_limusic(opts),
+        "limusic" => fetch_limusic(artist, title, duration, opts),
         _ => none(false),
     }
 }
@@ -1429,9 +1445,9 @@ mod tests {
     }
 
     #[test]
-    fn limusic_provider_requires_exact_video_id() {
+    fn limusic_provider_requires_video_id_or_searchable_track() {
         let opts = super::FetchOpts::default();
-        let out = super::fetch_provider("limusic", "Artist", "Title", 180.0, &opts);
+        let out = super::fetch_provider("limusic", "", "", 0.0, &opts);
         assert!(out.lines.is_none());
         assert!(!out.contacted);
     }

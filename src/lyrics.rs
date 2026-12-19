@@ -1521,7 +1521,7 @@ fn fetch_subs(url: &str, cache_path: &str) -> Vec<LyricLine> {
     download_subs(url, cache_path, None)
 }
 
-fn fetch_search_subs(artist: &str, title: &str, duration: f64, cache_path: &str) -> Vec<LyricLine> {
+pub(crate) fn ranked_video_ids(artist: &str, title: &str, duration: f64) -> Vec<String> {
     let mut scored: Vec<(i64, usize, VideoHit)> = search_video_hits(artist, title)
         .into_iter()
         .enumerate()
@@ -1530,8 +1530,16 @@ fn fetch_search_subs(artist: &str, title: &str, duration: f64, cache_path: &str)
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    for (_, _, hit) in scored.into_iter().take(3) {
-        let url = format!("https://www.youtube.com/watch?v={}", hit.id);
+    scored
+        .into_iter()
+        .take(3)
+        .map(|(_, _, hit)| hit.id)
+        .collect()
+}
+
+fn fetch_search_subs(artist: &str, title: &str, duration: f64, cache_path: &str) -> Vec<LyricLine> {
+    for id in ranked_video_ids(artist, title, duration) {
+        let url = format!("https://www.youtube.com/watch?v={}", id);
         let subs = download_subs(&url, cache_path, None);
         if !subs.is_empty() {
             return subs;
