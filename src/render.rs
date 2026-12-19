@@ -129,6 +129,45 @@ fn highlight_color(base: Color, t: f32) -> Color {
     }
 }
 
+fn anim_boosts(cells: &[AnimCell], text: &[char]) -> Vec<f32> {
+    let n = text.len();
+    let mut own = vec![0.0f32; n];
+    for (i, c) in text.iter().enumerate() {
+        if *c == '\n' {
+            continue;
+        }
+        if let Some(cell) = cells.get(i) {
+            own[i] = cell_boost(*cell);
+        }
+    }
+    let mut out = own.clone();
+    let mut seg_start = 0usize;
+    for end in 0..=n {
+        if end < n && text[end] != '\n' {
+            continue;
+        }
+        for x in seg_start..end {
+            let mut v = own[x];
+            let from = x.saturating_sub(4).max(seg_start);
+            let to = (x + 4).min(end.saturating_sub(1));
+            for y in from..=to {
+                if y == x {
+                    continue;
+                }
+                let d = x.abs_diff(y) as f32;
+                let w = 1.0 - d / 5.0;
+                let spread = own[y] * w * w * 0.85;
+                if spread > v {
+                    v = spread;
+                }
+            }
+            out[x] = v;
+        }
+        seg_start = end + 1;
+    }
+    out
+}
+
 impl Renderer {
     fn index_color(&self, lo: &str, hi: &str, t: f64) -> Color {
         let spec = match crate::palette::ramp_spec(lo, hi, t) {
@@ -1128,6 +1167,7 @@ impl Renderer {
         }
         self.row_colors();
         let anim_cells = self.text_cells.clone();
+        let boosts = anim_boosts(&anim_cells, &text);
         let mut paras: Vec<(usize, usize)> = Vec::new();
         let mut start = 0;
         for (i, c) in text.iter().enumerate() {
@@ -1191,7 +1231,8 @@ impl Renderer {
                 }
                 let cell = anim_cells.get(s + off).copied().unwrap_or_default();
                 let modifier = cell_modifier(cell);
-                let fg = highlight_color(self.row_col[y], cell_boost(cell));
+                let boost = boosts.get(s + off).copied().unwrap_or(0.0);
+                let fg = highlight_color(self.row_col[y], boost);
                 let sym = c.encode_utf8(&mut enc);
                 put_cell(buf, cx, y, sym, fg, modifier);
                 cx += w;
@@ -1229,6 +1270,7 @@ impl Renderer {
         let x_end = (x_start + region_w).min(cols);
         let full = self.render_glyph(8).to_string();
         let cells = self.text_cells.clone();
+        let boosts = anim_boosts(&cells, &text);
         let any_motion = cells.iter().any(|c| {
             c.lift > 0.02 || c.pulse > 0.02 || c.active > 0.02 || c.shift.abs() > 0.02
         });
@@ -1282,7 +1324,7 @@ impl Renderer {
                 let box_w = if k + 1 < line.len() { (w + 1) * s } else { w * s };
                 let cell = cells.get(ci).copied().unwrap_or_default();
                 let modifier = cell_modifier(cell);
-                let boost = cell_boost(cell);
+                let boost = boosts.get(ci).copied().unwrap_or(0.0);
                 let em_h = (*h as f32) * sy as f32;
                 let dy = -(((0.05 * cell.lift + 0.035 * cell.pulse + 0.05 * cell.active) * em_h)
                     .round() as i32);
@@ -2211,9 +2253,16 @@ mod tests {
             Color::Rgb(rr, gg, bb) => assert!(rr > 100 && gg > 100 && bb > 100),
             other => panic!("expected bright rgb, got {:?}", other),
         }
-        let plain = &buf[((x0 + 1) as u16, 11u16)];
-        assert_eq!(plain.modifier, Modifier::empty());
-        assert_eq!(plain.fg, r.row_col[11]);
+        let near = &buf[((x0 + 1) as u16, 11u16)];
+        assert_eq!(near.modifier, Modifier::empty());
+        let far = &buf[((x0 + 2) as u16, 11u16)];
+        let level = |c: Color| match c {
+            Color::Rgb(r, _, _) => r,
+            other => panic!("expected rgb, got {:?}", other),
+        };
+        assert!(level(c.fg) > level(near.fg));
+        assert!(level(near.fg) > level(far.fg));
+        assert!(level(far.fg) > 0);
     }
 
     #[test]
