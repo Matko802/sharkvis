@@ -1135,12 +1135,12 @@ impl Renderer {
             seek_cell(y as u32, x0 as u32, out);
             let first = hi.get(s).copied().unwrap_or(0);
             let mut dim_on = first == 1;
-            let mut under_on = first == 2;
+            let mut bold_on = first == 2;
             if dim_on {
                 out.s(b"\x1b[2m");
             }
-            if under_on {
-                out.s(b"\x1b[4m");
+            if bold_on {
+                out.s(b"\x1b[1m");
             }
             out.s(&self.row_col[y]);
             let mut cx = x0;
@@ -1150,19 +1150,20 @@ impl Renderer {
                 }
                 let st = hi.get(s + off).copied().unwrap_or(0);
                 let m = 70 + st;
-                if st == 1 && !dim_on {
-                    out.s(b"\x1b[2m");
-                    dim_on = true;
-                } else if st != 1 && dim_on {
-                    out.s(b"\x1b[22m");
-                    dim_on = false;
-                }
-                if st == 2 && !under_on {
-                    out.s(b"\x1b[4m");
-                    under_on = true;
-                } else if st != 2 && under_on {
-                    out.s(b"\x1b[24m");
-                    under_on = false;
+                let want_dim = st == 1;
+                let want_bold = st == 2;
+                if want_dim != dim_on || want_bold != bold_on {
+                    if dim_on || bold_on {
+                        out.s(b"\x1b[22m");
+                    }
+                    if want_dim {
+                        out.s(b"\x1b[2m");
+                    }
+                    if want_bold {
+                        out.s(b"\x1b[1m");
+                    }
+                    dim_on = want_dim;
+                    bold_on = want_bold;
                 }
                 for _ in 0..Self::cell_width(*c) {
                     if cx >= x_end {
@@ -1173,11 +1174,8 @@ impl Renderer {
                 }
                 out.s(c.encode_utf8(&mut enc).as_bytes());
             }
-            if dim_on {
+            if dim_on || bold_on {
                 out.s(b"\x1b[22m");
-            }
-            if under_on {
-                out.s(b"\x1b[24m");
             }
         }
         for y in 0..rows {
@@ -1298,7 +1296,7 @@ impl Renderer {
                         if st == 1 {
                             out.s(b"\x1b[2m");
                         } else if st == 2 {
-                            out.s(b"\x1b[4m");
+                            out.s(b"\x1b[1m");
                         }
                         out.s(&self.row_col[y]);
                         for px in 0..box_w {
@@ -1316,10 +1314,8 @@ impl Renderer {
                                 out.s(b" ");
                             }
                         }
-                        if st == 1 {
+                        if st == 1 || st == 2 {
                             out.s(b"\x1b[22m");
-                        } else if st == 2 {
-                            out.s(b"\x1b[24m");
                         }
                     }
                 }
@@ -2224,8 +2220,10 @@ mod tests {
         assert!(text.contains("one "));
         assert!(text.contains("two"));
         assert!(text.contains(" three"));
-        assert!(text.contains("\x1b[4m"), "current word is underlined, got {:?}", &text[..text.len().min(160)]);
-        assert!(text.contains("\x1b[2m"), "upcoming words are faint, got {:?}", &text[..text.len().min(160)]);
+        assert!(text.contains("\x1b[1m"), "current word is bright, got {:?}", &text[..text.len().min(160)]);
+        assert!(text.contains("\x1b[2m"), "upcoming words are grey, got {:?}", &text[..text.len().min(160)]);
+        assert!(!text.contains("\x1b[4m"), "lyrics must not underline words");
+        assert!(!text.contains("\x1b[24m"), "lyrics must not reset underline");
     }
 
     #[test]
