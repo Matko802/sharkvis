@@ -170,9 +170,63 @@ fn pick_player(names: &[String], allow: &[String], status: impl Fn(&str) -> Opti
     paused_fallback
 }
 
-fn playing_player(allow: &[String]) -> Option<String> {
-    let names = player_list();
-    pick_player(&names, allow, player_status)
+#[derive(Default)]
+struct PlayerSelect {
+    active: Option<String>,
+    prev: HashMap<String, bool>,
+}
+
+impl PlayerSelect {
+    fn select(
+        &mut self,
+        names: &[String],
+        allow: &[String],
+        status: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        let mut ordered: Vec<String> = names.to_vec();
+        ordered.sort_by_key(|p| if p == "playerctld" { 0 } else { 1 });
+        let allowed = |p: &str| {
+            allow.is_empty() || allow.iter().any(|a| p == a || p.starts_with(a))
+        };
+        let mut statuses: HashMap<String, String> = HashMap::new();
+        let mut next_prev = HashMap::new();
+        for p in &ordered {
+            let Some(st) = status(p) else {
+                continue;
+            };
+            let playing = st == "playing";
+            next_prev.insert(p.clone(), playing);
+            statuses.insert(p.clone(), st);
+        }
+        let mut started: Option<String> = None;
+        for p in &ordered {
+            if !allowed(p) {
+                continue;
+            }
+            if statuses.get(p).is_some_and(|s| s == "playing")
+                && self.prev.get(p).copied() != Some(true)
+            {
+                started = Some(p.clone());
+                break;
+            }
+        }
+        self.prev = next_prev;
+        if let Some(p) = started {
+            self.active = Some(p.clone());
+            return Some(p);
+        }
+        if let Some(a) = self.active.clone() {
+            if allowed(&a) && ordered.iter().any(|p| *p == a) {
+                return Some(a);
+            }
+            self.active = None;
+        }
+        let picked = pick_player(&ordered, allow, |p| statuses.get(p).cloned());
+        if let Some(p) = &picked {
+            self.active = Some(p.clone());
+        }
+        picked
+    }
 }
 
 fn value_string(v: &Value<'_>) -> Option<String> {
@@ -243,15 +297,6 @@ fn fill_meta(t: &mut Track, player: &str) {
     t.present = true;
 }
 
-pub fn poll_track(allow: &[String]) -> Track {
-    let mut t = Track::default();
-    let Some(player) = playing_player(allow) else {
-        return t;
-    };
-    fill_meta(&mut t, &player);
-    t
-}
-
 pub fn poll_named(player: &str) -> Track {
     let mut t = Track::default();
     if player.trim().is_empty() {
@@ -290,6 +335,7 @@ impl TrackWorker {
         let cmd_thread = Arc::clone(&cmd);
         let handle = std::thread::spawn(move || {
             let mut track = Track::default();
+            let mut picker = PlayerSelect::default();
             let mut last_poll = Instant::now();
             let mut last_pos = Instant::now();
             loop {
@@ -304,28 +350,41 @@ impl TrackWorker {
                 };
                 if cmd.allow_init && last_poll.elapsed() >= Duration::from_millis(1000) {
                     last_poll = Instant::now();
-                    let fresh = match cmd.manual.clone() {
+                    let names = player_list();
+                    let picked = picker.select(&names, &cmd.allow, player_status);
+                    let chosen = match cmd.manual.clone() {
                         Some(m) => {
                             let t = poll_named(&m);
                             if t.present {
-                                t
+                                Some((m, t))
                             } else {
                                 if let Ok(mut g) = cmd_thread.lock() {
                                     g.manual = None;
                                 }
-                                poll_track(&cmd.allow)
+                                picked.map(|p| {
+                                    let t = poll_named(&p);
+                                    (p, t)
+                                })
                             }
                         }
-                        None => poll_track(&cmd.allow),
+                        None => picked.map(|p| {
+                            let t = poll_named(&p);
+                            (p, t)
+                        }),
                     };
+                    let selected = chosen.as_ref().map(|(p, _)| p.clone());
+                    let fresh = chosen.map(|(_, t)| t).unwrap_or_default();
                     if fresh.present {
                         track = fresh;
                         let _ = res_tx.send(track.clone());
                     } else if track.present {
-                        track.present = false;
-                        track.player.clear();
-                        track.art_url.clear();
-                        let _ = res_tx.send(track.clone());
+                        let keep = selected.as_deref() == Some(track.player.as_str());
+                        if !keep {
+                            track.present = false;
+                            track.player.clear();
+                            track.art_url.clear();
+                            let _ = res_tx.send(track.clone());
+                        }
                     }
                 }
                 if cmd.want_pos
@@ -459,6 +518,72 @@ mod tests {
             _ => None,
         };
         assert_eq!(pick_player(&names, &[], status), None);
+    }
+
+    #[test]
+    fn select_keeps_active_stopped_while_other_plays() {
+        let names = vec!["a".to_string(), "b".to_string()];
+        let mut sel = PlayerSelect::default();
+        let first = |p: &str| match p {
+            "a" => Some("playing".to_string()),
+            "b" => Some("playing".to_string()),
+            _ => None,
+        };
+        assert_eq!(sel.select(&names, &[], first), Some("a".to_string()));
+        let second = |p: &str| match p {
+            "a" => Some("stopped".to_string()),
+            "b" => Some("playing".to_string()),
+            _ => None,
+        };
+        assert_eq!(sel.select(&names, &[], second), Some("a".to_string()));
+    }
+
+    #[test]
+    fn select_switches_when_other_starts_playing() {
+        let names = vec!["a".to_string(), "b".to_string()];
+        let mut sel = PlayerSelect::default();
+        let first = |p: &str| match p {
+            "a" => Some("playing".to_string()),
+            "b" => Some("paused".to_string()),
+            _ => None,
+        };
+        assert_eq!(sel.select(&names, &[], first), Some("a".to_string()));
+        let second = |p: &str| match p {
+            "a" => Some("paused".to_string()),
+            "b" => Some("playing".to_string()),
+            _ => None,
+        };
+        assert_eq!(sel.select(&names, &[], second), Some("b".to_string()));
+    }
+
+    #[test]
+    fn select_falls_back_when_active_disappears() {
+        let names = vec!["a".to_string(), "b".to_string()];
+        let mut sel = PlayerSelect::default();
+        let first = |p: &str| match p {
+            "a" => Some("playing".to_string()),
+            "b" => Some("paused".to_string()),
+            _ => None,
+        };
+        assert_eq!(sel.select(&names, &[], first), Some("a".to_string()));
+        let gone = vec!["b".to_string()];
+        let second = |p: &str| (p == "b").then(|| "paused".to_string());
+        assert_eq!(sel.select(&gone, &[], second), Some("b".to_string()));
+    }
+
+    #[test]
+    fn select_respects_allow_list() {
+        let names = vec!["a".to_string(), "b".to_string()];
+        let mut sel = PlayerSelect::default();
+        let status = |p: &str| match p {
+            "a" => Some("playing".to_string()),
+            "b" => Some("playing".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            sel.select(&names, &["b".to_string()], status),
+            Some("b".to_string())
+        );
     }
 
     #[test]
