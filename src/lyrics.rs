@@ -2964,6 +2964,32 @@ mod worker_tests {
     }
 
     #[test]
+    fn no_word_timed_rows_use_static_highlight() {
+        let mut w = worker_with(vec![
+            LyricLine { t: 10.0, end: None, text: "plain line".to_string(), words: Vec::new() },
+            LyricLine { t: 20.0, end: None, text: "next line".to_string(), words: Vec::new() },
+        ]);
+        w.update_pos(15.0);
+        let rows = w.display_rows(&track_at(15.0), true);
+        let current = rows.iter().find(|r| r.current).expect("current row");
+        assert_eq!(current.text, "plain line");
+        assert_eq!(current.lit, "plain line".chars().count());
+        assert_eq!(current.hot_start, usize::MAX);
+        assert_eq!(current.hot_end, usize::MAX);
+        assert_eq!(current.cells.len(), "plain line".chars().count());
+        assert!(
+            current
+                .cells
+                .iter()
+                .all(|c| *c == crate::lyric_anim::AnimCell::default()),
+            "line-timed lyrics must not carry expressive animation"
+        );
+        let context: Vec<_> = rows.iter().filter(|r| !r.current).collect();
+        assert!(!context.is_empty());
+        assert!(context.iter().all(|r| r.text == "next line" || r.text.is_empty()));
+    }
+
+    #[test]
     fn word_timed_rows_mark_progress() {
         let mut w = worker_with(vec![LyricLine {
             t: 10.0,

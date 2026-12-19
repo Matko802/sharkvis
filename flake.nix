@@ -18,6 +18,7 @@
           version = "3.0.1";
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = [ pkgs.cmake pkgs.nasm ];
           meta = {
             mainProgram = "sharkvis";
             description = "Terminal audio spectrum analyzer";

@@ -16,6 +16,7 @@ type Pair = (Rgb, Rgb);
 
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 const ARTWORK_FALLBACK_SEED: MaterialRgb = MaterialRgb::new(0x42, 0x85, 0xF4);
+const DEFAULT_THEME_SEED: MaterialRgb = MaterialRgb::new(0x67, 0x50, 0xA4);
 
 #[derive(Clone, Copy)]
 enum Extract {
@@ -238,26 +239,72 @@ fn resolve_art(url: &str) -> Option<PathBuf> {
     }
 }
 
-fn select_artwork_seed(img: &image::RgbaImage) -> MaterialRgb {
-    let w = img.width() as usize;
-    let h = img.height() as usize;
-    if w == 0 || h == 0 {
-        return ARTWORK_FALLBACK_SEED;
+fn decode_turbojpeg(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let img = turbojpeg::decompress(bytes, turbojpeg::PixelFormat::RGBA).ok()?;
+    let width = u32::try_from(img.width).ok()?;
+    let height = u32::try_from(img.height).ok()?;
+    let row_bytes = width.checked_mul(4)? as usize;
+    if img.pitch < row_bytes {
+        return None;
     }
-    let sample_w = w.min(128);
-    let sample_h = h.min(128);
-    let mut colors = indexmap::IndexMap::with_hasher(Default::default());
-    for sy in 0..sample_h {
-        let y = (sy * h / sample_h) as u32;
-        for sx in 0..sample_w {
-            let x = (sx * w / sample_w) as u32;
-            let px = img.get_pixel(x, y).0;
-            if px[3] < 128 {
-                continue;
-            }
-            let rgb = MaterialRgb::new(px[0], px[1], px[2]);
-            *colors.entry(rgb).or_insert(0u32) += 1;
+    let pixels = if img.pitch == row_bytes {
+        img.pixels
+    } else {
+        let mut pixels = Vec::with_capacity(row_bytes.checked_mul(height as usize)?);
+        for row in img.pixels.chunks_exact(img.pitch) {
+            pixels.extend_from_slice(&row[..row_bytes]);
         }
+        pixels
+    };
+    if pixels.len() != row_bytes * height as usize {
+        return None;
+    }
+    image::RgbaImage::from_raw(width, height, pixels)
+}
+
+fn decode_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        if let Some(img) = decode_turbojpeg(bytes) {
+            return Some(img);
+        }
+    }
+    image::load_from_memory(bytes).ok().map(|img| img.to_rgba8())
+}
+
+fn artwork_sample(img: &image::RgbaImage) -> image::RgbaImage {
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 {
+        return img.clone();
+    }
+    let scale = (128.0 / f64::from(w)).min(128.0 / f64::from(h));
+    let out_w = ((f64::from(w) * scale) as u32).max(1);
+    let out_h = ((f64::from(h) * scale) as u32).max(1);
+    let mut out = image::RgbaImage::new(out_w, out_h);
+    if out_w == w && out_h == h {
+        return img.clone();
+    }
+    for dy in 0..out_h {
+        let sy = (((f64::from(dy) + 0.5) * f64::from(h) / f64::from(out_h)).floor() as u32)
+            .min(h - 1);
+        for dx in 0..out_w {
+            let sx = (((f64::from(dx) + 0.5) * f64::from(w) / f64::from(out_w)).floor() as u32)
+                .min(w - 1);
+            out.put_pixel(dx, dy, *img.get_pixel(sx, sy));
+        }
+    }
+    out
+}
+
+fn select_artwork_seed(img: &image::RgbaImage) -> MaterialRgb {
+    let prepared = artwork_sample(img);
+    let mut colors = indexmap::IndexMap::with_hasher(Default::default());
+    for px in prepared.pixels() {
+        if px.0[3] < 128 {
+            continue;
+        }
+        let rgb = MaterialRgb::new(px.0[0], px.0[1], px.0[2]);
+        *colors.entry(rgb).or_insert(0u32) += 1;
     }
     if colors.is_empty() {
         return ARTWORK_FALLBACK_SEED;
@@ -281,16 +328,61 @@ fn artwork_palette_style(seed: MaterialRgb) -> Variant {
     }
 }
 
-fn metrolist_pair(img: &image::RgbaImage) -> Pair {
-    let seed = select_artwork_seed(img);
-    let scheme = DynamicScheme::from_spec(
+fn linear_channel(channel: u8) -> f64 {
+    let value = f64::from(channel) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn luminance(color: MaterialRgb) -> f64 {
+    0.2126 * linear_channel(color.red)
+        + 0.7152 * linear_channel(color.green)
+        + 0.0722 * linear_channel(color.blue)
+}
+
+fn contrast_ratio(a: MaterialRgb, b: MaterialRgb) -> f64 {
+    let a = luminance(a);
+    let b = luminance(b);
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn scheme_is_legible(scheme: &DynamicScheme, is_dark: bool) -> bool {
+    (luminance(scheme.surface()) < luminance(scheme.on_surface())) == is_dark
+        && contrast_ratio(scheme.on_surface(), scheme.surface()) >= 4.0
+        && contrast_ratio(scheme.on_background(), scheme.background()) >= 4.0
+        && contrast_ratio(scheme.on_surface(), scheme.surface_container_highest()) >= 4.0
+        && contrast_ratio(scheme.on_primary(), scheme.primary()) >= 4.0
+        && contrast_ratio(scheme.on_primary_container(), scheme.primary_container()) >= 4.0
+        && contrast_ratio(scheme.on_secondary_container(), scheme.secondary_container()) >= 4.0
+        && contrast_ratio(scheme.on_surface_variant(), scheme.surface()) >= 2.5
+        && contrast_ratio(scheme.primary(), scheme.surface()) >= 2.5
+}
+
+fn build_scheme(seed: MaterialRgb, variant: Variant, is_dark: bool) -> DynamicScheme {
+    DynamicScheme::from_spec(
         Hct::new(seed),
-        artwork_palette_style(seed),
-        true,
+        variant,
+        is_dark,
         Some(0.0),
         Platform::Phone,
         SpecVersion::Spec2025,
-    );
+    )
+}
+
+fn dynamic_scheme(seed: MaterialRgb, variant: Variant, is_dark: bool) -> DynamicScheme {
+    let scheme = build_scheme(seed, variant, is_dark);
+    if seed == DEFAULT_THEME_SEED || scheme_is_legible(&scheme, is_dark) {
+        return scheme;
+    }
+    build_scheme(DEFAULT_THEME_SEED, variant, is_dark)
+}
+
+fn metrolist_pair(img: &image::RgbaImage) -> Pair {
+    let seed = select_artwork_seed(img);
+    let scheme = dynamic_scheme(seed, artwork_palette_style(seed), true);
     let primary = MaterialDynamicColors::primary().get_rgb(&scheme);
     let container = MaterialDynamicColors::primary_container().get_rgb(&scheme);
     let a = (primary.red, primary.green, primary.blue);
@@ -309,16 +401,15 @@ fn extract_art(url: &str) -> Extract {
     let Ok(bytes) = std::fs::read(&path) else {
         return Extract::Failed;
     };
-    let img = match image::load_from_memory(&bytes) {
-        Ok(img) => img,
-        Err(_) => {
+    let img = match decode_rgba(&bytes) {
+        Some(img) => img,
+        None => {
             if url.starts_with("http://") || url.starts_with("https://") {
                 let _ = std::fs::remove_file(&path);
             }
             return Extract::Failed;
         }
     };
-    let img = img.to_rgba8();
     Extract::Pair(metrolist_pair(&img))
 }
 
@@ -350,6 +441,32 @@ mod tests {
         let got = metrolist_pair(&img);
         assert_eq!(got, ((0xff, 0x6e, 0xa9), (0xff, 0x88, 0xb5)));
         assert!(lum(got.0) <= lum(got.1));
+    }
+
+    #[test]
+    fn artwork_sampling_matches_coil_exact_fit() {
+        let img = solid(3, 1, (200, 100, 50));
+        let sampled = artwork_sample(&img);
+        assert_eq!((sampled.width(), sampled.height()), (128, 42));
+        let big = solid(100, 100, (10, 20, 30));
+        let sampled = artwork_sample(&big);
+        assert_eq!((sampled.width(), sampled.height()), (128, 128));
+        assert_eq!(sampled.get_pixel(127, 127).0, [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn jpeg_decode_matches_libjpeg_turbo() {
+        let img = solid(16, 16, (200, 80, 30));
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 87);
+        encoder.encode_image(&img).unwrap();
+        let decoded = decode_rgba(&bytes).unwrap();
+        let reference = turbojpeg::decompress(&bytes, turbojpeg::PixelFormat::RGBA).unwrap();
+        let mut pixels = Vec::new();
+        for row in reference.pixels.chunks_exact(reference.pitch) {
+            pixels.extend_from_slice(&row[..reference.width * 4]);
+        }
+        assert_eq!(decoded.as_raw(), &pixels);
     }
 
     #[test]

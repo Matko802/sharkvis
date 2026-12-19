@@ -15,6 +15,7 @@ ratatui = "0.29"
 zbus = "5"
 material-colors = { version = "0.5.0", features = ["quantize"] }
 indexmap = "2.14.2"
+turbojpeg = "1.6.0"
 
 [profile.release]
 opt-level = "s"

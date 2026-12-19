@@ -87,20 +87,17 @@ fn put_cell(buf: &mut Buffer, x: usize, y: usize, symbol: &str, fg: Color, modif
 }
 
 fn cell_modifier(cell: AnimCell) -> Modifier {
+    if cell.state == STATE_UNLIT {
+        return Modifier::DIM;
+    }
     let mut m = match cell.state {
-        STATE_UNLIT => Modifier::DIM,
-        STATE_TRANSITION => Modifier::BOLD,
+        STATE_LIT | STATE_TRANSITION => Modifier::BOLD,
         _ => Modifier::empty(),
     };
     let pulse = cell.pulse.max(0.0);
     let growing = cell.heavy && cell.grow > 0.0 && cell.grow < 1.0;
     if growing || pulse > 0.12 || cell.active > 0.1 || cell.glow > 0.08 || cell.band > 0.15 {
         m |= Modifier::BOLD;
-    }
-    if m.contains(Modifier::DIM)
-        && (pulse > 0.12 || cell.glow > 0.05 || cell.band > 0.1 || cell.active > 0.1)
-    {
-        m.remove(Modifier::DIM);
     }
     m
 }
@@ -112,6 +109,13 @@ fn cell_boost(cell: AnimCell) -> f32 {
         + pulse * 0.35
         + cell.active.max(0.0) * 0.18)
         .clamp(0.0, 0.88)
+}
+
+fn cell_motion(cell: AnimCell, em_h: f32, box_w: f32) -> (i32, i32) {
+    let dy = -(((0.05 * cell.lift + 0.035 * cell.pulse + 0.05 * cell.active) * em_h).round()
+        as i32);
+    let dx = (cell.shift * 0.08 * box_w).round() as i32;
+    (dx, dy)
 }
 
 fn highlight_color(base: Color, t: f32) -> Color {
@@ -750,8 +754,8 @@ impl Renderer {
         }
         match unifont::get_glyph(c) {
             Some(gl) => {
-                let w = gl.get_width();
-                (BigGlyph::Uni(gl), w, 16)
+                let w = (gl.get_width() / 2).max(1);
+                (BigGlyph::Uni(gl), w, 8)
             }
             None => (BigGlyph::Blank, 5, 7),
         }
@@ -776,39 +780,39 @@ impl Renderer {
         }
     }
 
-    fn glyph_outline_on(
+    fn glyph_draw_on(
         g: &BigGlyph,
         x: usize,
         y: usize,
         w: usize,
-        h: usize,
-        scale_x: usize,
-        scale_y: usize,
-        row_in_px: usize,
+        lh: usize,
+        s: usize,
+        sy: usize,
     ) -> bool {
-        let gx = x / scale_x;
-        let gy = y / scale_y;
-        if !Self::glyph_on(g, gx, gy, h) {
-            return false;
+        match g {
+            BigGlyph::Block(_) => Self::glyph_on(g, x / s, y / sy, lh),
+            BigGlyph::Blank => false,
+            BigGlyph::Uni(gl) => {
+                let out_w = w * s;
+                let out_h = lh * sy;
+                if x >= out_w || y >= out_h {
+                    return false;
+                }
+                let src_w = gl.get_width();
+                let src_h = 16usize;
+                let x0 = x * src_w / out_w;
+                let x1 = ((x + 1) * src_w / out_w).max(x0 + 1).min(src_w);
+                let y0 = y * src_h / out_h;
+                let y1 = ((y + 1) * src_h / out_h).max(y0 + 1).min(src_h);
+                let mut on = false;
+                for yy in y0..y1 {
+                    for xx in x0..x1 {
+                        on |= gl.get_pixel(xx, yy);
+                    }
+                }
+                on
+            }
         }
-        let cell_w = w * scale_x;
-        let left = x > 0 && Self::glyph_on(g, (x - 1) / scale_x, gy, h);
-        let right = x + 1 < cell_w && Self::glyph_on(g, (x + 1) / scale_x, gy, h);
-        let up = if row_in_px > 0 {
-            true
-        } else if gy > 0 {
-            Self::glyph_on(g, gx, gy - 1, h)
-        } else {
-            false
-        };
-        let down = if row_in_px + 1 < scale_y {
-            true
-        } else if gy + 1 < h {
-            Self::glyph_on(g, gx, gy + 1, h)
-        } else {
-            false
-        };
-        !(left && right && up && down)
     }
 
     fn cell_width(c: char) -> usize {
@@ -1020,8 +1024,18 @@ impl Renderer {
             }
         }
         let lines = wrap_all(region_w.max(1));
-        let keep = (rows / (8 * ys)).max(1);
-        if lines.len() <= keep {
+        if lines.is_empty() {
+            return (1, lines);
+        }
+        let hs: Vec<usize> = lines
+            .iter()
+            .map(|l| Self::line_height(l, &heights) * ys)
+            .collect();
+        let mut total = lines.len().saturating_sub(1) * ys;
+        for h in &hs {
+            total += h;
+        }
+        if total <= rows {
             return (1, lines);
         }
         let mut fi = 0;
@@ -1030,8 +1044,26 @@ impl Renderer {
                 fi = i;
             }
         }
-        let start = fi.saturating_sub(keep - 1);
-        (1, lines[start..(start + keep).min(lines.len())].to_vec())
+        let mut lo = fi;
+        let mut hi = fi;
+        let mut used = hs[fi];
+        loop {
+            let mut grew = false;
+            if hi + 1 < lines.len() && used + ys + hs[hi + 1] <= rows {
+                hi += 1;
+                used += ys + hs[hi];
+                grew = true;
+            }
+            if lo > 0 && used + ys + hs[lo - 1] <= rows {
+                lo -= 1;
+                used += ys + hs[lo];
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
+        (1, lines[lo..=hi].to_vec())
     }
 
     fn spin_frame(elapsed_ms: u128) -> usize {
@@ -1243,12 +1275,37 @@ impl Renderer {
             spans.truncate(rows);
         }
         let x_end = (x_start + region_w).min(cols);
-        let top = rows.saturating_sub(spans.len()) / 2;
+        let em_h = rows as f32;
+        let box_w = em_h * 6.0 / 7.0;
+        let cur_span = spans
+            .iter()
+            .position(|&(s, e)| self.focus >= s && self.focus < e)
+            .unwrap_or(0);
+        let max_up = spans
+            .get(cur_span)
+            .map(|&(s, e)| {
+                (0..e.saturating_sub(s))
+                    .map(|off| {
+                        let cell = anim_cells.get(s + off).copied().unwrap_or_default();
+                        let (_, dy) = cell_motion(cell, em_h, box_w);
+                        (-dy).max(0) as usize
+                    })
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let headroom = max_up.min(rows.saturating_sub(spans.len()));
+        let top = (rows.saturating_sub(spans.len()) / 2).saturating_sub(headroom);
+        let mut y = top;
         let mut enc = [0u8; 4];
         for (li, &(s, e)) in spans.iter().enumerate() {
+            if li == cur_span {
+                y += headroom;
+            }
             let line = &text[s..e];
-            let y = top + li;
-            if y >= rows {
+            let base_y = y;
+            y += 1;
+            if base_y >= rows {
                 break;
             }
             let cells: usize = line.iter().map(|&c| Self::cell_width(c)).sum();
@@ -1259,23 +1316,26 @@ impl Renderer {
             };
             let mut cx = x0;
             for (off, c) in line.iter().enumerate() {
-                if cx >= x_end {
-                    break;
-                }
                 let w = Self::cell_width(*c);
-                if cx + w > x_end {
-                    break;
-                }
                 let cell = anim_cells.get(s + off).copied().unwrap_or_default();
-                let modifier = cell_modifier(cell);
-                let boost = if cell.state == STATE_UNLIT {
-                    0.0
-                } else {
-                    boosts.get(s + off).copied().unwrap_or(0.0)
-                };
-                let fg = highlight_color(self.row_col[y], boost);
-                let sym = c.encode_utf8(&mut enc);
-                put_cell(buf, cx, y, sym, fg, modifier);
+                let (dx, dy) = cell_motion(cell, em_h, box_w);
+                let xd = cx as i32 + dx;
+                let yd = base_y as i32 + dy;
+                if xd >= x_start as i32
+                    && xd + w as i32 <= x_end as i32
+                    && yd >= 0
+                    && yd < rows as i32
+                {
+                    let modifier = cell_modifier(cell);
+                    let boost = if cell.state == STATE_UNLIT {
+                        0.0
+                    } else {
+                        boosts.get(s + off).copied().unwrap_or(0.0)
+                    };
+                    let fg = highlight_color(self.row_col[base_y], boost);
+                    let sym = c.encode_utf8(&mut enc);
+                    put_cell(buf, xd as usize, yd as usize, sym, fg, modifier);
+                }
                 cx += w;
             }
         }
@@ -1364,17 +1424,14 @@ impl Renderer {
                 let (g, w, h) = &gs[k];
                 let box_w = if k + 1 < line.len() { (w + 1) * s } else { w * s };
                 let cell = cells.get(ci).copied().unwrap_or_default();
-                let outline = matches!(cell.state, STATE_LIT | STATE_TRANSITION);
-                let modifier = if outline { Modifier::empty() } else { cell_modifier(cell) };
+                let modifier = cell_modifier(cell);
                 let boost = if cell.state == STATE_UNLIT {
                     0.0
                 } else {
                     boosts.get(ci).copied().unwrap_or(0.0)
                 };
                 let em_h = (*h as f32) * sy as f32;
-                let dy = -(((0.05 * cell.lift + 0.035 * cell.pulse + 0.05 * cell.active) * em_h)
-                    .round() as i32);
-                let dx = (cell.shift * 0.08 * box_w as f32).round() as i32;
+                let (dx, dy) = cell_motion(cell, em_h, box_w as f32);
                 for gr in 0..lh {
                     for pr in 0..sy {
                         let base_y = y0 + gr * sy + pr;
@@ -1392,11 +1449,8 @@ impl Renderer {
                             if xd < x_start as i32 || xd >= x_end as i32 {
                                 continue;
                             }
-                            let on = if outline {
-                                Self::glyph_outline_on(g, px, gr * sy + pr, *w, lh, s, sy, pr)
-                            } else {
-                                Self::glyph_on(g, px / s, gr, lh)
-                            };
+                            let py = gr * sy + pr;
+                            let on = Self::glyph_draw_on(g, px, py, *w, lh, s, sy);
                             if on {
                                 put_cell(buf, xd as usize, y, &full, fg, modifier);
                             }
@@ -2199,7 +2253,7 @@ mod tests {
             let c = &buf[(x as u16, 11u16)];
             if c.symbol() != " " {
                 assert_eq!(c.fg, r.row_col[11]);
-                assert_eq!(c.modifier, Modifier::empty(), "current line keeps full style");
+                assert_eq!(c.modifier, Modifier::BOLD, "current line keeps full style");
             }
         }
     }
@@ -2216,9 +2270,7 @@ mod tests {
         assert!(row.contains("one ") && row.contains("two") && row.contains(" three"));
         for i in 0..13usize {
             let c = &buf[((x0 + i) as u16, 11u16)];
-            let want = if i < 4 {
-                Modifier::empty()
-            } else if i < 7 {
+            let want = if i < 7 {
                 Modifier::BOLD
             } else {
                 Modifier::DIM
@@ -2264,10 +2316,8 @@ mod tests {
             let c = &buf[((x0 + i) as u16, 11u16)];
             let want = if i == 0 {
                 Modifier::DIM
-            } else if i == 1 {
-                Modifier::BOLD
             } else {
-                Modifier::empty()
+                Modifier::BOLD
             };
             assert_eq!(c.modifier, want, "animation state at {}", i);
         }
@@ -2305,7 +2355,7 @@ mod tests {
             other => panic!("expected bright rgb, got {:?}", other),
         }
         let near = &buf[((x0 + 1) as u16, 11u16)];
-        assert_eq!(near.modifier, Modifier::empty());
+        assert_eq!(near.modifier, Modifier::BOLD);
         let far = &buf[((x0 + 2) as u16, 11u16)];
         let level = |c: Color| match c {
             Color::Rgb(r, _, _) => r,
@@ -2346,6 +2396,80 @@ mod tests {
     }
 
     #[test]
+    fn active_syllable_leaves_unsung_letters_dim() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.grad_lo = 0;
+        r.grad_hi = 0;
+        let sung = AnimCell::with_state(STATE_LIT);
+        let ahead = AnimCell {
+            state: STATE_UNLIT,
+            active: 1.0,
+            pulse: 0.5,
+            glow: 0.5,
+            band: 0.5,
+            ..AnimCell::default()
+        };
+        r.set_anim_cells(&[("ab".to_string(), true, vec![sung, ahead])]);
+        r.text_small = true;
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        let find = |ch: &str| -> (u16, u16) {
+            for y in 0..r.rows as u16 {
+                for x in 0..r.cols as u16 {
+                    if buf[(x, y)].symbol() == ch {
+                        return (x, y);
+                    }
+                }
+            }
+            panic!("symbol {ch} must be visible");
+        };
+        let (ax, ay) = find("a");
+        let (bx, by) = find("b");
+        assert_eq!(buf[(ax, ay)].modifier, Modifier::BOLD);
+        assert_eq!(buf[(bx, by)].modifier, Modifier::DIM);
+        assert_eq!(buf[(bx, by)].fg, r.row_col[ay as usize]);
+    }
+
+    #[test]
+    fn line_synced_basic_highlight_is_static() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.grad_lo = 0;
+        r.grad_hi = 0;
+        let len = "plain line".chars().count();
+        r.set_anim_cells(&[
+            ("prev".to_string(), false, Vec::new()),
+            ("plain line".to_string(), true, vec![AnimCell::default(); len]),
+            ("next".to_string(), false, Vec::new()),
+        ]);
+        r.text_small = true;
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        let text_rows: Vec<usize> = (0..r.rows)
+            .filter(|&y| {
+                let t = row_text(&buf, y);
+                !t.trim().is_empty()
+            })
+            .collect();
+        assert_eq!(text_rows.len(), 3, "each lyric line occupies one static row");
+        let cur = text_rows[1];
+        let row = row_text(&buf, cur);
+        let x0 = row.find("plain line").expect("current line must be visible");
+        for i in 0..len {
+            let c = &buf[((x0 + i) as u16, cur as u16)];
+            assert_eq!(c.modifier, Modifier::BOLD);
+            assert_eq!(c.fg, r.row_col[cur]);
+        }
+        for &y in [text_rows[0], text_rows[2]].iter() {
+            for x in 0..r.cols as u16 {
+                let c = &buf[(x, y as u16)];
+                if c.symbol() != " " {
+                    assert_eq!(c.modifier, Modifier::DIM);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn big_text_bounces_active_cells() {
         let mut r = Renderer::new(40, 80, 2, 1, 8);
         r.grad_lo = 0x000000;
@@ -2380,36 +2504,76 @@ mod tests {
     }
 
     #[test]
-    fn big_text_outlines_sung_letters() {
+    fn small_text_bounces_active_cells() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.grad_lo = 0;
+        r.grad_hi = 0;
+        r.set_text("A");
+        r.text_small = true;
+        let first_row = |buf: &Buffer| -> usize {
+            for y in 0..24usize {
+                for x in 0..80usize {
+                    if buf[(x as u16, y as u16)].symbol() == "A" {
+                        return y;
+                    }
+                }
+            }
+            usize::MAX
+        };
+        let mut still = blank(&r);
+        r.draw_small_text(0, 80, &mut still);
+        let rest = first_row(&still);
+        let lifted = AnimCell {
+            state: STATE_LIT,
+            active: 1.0,
+            ..AnimCell::default()
+        };
+        r.set_anim_cells(&[("A".to_string(), true, vec![lifted])]);
+        let mut moving = blank(&r);
+        r.draw_small_text(0, 80, &mut moving);
+        assert!(first_row(&moving) < rest, "active syllable must lift upward");
+    }
+
+    #[test]
+    fn big_text_bolds_sung_letters() {
         let mut r = Renderer::new(40, 80, 2, 1, 8);
         r.text_size = 3;
         let full = r.render_glyph(8).to_string();
-        let count = |buf: &Buffer| {
-            buf.content.iter().filter(|c| c.symbol() == full).count()
-        };
-        r.set_anim_cells(&[(
-            "I".to_string(),
-            true,
-            vec![AnimCell::with_state(STATE_LIT)],
-        )]);
-        let mut lit = blank(&r);
-        r.draw_text(0, 80, &mut lit);
-        r.set_anim_cells(&[(
-            "I".to_string(),
-            true,
-            vec![AnimCell::with_state(STATE_UNLIT)],
-        )]);
-        let mut unlit = blank(&r);
-        r.draw_text(0, 80, &mut unlit);
-        assert!(count(&lit) > 0, "sung glyph must draw outline cells");
-        assert!(count(&lit) < count(&unlit), "outline must hollow the glyph");
-        assert!(
-            lit.content
-                .iter()
-                .filter(|c| c.symbol() == full)
-                .all(|c| !c.modifier.contains(Modifier::BOLD)),
-            "outlined sung letters must not be bold"
-        );
+        for ch in ["I", "A", "中", "é"] {
+            let count = |buf: &Buffer| {
+                buf.content.iter().filter(|c| c.symbol() == full).count()
+            };
+            r.set_text(ch);
+            r.set_anim_cells(&[(
+                ch.to_string(),
+                true,
+                vec![AnimCell::with_state(STATE_LIT)],
+            )]);
+            let mut lit = blank(&r);
+            r.draw_text(0, 80, &mut lit);
+            r.set_anim_cells(&[(
+                ch.to_string(),
+                true,
+                vec![AnimCell::with_state(STATE_UNLIT)],
+            )]);
+            let mut unlit = blank(&r);
+            r.draw_text(0, 80, &mut unlit);
+            assert!(count(&lit) > 0, "sung glyph {} must draw cells", ch);
+            assert_eq!(
+                count(&lit),
+                count(&unlit),
+                "sung glyph {} must stay solid, not outlined",
+                ch
+            );
+            assert!(
+                lit.content
+                    .iter()
+                    .filter(|c| c.symbol() == full)
+                    .all(|c| c.modifier.contains(Modifier::BOLD)),
+                "sung letter {} must be bold",
+                ch
+            );
+        }
     }
 
     #[test]
@@ -2444,7 +2608,7 @@ mod tests {
             let c = &buf[(x as u16, 11u16)];
             if c.symbol() != " " {
                 assert_eq!(c.fg, Color::Cyan);
-                assert_eq!(c.modifier, Modifier::empty());
+                assert_eq!(c.modifier, Modifier::BOLD);
             }
         }
         assert!(
@@ -2472,8 +2636,8 @@ mod tests {
         assert_eq!(Renderer::glyph_wh('A'), (5, 7));
         assert_eq!(Renderer::glyph_wh(' '), (5, 7));
         assert_eq!(Renderer::glyph_wh('é'), (5, 7));
-        assert_eq!(Renderer::glyph_wh('中'), (16, 16));
-        assert_eq!(Renderer::glyph_wh('あ'), (16, 16));
+        assert_eq!(Renderer::glyph_wh('中'), (8, 8));
+        assert_eq!(Renderer::glyph_wh('あ'), (8, 8));
         assert_eq!(Renderer::glyph_wh('Ä'), (5, 7));
         assert_eq!(Renderer::glyph_wh('\u{10FFFF}'), (5, 7));
     }
@@ -2489,10 +2653,10 @@ mod tests {
     }
 
     #[test]
-    fn mixed_line_picks_tall_scale() {
+    fn mixed_line_picks_fitting_scale() {
         let text: Vec<char> = "A中".chars().collect();
         let (s, lines) = Renderer::layout_text(&text, 80, 24, 1, 0, 1);
-        assert_eq!(s, 1);
+        assert_eq!(s, 3);
         assert_eq!(lines, vec![vec![0, 1]]);
     }
 
@@ -2697,6 +2861,29 @@ mod layout_tests {
         assert_eq!(s, 1);
         assert!(lines.len() >= 2);
         assert!(lines.concat().contains(&0));
+    }
+
+    #[test]
+    fn japanese_text_fits_big_mode() {
+        let text = chars("あいうえおかきくけこさしすせそたちつてと");
+        for focus in [0usize, 9, 19] {
+            let (s, lines) = Renderer::layout_text(&text, 80, 24, focus, 0, 1);
+            assert!(!lines.is_empty());
+            assert!(lines.concat().contains(&focus), "focus must stay visible");
+            let heights: Vec<usize> = text.iter().map(|c| Renderer::glyph_wh(*c).1).collect();
+            let widths: Vec<usize> = text.iter().map(|c| Renderer::glyph_wh(*c).0).collect();
+            let total_h: usize = lines
+                .iter()
+                .map(|l| Renderer::line_height(l, &heights) * s)
+                .sum::<usize>()
+                + lines.len().saturating_sub(1) * s;
+            assert!(total_h <= 24, "japanese text overflowed rows: {}", total_h);
+            for line in &lines {
+                let w: usize = line.iter().map(|&i| widths[i]).sum::<usize>()
+                    + line.len().saturating_sub(1);
+                assert!(w * s <= 80, "japanese line overflowed width: {}", w * s);
+            }
+        }
     }
 
     #[test]
