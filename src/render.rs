@@ -89,7 +89,7 @@ fn put_cell(buf: &mut Buffer, x: usize, y: usize, symbol: &str, fg: Color, modif
 fn cell_modifier(cell: AnimCell) -> Modifier {
     let mut m = match cell.state {
         STATE_UNLIT => Modifier::DIM,
-        STATE_TRANSITION => Modifier::BOLD,
+        STATE_LIT | STATE_TRANSITION => Modifier::BOLD,
         _ => Modifier::empty(),
     };
     let pulse = cell.pulse.max(0.0);
@@ -2148,7 +2148,7 @@ mod tests {
             let c = &buf[(x as u16, 11u16)];
             if c.symbol() != " " {
                 assert_eq!(c.fg, r.row_col[11]);
-                assert_eq!(c.modifier, Modifier::empty(), "current line keeps full style");
+                assert_eq!(c.modifier, Modifier::BOLD, "current line keeps full style");
             }
         }
     }
@@ -2165,9 +2165,7 @@ mod tests {
         assert!(row.contains("one ") && row.contains("two") && row.contains(" three"));
         for i in 0..13usize {
             let c = &buf[((x0 + i) as u16, 11u16)];
-            let want = if i < 4 {
-                Modifier::empty()
-            } else if i < 7 {
+            let want = if i < 7 {
                 Modifier::BOLD
             } else {
                 Modifier::DIM
@@ -2213,10 +2211,8 @@ mod tests {
             let c = &buf[((x0 + i) as u16, 11u16)];
             let want = if i == 0 {
                 Modifier::DIM
-            } else if i == 1 {
-                Modifier::BOLD
             } else {
-                Modifier::empty()
+                Modifier::BOLD
             };
             assert_eq!(c.modifier, want, "animation state at {}", i);
         }
@@ -2254,7 +2250,7 @@ mod tests {
             other => panic!("expected bright rgb, got {:?}", other),
         }
         let near = &buf[((x0 + 1) as u16, 11u16)];
-        assert_eq!(near.modifier, Modifier::empty());
+        assert_eq!(near.modifier, Modifier::BOLD);
         let far = &buf[((x0 + 2) as u16, 11u16)];
         let level = |c: Color| match c {
             Color::Rgb(r, _, _) => r,
@@ -2331,7 +2327,7 @@ mod tests {
             let c = &buf[(x as u16, 11u16)];
             if c.symbol() != " " {
                 assert_eq!(c.fg, Color::Cyan);
-                assert_eq!(c.modifier, Modifier::empty());
+                assert_eq!(c.modifier, Modifier::BOLD);
             }
         }
         assert!(
