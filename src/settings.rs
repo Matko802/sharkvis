@@ -217,6 +217,43 @@ fn color_for_spec(spec: &str) -> Color {
     }
 }
 
+fn gradient_color(lo: Color, hi: Color, steps: u32, t: f64) -> Color {
+    let n = steps.clamp(1, 256) as f64;
+    let t = t.clamp(0.0, 1.0);
+    let q = if n <= 1.0 {
+        0.0
+    } else {
+        (t * n).floor().min(n - 1.0) / (n - 1.0)
+    };
+    lerp_color(lo, hi, q)
+}
+
+#[derive(Clone, Copy)]
+struct SettingsTheme {
+    lo: Color,
+    hi: Color,
+    steps: u32,
+}
+
+impl SettingsTheme {
+    fn new(lo: Color, hi: Color, cfg: &Config) -> Self {
+        let steps = if colors_mode(&cfg.colors) == 1 {
+            2
+        } else {
+            cfg.gradient_amt.max(1)
+        };
+        Self { lo, hi, steps }
+    }
+
+    fn at(&self, t: f64) -> Color {
+        gradient_color(self.lo, self.hi, self.steps, t)
+    }
+
+    fn high(&self) -> Color {
+        self.at(1.0)
+    }
+}
+
 fn freq_frac(f: u32) -> f64 {
     let lo = 20f64.ln();
     let hi = 20000f64.ln();
@@ -257,8 +294,7 @@ fn progress(cfg: &Config, id: usize) -> Option<f64> {
 fn gauge_spans(
     frac: f64,
     width: usize,
-    lo: Color,
-    hi: Color,
+    theme: SettingsTheme,
     selected: bool,
     contrast: Color,
 ) -> Vec<Span<'static>> {
@@ -271,7 +307,7 @@ fn gauge_spans(
         if i < filled {
             if selected {
                 spans.push(Span::styled(
-                    "█",
+                    "━",
                     Style::default().fg(contrast).add_modifier(Modifier::BOLD),
                 ));
             } else {
@@ -280,10 +316,7 @@ fn gauge_spans(
                 } else {
                     i as f64 / (width - 1) as f64
                 };
-                spans.push(Span::styled(
-                    "█",
-                    Style::default().fg(lerp_color(lo, hi, t)),
-                ));
+                spans.push(Span::styled("━", Style::default().fg(theme.at(t))));
             }
         } else {
             let color = if selected {
@@ -291,13 +324,13 @@ fn gauge_spans(
             } else {
                 Color::Rgb(64, 64, 72)
             };
-            spans.push(Span::styled("░", Style::default().fg(color)));
+            spans.push(Span::styled("─", Style::default().fg(color)));
         }
     }
     spans
 }
 
-fn gradient_spans(width: usize, lo: Color, hi: Color) -> Vec<Span<'static>> {
+fn gradient_spans(width: usize, theme: SettingsTheme) -> Vec<Span<'static>> {
     if width == 0 {
         return Vec::new();
     }
@@ -308,10 +341,7 @@ fn gradient_spans(width: usize, lo: Color, hi: Color) -> Vec<Span<'static>> {
         } else {
             i as f64 / (width - 1) as f64
         };
-        spans.push(Span::styled(
-            "█",
-            Style::default().fg(lerp_color(lo, hi, t)),
-        ));
+        spans.push(Span::styled("━", Style::default().fg(theme.at(t))));
     }
     spans
 }
@@ -320,8 +350,7 @@ fn control_spans(
     cfg: &Config,
     id: usize,
     width: usize,
-    lo: Color,
-    hi: Color,
+    theme: SettingsTheme,
     selected: bool,
     contrast: Color,
 ) -> Vec<Span<'static>> {
@@ -329,7 +358,7 @@ fn control_spans(
         return Vec::new();
     }
     match id {
-        S_COLORS => gradient_spans(width, lo, hi),
+        S_COLORS => gradient_spans(width, theme),
         S_GLO | S_GHI => {
             let spec = if id == S_GLO {
                 cfg.gradient_low.as_str()
@@ -337,7 +366,7 @@ fn control_spans(
                 cfg.gradient_high.as_str()
             };
             let color = color_for_spec(spec);
-            vec![Span::styled("█".repeat(width), Style::default().fg(color))]
+            vec![Span::styled("━".repeat(width), Style::default().fg(color))]
         }
         S_CHARSET => {
             let text = String::from_utf8_lossy(&cfg.chars);
@@ -350,13 +379,52 @@ fn control_spans(
             }
             vec![Span::styled(
                 out,
-                Style::default().fg(if selected { contrast } else { hi }),
+                Style::default().fg(if selected { contrast } else { theme.high() }),
             )]
         }
         _ => match progress(cfg, id) {
-            Some(frac) => gauge_spans(frac, width, lo, hi, selected, contrast),
+            Some(frac) => gauge_spans(frac, width, theme, selected, contrast),
             None => Vec::new(),
         },
+    }
+}
+
+fn paint_border_gradient(area: Rect, buf: &mut Buffer, theme: SettingsTheme) {
+    let w = area.width as usize;
+    let h = area.height as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let left = area.x;
+    let right = area.x + area.width - 1;
+    let top = area.y;
+    let bottom = area.y + area.height - 1;
+    let mutate = |buf: &mut Buffer, x: u16, y: u16| {
+        let t = if w <= 1 {
+            0.0
+        } else {
+            (x - area.x) as f64 / (w - 1) as f64
+        };
+        let color = theme.at(t);
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            if matches!(cell.symbol(), "┌" | "┐" | "└" | "┘" | "─" | "│") {
+                cell.set_fg(color);
+            }
+        }
+    };
+    for x in left..=right {
+        mutate(buf, x, top);
+        if bottom != top {
+            mutate(buf, x, bottom);
+        }
+    }
+    if h > 2 {
+        for y in (top + 1)..bottom {
+            mutate(buf, left, y);
+            if right != left {
+                mutate(buf, right, y);
+            }
+        }
     }
 }
 
@@ -830,16 +898,18 @@ impl SettingsUi {
             return;
         }
         Clear.render(area, buf);
+        let theme = SettingsTheme::new(accent_lo, accent_hi, cfg);
+        let hi_accent = theme.high();
         let mut title = vec![
             Span::styled(
                 "◆ ",
-                Style::default().fg(accent_hi).add_modifier(Modifier::BOLD),
+                Style::default().fg(hi_accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 "sharkvis ",
-                Style::default().fg(accent_hi).add_modifier(Modifier::BOLD),
+                Style::default().fg(hi_accent).add_modifier(Modifier::BOLD),
             ),
-            Span::styled("settings ", Style::default().fg(accent_lo)),
+            Span::styled("settings ", Style::default().fg(theme.at(0.35))),
         ];
         if area.width >= 38 {
             title.push(Span::styled(
@@ -849,8 +919,8 @@ impl SettingsUi {
         }
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(accent_lo))
+            .border_type(BorderType::Plain)
+            .border_style(Style::default().fg(theme.at(0.0)))
             .title(Line::from(title))
             .title_bottom(
                 Line::from(Span::styled(
@@ -861,6 +931,7 @@ impl SettingsUi {
             );
         let inner = block.inner(area);
         block.render(area, buf);
+        paint_border_gradient(area, buf, theme);
         if inner.width == 0 || inner.height == 0 {
             return;
         }
@@ -891,7 +962,7 @@ impl SettingsUi {
             self.scroll = 0;
         }
 
-        let contrast = contrast_on(accent_lo);
+        let contrast = contrast_on(theme.at(0.0));
         let three = table_area.width >= 34;
         let widths: Vec<Constraint> = if three {
             vec![
@@ -918,7 +989,7 @@ impl SettingsUi {
                 Entry::Header(title) => {
                     let cell = Cell::from(Line::from(Span::styled(
                         format!(" {title}"),
-                        Style::default().fg(accent_hi).add_modifier(Modifier::BOLD),
+                        Style::default().fg(hi_accent).add_modifier(Modifier::BOLD),
                     )));
                     if three {
                         rows.push(Row::new(vec![cell, Cell::from(""), Cell::from("")]).height(1));
@@ -931,7 +1002,7 @@ impl SettingsUi {
                     let selected = id == self.sel;
                     let row_style = if selected {
                         Style::default()
-                            .bg(accent_lo)
+                            .bg(theme.at(0.0))
                             .fg(contrast)
                             .add_modifier(Modifier::BOLD)
                     } else {
@@ -952,11 +1023,10 @@ impl SettingsUi {
                         format!("{marker} {label}"),
                         label_style,
                     )));
-                    let value = value_line(cfg, id, selected, accent_lo, accent_hi, contrast);
+                    let value = value_line(cfg, id, selected, theme, contrast);
                     if three {
-                        let control = Line::from(control_spans(
-                            cfg, id, gauge_w, accent_lo, accent_hi, selected, contrast,
-                        ));
+                        let control =
+                            Line::from(control_spans(cfg, id, gauge_w, theme, selected, contrast));
                         let value_cell = Cell::from(value.alignment(Alignment::Right));
                         rows.push(
                             Row::new(vec![label_cell, Cell::from(control), value_cell])
@@ -1078,8 +1148,7 @@ fn value_line(
     cfg: &Config,
     id: usize,
     selected: bool,
-    accent_lo: Color,
-    accent_hi: Color,
+    theme: SettingsTheme,
     contrast: Color,
 ) -> Line<'static> {
     if id == S_RESET {
@@ -1114,11 +1183,11 @@ fn value_line(
         } else {
             cfg.prefer_word_synced
         };
-        let marker = if on { "● " } else { "○ " };
+        let marker = if on { "■ " } else { "□ " };
         if selected {
             return Line::from(Span::styled(format!("{marker}{text}"), base));
         }
-        let marker_style = Style::default().fg(if on { accent_hi } else { Color::DarkGray });
+        let marker_style = Style::default().fg(if on { theme.high() } else { Color::DarkGray });
         let text_style = if on {
             Style::default()
         } else {
@@ -1129,7 +1198,6 @@ fn value_line(
             Span::styled(text, text_style),
         ]);
     }
-    let _ = accent_lo;
     Line::from(Span::styled(text, base))
 }
 
@@ -1382,5 +1450,38 @@ mod tests {
         ui.key(&mut cfg, key(KeyCode::Right), &mut changed);
         assert_eq!(cfg.framerate, Config::default().framerate);
         assert_eq!(changed & CH_LAYOUT, CH_LAYOUT);
+    }
+    #[test]
+    fn gradient_colors_follow_step_count() {
+        let lo = Color::Rgb(0, 0, 255);
+        let hi = Color::Rgb(255, 0, 0);
+        let two = SettingsTheme { lo, hi, steps: 2 };
+        assert_eq!(two.at(0.0), lo);
+        assert_eq!(two.at(0.49), lo);
+        assert_eq!(two.at(0.5), hi);
+        assert_eq!(two.at(1.0), hi);
+        let one = SettingsTheme { lo, hi, steps: 1 };
+        assert_eq!(one.at(0.0), lo);
+        assert_eq!(one.at(0.9), lo);
+        let four = SettingsTheme { lo, hi, steps: 4 };
+        let mut seen = std::collections::HashSet::new();
+        for t in [0.1, 0.35, 0.6, 0.9] {
+            seen.insert(format!("{:?}", four.at(t)));
+        }
+        assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
+    fn settings_panel_uses_sharp_thin_controls() {
+        let mut cfg = Config::default();
+        cfg.mode = "bars".to_string();
+        let mut ui = SettingsUi::default();
+        let buf = render(&mut ui, &cfg, 44, 30);
+        let text = buffer_text(&buf);
+        assert!(text.contains('┌'));
+        assert!(text.contains('┐'));
+        assert!(text.contains('━'));
+        assert!(!text.contains('╭'));
+        assert!(!text.contains('░'));
     }
 }

@@ -150,17 +150,6 @@ pub fn player_list() -> Vec<String> {
     out
 }
 
-pub fn any_active_player() -> bool {
-    for p in player_list() {
-        if let Some(st) = player_status(&p) {
-            if st == "playing" || st == "paused" {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn pick_player(names: &[String], allow: &[String], status: impl Fn(&str) -> Option<String>) -> Option<String> {
     let mut names: Vec<String> = names.to_vec();
     names.sort_by_key(|p| if p == "playerctld" { 0 } else { 1 });
