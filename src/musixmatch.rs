@@ -1,3 +1,4 @@
+use crate::lyrics::finalize_lines;
 use crate::mpris::cmd_out;
 
 const UA: &str = "Musixmatch/2025120901 CFNetwork/3860.300.31 Darwin/25.2.0";
@@ -423,20 +424,21 @@ fn parse_richsync_words(line: &Json, line_start: f64, line_end: f64) -> Option<V
             if end <= start {
                 end = line_end;
             }
-            let text = w
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let raw = w.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let trailing_space = raw.ends_with(' ');
+            let text = raw.trim().to_string();
             if text.is_empty() {
                 continue;
             }
             if end - start < 0.039 {
                 end = start + 0.039;
             }
-            out.push(crate::lyrics::LyricWord { t: start, text });
-            let _ = end;
+            out.push(crate::lyrics::LyricWord {
+                t: start,
+                end,
+                text,
+                trailing_space,
+            });
         }
         if !out.is_empty() {
             return Some(out);
@@ -461,7 +463,16 @@ fn parse_richsync_words(line: &Json, line_start: f64, line_end: f64) -> Option<V
             if text.trim().is_empty() {
                 continue;
             }
-            out.push(crate::lyrics::LyricWord { t, text });
+            let mut end = t + step;
+            if end <= t {
+                end = if line_end > t { line_end } else { t + 0.039 };
+            }
+            out.push(crate::lyrics::LyricWord {
+                t,
+                end,
+                text,
+                trailing_space: false,
+            });
             t += step;
         }
         if !out.is_empty() {
@@ -505,6 +516,7 @@ pub(crate) fn richsync_lines(calls: &Json) -> Option<Vec<crate::lyrics::LyricLin
         let words = parse_richsync_words(line, start, end).unwrap_or_default();
         out.push(crate::lyrics::LyricLine { t: start, end: (end > start).then_some(end), text, words });
     }
+    finalize_lines(&mut out);
     if out.is_empty() {
         None
     } else {
@@ -730,8 +742,45 @@ mod tests {
         assert_eq!(lines[0].text, "And the");
         assert_eq!(lines[0].words.len(), 2);
         assert!((lines[0].words[0].t - 29.26).abs() < 1e-6);
+        assert!((lines[0].words[0].end - 30.1).abs() < 1e-6);
         assert!((lines[0].words[1].t - 30.2).abs() < 1e-6);
+        assert!((lines[0].words[1].end - 31.0).abs() < 1e-6);
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert_eq!(lines[0].words[1].trailing_space, false);
         let bad = mk_calls(404, body);
         assert!(richsync_lines(&bad).is_none());
+    }
+
+    #[test]
+    fn richsync_word_ends_spaces_and_letter_timing() {
+        let body = r#"[
+            {"ts":10.0,"te":12.0,"x":"Hello world","words":[
+                {"start":10.2,"end":10.8,"text":"Hello "},
+                {"start":10.9,"text":"world"}
+            ]},
+            {"ts":20.0,"te":21.0,"x":"ab","l":[{"c":"a"},{"c":"b"}]}
+        ]"#;
+        fn mk_calls(body: &str) -> Json {
+            let header = Json::Obj(vec![("status_code".to_string(), Json::Num(200.0))]);
+            let richsync = Json::Obj(vec![("richsync_body".to_string(), Json::Str(body.to_string()))]);
+            let message = Json::Obj(vec![
+                ("header".to_string(), header),
+                ("body".to_string(), Json::Obj(vec![("richsync".to_string(), richsync)])),
+            ]);
+            Json::Obj(vec![("track.richsync.get".to_string(), Json::Obj(vec![("message".to_string(), message)]))])
+        }
+        let lines = richsync_lines(&mk_calls(body)).expect("lines");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "Hello world");
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert_eq!(lines[0].words[1].trailing_space, false);
+        assert!((lines[0].words[0].end - 10.8).abs() < 1e-6);
+        assert!((lines[0].words[1].end - 12.0).abs() < 1e-6);
+        assert_eq!(lines[1].words.len(), 2);
+        assert!((lines[1].words[0].t - 20.0).abs() < 1e-6);
+        assert!((lines[1].words[0].end - 20.5).abs() < 1e-6);
+        assert!((lines[1].words[1].t - 20.5).abs() < 1e-6);
+        assert!((lines[1].words[1].end - 21.0).abs() < 1e-6);
     }
 }

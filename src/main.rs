@@ -23,6 +23,7 @@ mod cover;
 mod crypto;
 mod dsp;
 mod fft;
+mod lyric_anim;
 mod lyrics;
 mod mpris;
 mod musixmatch;
@@ -746,6 +747,7 @@ fn main() {
     let mut lyric = LyricWorker::new();
     let mut track = Track::default();
     let mut last_lyric_shown = String::new();
+    let mut last_loading_shown = String::new();
     let mut search_buf: Option<String> = None;
     let mut last_provider = cfg.provider.clone();
     let mut cover = CoverWorker::new();
@@ -1239,6 +1241,30 @@ fn main() {
         rnd.yscale = auto_yscale;
         rnd.text_small = cfg.text_style == "normal";
         rnd.loading = need_lyrics && lyric.loading();
+        if rnd.loading {
+            if let Some(st) = lyric.load_status() {
+                rnd.loading_status = st.label.clone();
+                rnd.loading_step = st.step;
+                rnd.loading_total = st.total;
+            } else {
+                rnd.loading_status.clear();
+                rnd.loading_step = 0;
+                rnd.loading_total = 0;
+            }
+        } else {
+            rnd.loading_status.clear();
+            rnd.loading_step = 0;
+            rnd.loading_total = 0;
+        }
+        let loading_sig = if rnd.loading {
+            format!("{}|{}|{}", rnd.loading_status, rnd.loading_step, rnd.loading_total)
+        } else {
+            String::new()
+        };
+        if loading_sig != last_loading_shown {
+            last_loading_shown = loading_sig;
+            force_draw = true;
+        }
         if cfg.provider != last_provider {
             last_provider = cfg.provider.clone();
             lyric.poke();
@@ -1248,18 +1274,23 @@ fn main() {
             let rows = lyric.display_rows(&track, cfg.text_style == "normal");
             let shown: String = rows
                 .iter()
-                .map(|r| format!("{}|{}|{}", r.text, r.lit, r.hot_start))
+                .map(|r| {
+                    format!(
+                        "{}|{}|{}|{}|{}|{:?}",
+                        r.text, r.current, r.lit, r.hot_start, r.hot_end, r.hi
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             if shown != last_lyric_shown {
                 last_lyric_shown = shown;
                 force_draw = true;
             }
-            let rich: Vec<(String, bool, usize, usize, usize)> = rows
+            let rich: Vec<(String, bool, Vec<u8>)> = rows
                 .iter()
-                .map(|r| (r.text.clone(), r.current, r.lit, r.hot_start, r.hot_end))
+                .map(|r| (r.text.clone(), r.current, r.hi.clone()))
                 .collect();
-            rnd.set_rich_rows(&rich);
+            rnd.set_anim_rows(&rich);
         }
 
         let mut need_draw = force_draw || in_settings;
@@ -1286,6 +1317,12 @@ fn main() {
                 }
             } else if rnd.mode == RenderMode::Lyrics {
                 need_draw = n > 0;
+                if !need_draw
+                    && rnd.loading
+                    && last_static_draw.elapsed() >= Duration::from_millis(120)
+                {
+                    need_draw = true;
+                }
                 if !need_draw
                     && last_static_draw.elapsed() >= Duration::from_millis(500)
                 {

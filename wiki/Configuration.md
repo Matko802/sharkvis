@@ -130,8 +130,10 @@ Anything outside the built-in Latin set renders through embedded GNU
 Unifont bitmaps (CJK, Hangul, kana, Cyrillic, Greek, …). Accented
 Latin folds to its base letter (`é` → `E`).
 
-While lyrics load, lyrics mode shows an 8-box cycling ring. Songs with
-no lyrics anywhere show a dimmed `No Lyrics` line instead.
+While lyrics load, lyrics mode shows an 8-box cycling ring, the current
+loading status (which provider or fallback step is being tried) and a
+progress bar with the step count. Songs with no lyrics anywhere show a
+dimmed `No Lyrics` line instead.
 
 ## Lyrics
 

@@ -6,7 +6,9 @@ use crate::mpris::{cmd_out, Track};
 #[derive(Clone, Default, PartialEq)]
 pub struct LyricWord {
     pub t: f64,
+    pub end: f64,
     pub text: String,
+    pub trailing_space: bool,
 }
 
 #[derive(Clone, Default)]
@@ -290,7 +292,9 @@ pub(crate) fn parse_lrc(text: &str) -> Vec<LyricLine> {
                 offset = tag[7..].trim().parse::<f64>().unwrap_or(0.0) / 1000.0;
                 continue;
             }
-            if tag.starts_with(|c: char| c.is_ascii_alphabetic()) && !tag.starts_with(|c: char| c.is_ascii_digit()) {
+            if tag.starts_with(|c: char| c.is_ascii_alphabetic())
+                && !tag.starts_with(|c: char| c.is_ascii_digit())
+            {
                 continue;
             }
             let (start_tag, end_tag) = match tag.split_once('~') {
@@ -301,35 +305,46 @@ pub(crate) fn parse_lrc(text: &str) -> Vec<LyricLine> {
                 times.push((t, end_tag.and_then(parse_time)));
             }
         }
-        let text = line.trim().to_string();
-        if text.is_empty() {
+        let body = line.trim().to_string();
+        if body.is_empty() || times.is_empty() {
+            continue;
+        }
+        let first_t = times[0].0;
+        let first_end = times[0].1;
+        let parsed = parse_inline_words(&body, Some(first_t), first_end, false, false);
+        if parsed.display.is_empty() {
             continue;
         }
         for (t, end) in times {
             let t = t + offset;
             let end = end.map(|e| e + offset).filter(|e| *e > t);
-            let (pairs, saw) = split_inline_times(&text, t);
-            if pairs.is_empty() {
-                continue;
-            }
-            let clean = pairs
-                .iter()
-                .map(|(_, w)| w.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let clean = if clean.is_empty() { text.clone() } else { clean };
-            let words = if saw {
-                pairs
-                    .into_iter()
-                    .map(|(wt, w)| LyricWord { t: wt + offset, text: w })
+            let words = if parsed.saw {
+                parsed
+                    .words
+                    .iter()
+                    .map(|w| {
+                        let raw_end_valid = w.end.is_finite() && w.end > w.t;
+                        LyricWord {
+                            t: w.t + offset,
+                            end: if raw_end_valid { w.end + offset } else { 0.0 },
+                            text: w.text.clone(),
+                            trailing_space: w.trailing_space,
+                        }
+                    })
                     .collect()
             } else {
                 Vec::new()
             };
-            out.push(LyricLine { t, end, text: clean, words });
+            out.push(LyricLine {
+                t,
+                end,
+                text: parsed.display.clone(),
+                words,
+            });
         }
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    finalize_lines(&mut out);
     out
 }
 
@@ -367,36 +382,255 @@ fn parse_tag_time(tag: &str) -> Option<f64> {
     })
 }
 
-fn split_inline_times(s: &str, base: f64) -> (Vec<(f64, String)>, bool) {
-    let mut out: Vec<(f64, String)> = Vec::new();
-    let mut cur = base;
-    let mut saw = false;
-    let mut rest = s;
-    while let Some(lt) = rest.find('<') {
-        let head = &rest[..lt];
-        for w in head.split_whitespace() {
-            out.push((cur, w.to_string()));
+pub(crate) struct InlineWords {
+    pub display: String,
+    pub words: Vec<LyricWord>,
+    pub saw: bool,
+}
+
+enum InlineTok {
+    Text(String),
+    Marker(f64),
+}
+
+fn packed_tag(tag: &str) -> Option<(String, f64, Option<f64>)> {
+    let parts: Vec<&str> = tag.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let start = parts[1].trim().parse::<f64>().ok()?;
+    if !start.is_finite() {
+        return None;
+    }
+    let end = parts[2]
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|e| e.is_finite() && *e > start);
+    Some((parts[0].to_string(), start, end))
+}
+
+pub(crate) fn parse_inline_words(
+    content: &str,
+    line_start: Option<f64>,
+    line_end: Option<f64>,
+    keep_unknown: bool,
+    packed_legacy: bool,
+) -> InlineWords {
+    let mut toks: Vec<InlineTok> = Vec::new();
+    let mut text = String::new();
+    let mut i = 0usize;
+    while i < content.len() {
+        let Some(rel) = content[i..].find('<') else {
+            text.push_str(&content[i..]);
+            break;
+        };
+        let lt = i + rel;
+        if lt > i {
+            text.push_str(&content[i..lt]);
         }
-        let after = &rest[lt + 1..];
-        match after.find('>') {
-            Some(end) => {
-                let tag = &after[..end];
-                if let Some(t) = parse_tag_time(tag) {
-                    saw = true;
-                    cur = t;
+        let after = &content[lt + 1..];
+        let Some(gt) = after.find('>') else {
+            text.push_str(&content[lt..]);
+            break;
+        };
+        let tag = &after[..gt];
+        let next = lt + 1 + gt + 1;
+        if let Some(t) = parse_tag_time(tag) {
+            if !text.is_empty() {
+                toks.push(InlineTok::Text(std::mem::take(&mut text)));
+            }
+            toks.push(InlineTok::Marker(t));
+        } else if packed_legacy && packed_tag(tag).is_some() {
+            let (word, start, end) = packed_tag(tag).unwrap();
+            if !text.is_empty() {
+                toks.push(InlineTok::Text(std::mem::take(&mut text)));
+            }
+            toks.push(InlineTok::Marker(start));
+            toks.push(InlineTok::Text(word));
+            if let Some(end) = end {
+                toks.push(InlineTok::Marker(end));
+            }
+        } else if keep_unknown {
+            text.push('<');
+            text.push_str(tag);
+            text.push('>');
+        }
+        i = next;
+    }
+    if !text.is_empty() {
+        toks.push(InlineTok::Text(text));
+    }
+
+    let marker_pos: Vec<usize> = toks
+        .iter()
+        .enumerate()
+        .filter_map(|(ti, t)| matches!(t, InlineTok::Marker(_)).then_some(ti))
+        .collect();
+    if marker_pos.is_empty() {
+        let mut raw = String::new();
+        for t in &toks {
+            if let InlineTok::Text(s) = t {
+                raw.push_str(s);
+            }
+        }
+        let display = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        return InlineWords {
+            display,
+            words: Vec::new(),
+            saw: false,
+        };
+    }
+
+    let first_marker = marker_pos[0];
+    let mut prefix = String::new();
+    for t in &toks[..first_marker] {
+        if let InlineTok::Text(s) = t {
+            prefix.push_str(s);
+        }
+    }
+    let mut pending_text = if !prefix.trim().is_empty() {
+        Some(prefix.clone())
+    } else {
+        None
+    };
+    let mut pending_start = 0.0f64;
+    let mut text_buf = String::new();
+    if pending_text.is_some() {
+        text_buf.push_str(&prefix);
+    }
+    let mut words: Vec<LyricWord> = Vec::new();
+
+    let flush = |pending: &mut Option<String>,
+                 start: f64,
+                 end_ms: f64,
+                 words: &mut Vec<LyricWord>| {
+        let Some(raw) = pending.take() else {
+            return;
+        };
+        if raw.is_empty() {
+            return;
+        }
+        let trailing = raw.ends_with(' ');
+        let syl = if trailing {
+            &raw[..raw.len() - 1]
+        } else {
+            raw.as_str()
+        };
+        let clean = syl.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        words.push(LyricWord {
+            t: start,
+            end: if end_ms > start { end_ms } else { 0.0 },
+            text: clean,
+            trailing_space: trailing,
+        });
+    };
+
+    for (mi, &tok_idx) in marker_pos.iter().enumerate() {
+        let InlineTok::Marker(marker_ms) = toks[tok_idx] else {
+            continue;
+        };
+        if mi == 0 {
+            pending_start = match line_start {
+                Some(ls) => ls.min(marker_ms),
+                None => marker_ms,
+            };
+        }
+        let seg_end = marker_pos
+            .get(mi + 1)
+            .copied()
+            .unwrap_or(toks.len());
+        let mut raw_seg = String::new();
+        for t in &toks[tok_idx + 1..seg_end] {
+            if let InlineTok::Text(s) = t {
+                raw_seg.push_str(s);
+            }
+        }
+        text_buf.push_str(&raw_seg);
+        if raw_seg.is_empty() {
+            flush(&mut pending_text, pending_start, marker_ms, &mut words);
+            continue;
+        }
+        flush(&mut pending_text, pending_start, marker_ms, &mut words);
+        pending_text = Some(raw_seg);
+        pending_start = marker_ms;
+    }
+
+    if let Some(le) = line_end {
+        if le > pending_start {
+            flush(&mut pending_text, pending_start, le, &mut words);
+        }
+    }
+    if pending_text.is_some() {
+        flush(&mut pending_text, pending_start, 0.0, &mut words);
+    }
+
+    let display = text_buf
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    InlineWords {
+        display,
+        words,
+        saw: true,
+    }
+}
+
+pub(crate) fn finalize_lines(lines: &mut [LyricLine]) {
+    let line_starts: Vec<f64> = lines.iter().map(|l| l.t).collect();
+    for (li, line) in lines.iter_mut().enumerate() {
+        if line.words.is_empty() {
+            continue;
+        }
+        line.words.retain(|w| !w.text.trim().is_empty());
+        if line.words.is_empty() {
+            continue;
+        }
+        let ranges = word_ranges(line);
+        let chars: Vec<char> = line.text.chars().collect();
+        for (wi, w) in line.words.iter_mut().enumerate() {
+            if let Some(&(_, end)) = ranges.get(wi) {
+                if end < chars.len() && chars[end].is_whitespace() {
+                    w.trailing_space = true;
                 }
-                rest = &after[end + 1..];
-            }
-            None => {
-                rest = "";
-                break;
             }
         }
+        let next_line_t = line_starts.get(li + 1).copied();
+        let line_end = line.end.filter(|e| e.is_finite() && *e > line.t);
+        let n = line.words.len();
+        for wi in 0..n {
+            let cur_t = line.words[wi].t;
+            let cur_end = line.words[wi].end;
+            if cur_end.is_finite() && cur_end > cur_t {
+                continue;
+            }
+            let next_word_t = line.words.get(wi + 1).map(|w| w.t);
+            let mut end = None;
+            if let Some(nt) = next_word_t {
+                if nt.is_finite() && nt > cur_t {
+                    end = Some(nt);
+                }
+            }
+            if end.is_none() {
+                if let Some(le) = line_end {
+                    if le > cur_t {
+                        end = Some(le);
+                    }
+                }
+            }
+            if end.is_none() {
+                if let Some(nt) = next_line_t {
+                    if nt.is_finite() && nt > cur_t {
+                        end = Some(nt);
+                    }
+                }
+            }
+            line.words[wi].end = end.unwrap_or(cur_t + 0.5);
+        }
     }
-    for w in rest.split_whitespace() {
-        out.push((cur, w.to_string()));
-    }
-    (out, saw)
 }
 
 pub(crate) fn parse_vtt(text: &str) -> Vec<LyricLine> {
@@ -411,25 +645,16 @@ pub(crate) fn parse_vtt(text: &str) -> Vec<LyricLine> {
         if let Some(t) = start.take() {
             let line_end = end.take().filter(|e| *e > t);
             let decoded = decode_entities(text.trim());
-            let (pairs, saw) = split_inline_times(&decoded, t);
-            if pairs.is_empty() {
-                text.clear();
-                return;
+            let parsed = parse_inline_words(&decoded, Some(t), line_end, false, false);
+            if !parsed.display.is_empty() {
+                let words = if parsed.saw { parsed.words } else { Vec::new() };
+                out.push(LyricLine {
+                    t,
+                    end: line_end,
+                    text: parsed.display,
+                    words,
+                });
             }
-            let clean = pairs
-                .iter()
-                .map(|(_, w)| w.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let words = if saw {
-                pairs
-                    .into_iter()
-                    .map(|(wt, w)| LyricWord { t: wt, text: w })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            out.push(LyricLine { t, end: line_end, text: clean, words });
         }
         text.clear();
     };
@@ -467,7 +692,12 @@ pub(crate) fn parse_vtt(text: &str) -> Vec<LyricLine> {
     }
     flush(&mut cur_start, &mut cur_end, &mut cur_text, &mut out);
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    finalize_lines(&mut out);
     out
+}
+
+fn json_i64(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
 }
 
 pub(crate) fn parse_json3(text: &str) -> Vec<LyricLine> {
@@ -478,56 +708,104 @@ pub(crate) fn parse_json3(text: &str) -> Vec<LyricLine> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for event in events {
+    for event in events.iter().take(5000) {
+        let Some(start_ms) = event.get("tStartMs").and_then(json_i64) else {
+            continue;
+        };
+        let dur_ms = event.get("dDurationMs").and_then(json_i64).unwrap_or(0);
         let Some(segs) = event.get("segs").and_then(|s| s.as_array()) else {
             continue;
         };
-        let start = event.get("tStartMs").and_then(|t| t.as_f64()).unwrap_or(0.0) / 1000.0;
-        let dur = event
-            .get("dDurationMs")
-            .and_then(|t| t.as_f64())
-            .unwrap_or(0.0)
-            / 1000.0;
-        let line_end = (dur > 0.0).then_some(start + dur);
-        let mut line = String::new();
-        let mut words = Vec::new();
-        let has_offsets = segs.iter().any(|s| {
-            s.get("tOffsetMs")
-                .and_then(|t| t.as_f64())
-                .is_some_and(|t| t > 0.0)
-        });
-        for seg in segs {
-            let Some(part) = seg.get("utf8").and_then(|s| s.as_str()) else {
-                continue;
-            };
-            if part.trim().is_empty() {
-                continue;
-            }
-            line.push_str(part);
+        if segs.is_empty() {
+            continue;
+        }
+        let cue_end_ms = (start_ms + dur_ms).max(start_ms + 1);
+        let has_offsets = segs.len() > 1
+            && segs.iter().any(|s| {
+                s.get("tOffsetMs")
+                    .and_then(json_i64)
+                    .is_some_and(|t| t > 0)
+            });
+        let mut transcript: Vec<(String, i64)> = Vec::new();
+        let mut raw_text = String::new();
+        for seg in segs.iter().take(256) {
+            let utf8 = seg.get("utf8").and_then(|s| s.as_str()).unwrap_or("");
+            raw_text.push_str(utf8);
             if has_offsets {
-                let offset = seg.get("tOffsetMs").and_then(|t| t.as_f64()).unwrap_or(0.0);
-                let t = start + offset / 1000.0;
-                for word in part.split_whitespace() {
-                    words.push(LyricWord {
-                        t,
-                        text: word.to_string(),
-                    });
+                let off = seg.get("tOffsetMs").and_then(json_i64).unwrap_or(0);
+                let word_ms = start_ms + off;
+                let clean = utf8.replace('\n', " ");
+                let clean = clean.trim();
+                if !clean.is_empty() && clean != "♪" && clean != "♫" {
+                    for w in clean.split_whitespace() {
+                        if transcript.len() >= 512 {
+                            break;
+                        }
+                        transcript.push((w.to_string(), word_ms));
+                    }
                 }
             }
         }
-        let display = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        let display = display.trim_matches('♪').trim();
+        let raw_disp = raw_text.replace('\n', " ");
+        let trimmed = raw_disp.trim_matches('♪').trim();
+        let display = trimmed
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         if display.is_empty() {
             continue;
         }
+        let mut words = Vec::new();
+        if has_offsets && !transcript.is_empty() {
+            let lo = start_ms;
+            let hi = (cue_end_ms - 1).max(start_ms);
+            let mut clamped: Vec<(String, i64)> = transcript
+                .into_iter()
+                .map(|(t, ms)| (t, ms.clamp(lo, hi)))
+                .collect();
+            let mut gsi = 0usize;
+            while gsi < clamped.len() {
+                let group_start = clamped[gsi].1;
+                let mut gei = gsi + 1;
+                while gei < clamped.len() && clamped[gei].1 == group_start {
+                    gei += 1;
+                }
+                let next_group_start = clamped
+                    .get(gei)
+                    .map(|x| x.1)
+                    .unwrap_or(cue_end_ms);
+                let group_end = next_group_start.max(group_start + 1).min(cue_end_ms);
+                let group_size = (gei - gsi) as i64;
+                let group_dur = (group_end - group_start).max(group_size);
+                for index in gsi..gei {
+                    let off = (index - gsi) as i64;
+                    let s = group_start + group_dur * off / group_size;
+                    let e = (group_start + group_dur * (off + 1) / group_size).max(s + 1);
+                    words.push(LyricWord {
+                        t: s as f64 / 1000.0,
+                        end: e as f64 / 1000.0,
+                        text: clamped[index].0.clone(),
+                        trailing_space: index + 1 < clamped.len(),
+                    });
+                }
+                gsi = gei;
+            }
+            clamped.clear();
+        }
+        let line_end = if !words.is_empty() || dur_ms > 0 {
+            Some(cue_end_ms as f64 / 1000.0)
+        } else {
+            None
+        };
         out.push(LyricLine {
-            t: start,
+            t: start_ms as f64 / 1000.0,
             end: line_end,
-            text: display.to_string(),
+            text: display,
             words,
         });
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    finalize_lines(&mut out);
     out
 }
 
@@ -666,7 +944,12 @@ fn clean_inline_text(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn walk_ttml_pieces(s: &str, inherited: Option<f64>, out: &mut Vec<(Option<f64>, String)>) {
+fn walk_ttml_pieces(
+    s: &str,
+    inherited_start: Option<f64>,
+    inherited_end: Option<f64>,
+    out: &mut Vec<(Option<f64>, Option<f64>, String)>,
+) {
     let mut i = 0;
     let mut buf = String::new();
     while i < s.len() {
@@ -683,7 +966,7 @@ fn walk_ttml_pieces(s: &str, inherited: Option<f64>, out: &mut Vec<(Option<f64>,
             break;
         };
         if !buf.is_empty() {
-            out.push((inherited, std::mem::take(&mut buf)));
+            out.push((inherited_start, inherited_end, std::mem::take(&mut buf)));
         }
         let tag = &s[start + 1..end];
         let name = tag
@@ -692,7 +975,7 @@ fn walk_ttml_pieces(s: &str, inherited: Option<f64>, out: &mut Vec<(Option<f64>,
             .unwrap_or("")
             .trim_end_matches('/');
         if name == "br" {
-            out.push((None, " ".to_string()));
+            out.push((inherited_start, inherited_end, " ".to_string()));
             i = end + 1;
             continue;
         }
@@ -709,28 +992,36 @@ fn walk_ttml_pieces(s: &str, inherited: Option<f64>, out: &mut Vec<(Option<f64>,
             i = after;
             continue;
         }
-        let begin = xml_attr(tag, "begin").and_then(ttml_time).or(inherited);
-        walk_ttml_pieces(inner, begin, out);
+        let begin = xml_attr(tag, "begin")
+            .and_then(ttml_time)
+            .or(inherited_start);
+        let span_end = xml_attr(tag, "end")
+            .and_then(ttml_time)
+            .or(inherited_end);
+        walk_ttml_pieces(inner, begin, span_end, out);
         i = after;
     }
     if !buf.is_empty() {
-        out.push((inherited, buf));
+        out.push((inherited_start, inherited_end, buf));
     }
 }
 
-fn pieces_to_line(pieces: &[(Option<f64>, String)]) -> (String, Vec<LyricWord>) {
+fn pieces_to_line(pieces: &[(Option<f64>, Option<f64>, String)]) -> (String, Vec<LyricWord>) {
     let mut text = String::new();
     let mut words: Vec<LyricWord> = Vec::new();
     let mut cur = String::new();
     let mut start: Option<f64> = None;
-    for (time, piece) in pieces {
+    let mut end: Option<f64> = None;
+    for (piece_start, piece_end, piece) in pieces {
         for c in piece.chars() {
             if c.is_whitespace() {
                 if !cur.is_empty() {
                     if let Some(t) = start.take() {
                         words.push(LyricWord {
                             t,
+                            end: end.filter(|e| *e > t).unwrap_or(0.0),
                             text: std::mem::take(&mut cur),
+                            trailing_space: true,
                         });
                     } else {
                         cur.clear();
@@ -739,17 +1030,26 @@ fn pieces_to_line(pieces: &[(Option<f64>, String)]) -> (String, Vec<LyricWord>) 
                 text.push(' ');
             } else {
                 if cur.is_empty() {
-                    start = *time;
+                    start = *piece_start;
                 }
                 cur.push(c);
+                end = *piece_end;
                 text.push(c);
             }
         }
     }
     if !cur.is_empty() {
         if let Some(t) = start {
-            words.push(LyricWord { t, text: cur });
+            words.push(LyricWord {
+                t,
+                end: end.filter(|e| *e > t).unwrap_or(0.0),
+                text: cur,
+                trailing_space: false,
+            });
         }
+    }
+    if let Some(last) = words.last_mut() {
+        last.trailing_space = false;
     }
     (clean_inline_text(&text), words)
 }
@@ -794,7 +1094,7 @@ pub(crate) fn parse_ttml(text: &str) -> Vec<LyricLine> {
         let p_begin = xml_attr(tag, "begin").and_then(ttml_time);
         let p_end = xml_attr(tag, "end").and_then(ttml_time);
         let mut pieces = Vec::new();
-        walk_ttml_pieces(body, p_begin, &mut pieces);
+        walk_ttml_pieces(body, p_begin, None, &mut pieces);
         let (display, words) = pieces_to_line(&pieces);
         if display.is_empty() {
             continue;
@@ -811,6 +1111,7 @@ pub(crate) fn parse_ttml(text: &str) -> Vec<LyricLine> {
         });
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    finalize_lines(&mut out);
     out
 }
 
@@ -917,18 +1218,24 @@ pub(crate) fn scan_local_lrc(folder: &str, artist: &str, title: &str) -> Option<
     Some(lines)
 }
 
+fn ms_of(t: f64) -> u64 {
+    (t.max(0.0) * 1000.0).round() as u64
+}
+
+fn fmt_ms(ms: u64) -> String {
+    let m = ms / 60000;
+    let s = (ms % 60000) / 1000;
+    let mil = ms % 1000;
+    format!("{:02}:{:02}.{:03}", m, s, mil)
+}
+
 fn fmt_ts(t: f64) -> String {
-    let t = t.max(0.0);
-    format!("[{:02}:{:05.2}]", t as u32 / 60, t % 60.0)
+    format!("[{}]", fmt_ms(ms_of(t)))
 }
 
 fn fmt_line_ts(t: f64, end: Option<f64>) -> String {
     match end {
-        Some(e) => {
-            let a = fmt_ts(t);
-            let b = fmt_ts(e);
-            format!("[{}~{}]", &a[1..a.len() - 1], &b[1..b.len() - 1])
-        }
+        Some(e) => format!("[{}~{}]", fmt_ms(ms_of(t)), fmt_ms(ms_of(e))),
         None => fmt_ts(t),
     }
 }
@@ -941,11 +1248,25 @@ fn serialize_lrc(lines: &[LyricLine]) -> String {
                 format!("{}{}", fmt_line_ts(l.t, l.end), l.text)
             } else {
                 let mut s = fmt_line_ts(l.t, l.end);
+                let mut last_emitted: Option<u64> = None;
                 for w in &l.words {
-                    let tag = fmt_ts(w.t);
-                    s.push_str(&format!("<{}>{} ", &tag[1..tag.len() - 1], w.text));
+                    let start = ms_of(w.t);
+                    if last_emitted != Some(start) {
+                        s.push('<');
+                        s.push_str(&fmt_ms(start));
+                        s.push('>');
+                    }
+                    s.push_str(&w.text);
+                    if w.trailing_space {
+                        s.push(' ');
+                    }
+                    let end = ms_of(w.end.max(w.t));
+                    s.push('<');
+                    s.push_str(&fmt_ms(end));
+                    s.push('>');
+                    last_emitted = Some(end);
                 }
-                s.trim_end().to_string()
+                s
             }
         })
         .collect::<Vec<_>>()
@@ -1291,6 +1612,55 @@ pub struct FetchOpts {
     pub video_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadStatus {
+    pub label: String,
+    pub step: usize,
+    pub total: usize,
+}
+
+enum FetchMsg {
+    Progress { key: String, status: LoadStatus },
+    Done { key: String, lines: Vec<LyricLine> },
+}
+
+struct Progress<'a> {
+    report: &'a dyn Fn(LoadStatus),
+    total: usize,
+    done: usize,
+}
+
+impl<'a> Progress<'a> {
+    fn new(report: &'a dyn Fn(LoadStatus), total: usize) -> Self {
+        Progress {
+            report,
+            total: total.max(1),
+            done: 0,
+        }
+    }
+
+    fn stage(&self, label: &str) {
+        (self.report)(LoadStatus {
+            label: label.to_string(),
+            step: (self.done + 1).min(self.total),
+            total: self.total,
+        });
+    }
+
+    fn next(&mut self) {
+        self.done += 1;
+    }
+}
+
+fn stage_label(name: &str) -> &str {
+    match name {
+        "youtube" => "YouTube",
+        "search" => "YouTube search",
+        "local" => "local files",
+        _ => name,
+    }
+}
+
 pub(crate) const AUTO_PROVIDERS: [&str; 7] = [
     "lyrio",
     "betterlyrics",
@@ -1421,12 +1791,15 @@ fn fetch_auto(
     url: &str,
     art_url: &str,
     cache_path: &str,
+    prog: &mut Progress,
 ) -> (Vec<LyricLine>, bool) {
     let mut contacted = false;
     let preferred = if opts.prefer_word_synced { 2 } else { 1 };
     let mut best: Option<(usize, Vec<LyricLine>, u8)> = None;
     for (idx, name) in AUTO_PROVIDERS.iter().enumerate() {
+        prog.stage(stage_label(name));
         let out = crate::providers::fetch_provider(name, artist, title, duration, opts);
+        prog.next();
         contacted |= out.contacted;
         if let Some(lines) = out.lines {
             consider_candidate(
@@ -1444,11 +1817,13 @@ fn fetch_auto(
     }
     if best.as_ref().is_none_or(|(_, _, t)| *t < preferred) {
         if let Some(id) = video_id_from(art_url).or_else(|| video_id_from(url)) {
+            prog.stage(stage_label("youtube"));
             contacted = true;
             let subs = fetch_subs(
                 &format!("https://www.youtube.com/watch?v={}", id),
                 cache_path,
             );
+            prog.next();
             consider_candidate(
                 opts.prefer_word_synced,
                 AUTO_PROVIDERS.len(),
@@ -1460,8 +1835,10 @@ fn fetch_auto(
         }
     }
     if best.is_none() && !artist.trim().is_empty() && !title.trim().is_empty() {
+        prog.stage(stage_label("search"));
         contacted = true;
         let subs = fetch_search_subs(artist, title, duration, cache_path);
+        prog.next();
         consider_candidate(
             opts.prefer_word_synced,
             AUTO_PROVIDERS.len() + 1,
@@ -1530,19 +1907,40 @@ fn fetch_lyrics(
     duration: f64,
     cache_path: &str,
     opts: &FetchOpts,
+    report: &dyn Fn(LoadStatus),
 ) -> (Vec<LyricLine>, bool) {
-    if !opts.local_folder.trim().is_empty() {
-        if let Some(lines) = scan_local_lrc(&opts.local_folder, artist, title) {
+    let local = !opts.local_folder.trim().is_empty();
+    let auto = opts.provider == "auto";
+    let providers: Vec<&'static str> = if auto {
+        AUTO_PROVIDERS.to_vec()
+    } else {
+        provider_order(&opts.provider)
+    };
+    let has_query = !artist.trim().is_empty() && !title.trim().is_empty();
+    let extra = if auto {
+        usize::from(video_id_from(art_url).or_else(|| video_id_from(url)).is_some())
+            + usize::from(has_query)
+    } else {
+        usize::from(!url.is_empty()) + usize::from(has_query)
+    };
+    let total = usize::from(local) + providers.len().max(1) + extra;
+    let mut prog = Progress::new(report, total);
+    if local {
+        prog.stage(stage_label("local"));
+        let found = scan_local_lrc(&opts.local_folder, artist, title);
+        prog.next();
+        if let Some(lines) = found {
             if !lines.is_empty() {
                 return (lines, true);
             }
         }
     }
-    if opts.provider == "auto" {
-        return fetch_auto(artist, title, duration, opts, url, art_url, cache_path);
+    if auto {
+        return fetch_auto(artist, title, duration, opts, url, art_url, cache_path, &mut prog);
     }
     let mut contacted = false;
-    for name in provider_order(&opts.provider) {
+    for name in providers {
+        prog.stage(stage_label(name));
         let hit = if name == "musixmatch" {
             crate::providers::ProviderOutcome {
                 lines: crate::musixmatch::fetch_musixmatch(artist, title, duration),
@@ -1552,6 +1950,7 @@ fn fetch_lyrics(
         } else {
             crate::providers::fetch_provider(name, artist, title, duration, opts)
         };
+        prog.next();
         contacted |= hit.contacted;
         if let Some(lines) = hit.lines {
             if !lines.is_empty() {
@@ -1560,17 +1959,23 @@ fn fetch_lyrics(
         }
     }
     if !url.is_empty() {
+        prog.stage(stage_label("youtube"));
         let subs = fetch_subs(url, cache_path);
+        prog.next();
         if !subs.is_empty() {
             return (subs, true);
         }
     }
-    if !artist.trim().is_empty() && !title.trim().is_empty() {
+    if has_query {
+        prog.stage(stage_label("search"));
         let subs = fetch_search_subs(artist, title, duration, cache_path);
         if !subs.is_empty() {
+            prog.next();
             return (subs, true);
         }
-        if let Some(lines) = fetch_search_plain(artist, title, duration) {
+        let plain = fetch_search_plain(artist, title, duration);
+        prog.next();
+        if let Some(lines) = plain {
             if !lines.is_empty() {
                 return (lines, true);
             }
@@ -1608,6 +2013,7 @@ pub struct LyricRow {
     pub lit: usize,
     pub hot_start: usize,
     pub hot_end: usize,
+    pub hi: Vec<u8>,
 }
 
 impl LyricRow {
@@ -1618,6 +2024,7 @@ impl LyricRow {
             lit: 0,
             hot_start: usize::MAX,
             hot_end: usize::MAX,
+            hi: Vec::new(),
         }
     }
 }
@@ -1652,7 +2059,8 @@ pub struct LyricWorker {
     key: String,
     cache_key: String,
     lines: Vec<LyricLine>,
-    rx: Option<std::sync::mpsc::Receiver<(String, Vec<LyricLine>)>>,
+    rx: Option<std::sync::mpsc::Receiver<FetchMsg>>,
+    status: Option<LoadStatus>,
     last_attempt: Option<Instant>,
     dead: HashSet<String>,
     last_pos: f64,
@@ -1673,6 +2081,7 @@ impl LyricWorker {
             cache_key: String::new(),
             lines: Vec::new(),
             rx: None,
+            status: None,
             last_attempt: None,
             dead: HashSet::new(),
             last_pos: 0.0,
@@ -1711,6 +2120,7 @@ impl LyricWorker {
         self.manual = Some((a, t));
         self.lines.clear();
         self.rx = None;
+        self.status = None;
         self.last_attempt = None;
         self.key = String::new();
     }
@@ -1718,6 +2128,7 @@ impl LyricWorker {
     pub fn force_reload(&mut self) {
         self.lines.clear();
         self.rx = None;
+        self.status = None;
         self.last_attempt = None;
         self.dead.remove(&self.key);
         self.dead.remove(&self.cache_key);
@@ -1743,11 +2154,16 @@ impl LyricWorker {
         }
     }
 
+    pub fn load_status(&self) -> Option<&LoadStatus> {
+        self.status.as_ref()
+    }
+
     pub fn reset(&mut self) {
         self.key.clear();
         self.cache_key.clear();
         self.lines.clear();
         self.rx = None;
+        self.status = None;
         self.last_attempt = None;
         self.dead.clear();
         self.frozen = None;
@@ -1792,23 +2208,48 @@ impl LyricWorker {
     }
 
     fn update_meta(&mut self, track: &Track, opts: &FetchOpts) {
-        if let Some(rx) = self.rx.as_ref() {
-            match rx.try_recv() {
-                Ok((k, lines)) => {
-                    self.rx = None;
-                    if k == self.cache_key {
-                        if lines.is_empty() {
-                            self.dead.insert(self.cache_key.clone());
+        if self.rx.is_some() {
+            let mut done: Option<(String, Vec<LyricLine>)> = None;
+            let mut disconnected = false;
+            let mut progress: Option<LoadStatus> = None;
+            if let Some(rx) = self.rx.as_ref() {
+                loop {
+                    match rx.try_recv() {
+                        Ok(FetchMsg::Progress { key, status }) => {
+                            if key == self.cache_key && self.lines.is_empty() {
+                                progress = Some(status);
+                            }
                         }
-                        self.lines = lines;
-                    } else if lines.is_empty() {
-                        self.dead.insert(k);
+                        Ok(FetchMsg::Done { key, lines }) => {
+                            done = Some((key, lines));
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     }
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.rx = None;
+            }
+            if let Some(status) = progress {
+                self.status = Some(status);
+            }
+            if disconnected {
+                self.rx = None;
+                self.status = None;
+            }
+            if let Some((k, lines)) = done {
+                self.rx = None;
+                self.status = None;
+                if k == self.cache_key {
+                    if lines.is_empty() {
+                        self.dead.insert(self.cache_key.clone());
+                    }
+                    self.lines = lines;
+                } else if lines.is_empty() {
+                    self.dead.insert(k);
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         let tkey = track.key();
@@ -1840,6 +2281,7 @@ impl LyricWorker {
             self.cache_key = cache_key;
             self.lines.clear();
             self.rx = None;
+            self.status = None;
             if changed_provider {
                 self.last_attempt = None;
             }
@@ -1860,6 +2302,7 @@ impl LyricWorker {
                 let lines = dedup_rolling(parse_lrc(&text));
                 if !lines.is_empty() {
                     self.lines = lines;
+                    self.status = None;
                     return;
                 }
             } else {
@@ -1878,6 +2321,7 @@ impl LyricWorker {
             let _ = std::fs::remove_file(&dpath);
         }
         self.last_attempt = Some(Instant::now());
+        self.status = None;
         let url = track.url.clone();
         let art_url = track.art_url.clone();
         let duration = track.duration;
@@ -1887,8 +2331,17 @@ impl LyricWorker {
         self.rx = Some(rx);
         let ckey = self.cache_key.clone();
         std::thread::spawn(move || {
+            let key_for_progress = ckey.clone();
+            let tx_progress = tx.clone();
+            let report = move |status: LoadStatus| {
+                let _ = tx_progress.send(FetchMsg::Progress {
+                    key: key_for_progress.clone(),
+                    status,
+                });
+            };
             let (lines, contacted) =
-                fetch_lyrics(&artist, &title, &url, &art_url, duration, &path, &opts);
+                fetch_lyrics(&artist, &title, &url, &art_url, duration, &path, &opts, &report);
+            drop(report);
             if !lines.is_empty() {
                 if let Some(parent) = std::path::Path::new(&path).parent() {
                     let _ = std::fs::create_dir_all(parent);
@@ -1897,7 +2350,7 @@ impl LyricWorker {
             } else if contacted {
                 mark_dead(&dpath);
             }
-            let _ = tx.send((ckey, lines));
+            let _ = tx.send(FetchMsg::Done { key: ckey, lines });
         });
     }
 
@@ -2005,6 +2458,7 @@ impl LyricWorker {
                 lit: len,
                 hot_start: usize::MAX,
                 hot_end: usize::MAX,
+                hi: vec![0; len],
             };
         }
         let ranges = word_ranges(line);
@@ -2014,6 +2468,7 @@ impl LyricWorker {
                 hot = Some(i);
             }
         }
+        let hi = crate::lyric_anim::line_states(line, pos);
         match hot {
             Some(k) => {
                 let (start, end) = ranges.get(k).copied().unwrap_or((len, len));
@@ -2023,6 +2478,7 @@ impl LyricWorker {
                     lit: start,
                     hot_start: start,
                     hot_end: end,
+                    hi,
                 }
             }
             None => LyricRow {
@@ -2031,6 +2487,7 @@ impl LyricWorker {
                 lit: 0,
                 hot_start: usize::MAX,
                 hot_end: usize::MAX,
+                hi,
             },
         }
     }
@@ -2078,11 +2535,130 @@ mod tests {
     fn cache_round_trip_keeps_word_times() {
         let lrc = "[00:10.00]one <00:11.00>two\n";
         let lines = parse_lrc(lrc);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert_eq!(lines[0].words[1].trailing_space, false);
+        assert!((lines[0].words[0].end - 11.0).abs() < 1e-6);
         let back = parse_lrc(&serialize_lrc(&lines));
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].words.len(), 2);
         assert!((back[0].words[1].t - 11.0).abs() < 1e-6);
         assert_eq!(back[0].words[1].text, "two");
+    }
+
+    #[test]
+    fn lrc_prefix_word_uses_line_start_and_marker_ends() {
+        let lrc = "[00:01.00]First <00:01.50>word<00:02.00>\n";
+        let lines = parse_lrc(lrc);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "First word");
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].text, "First");
+        assert_eq!(lines[0].words[1].text, "word");
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert_eq!(lines[0].words[1].trailing_space, false);
+        assert!((lines[0].words[0].t - 1.0).abs() < 1e-6);
+        assert!((lines[0].words[0].end - 1.5).abs() < 1e-6);
+        assert!((lines[0].words[1].t - 1.5).abs() < 1e-6);
+        assert!((lines[0].words[1].end - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cache_round_trip_keeps_word_ends_and_spaces() {
+        let lrc = "[00:10.00~00:13.00]<00:10.00>one <00:11.00>two<00:12.50>\n";
+        let lines = parse_lrc(lrc);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].end, Some(13.0));
+        let text = serialize_lrc(&lines);
+        assert!(text.contains("<00:11.000>two<00:12.500>"), "got {}", text);
+        let back = parse_lrc(&text);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].text, "one two");
+        assert_eq!(back[0].end, Some(13.0));
+        assert_eq!(back[0].words.len(), 2);
+        assert!((back[0].words[0].t - 10.0).abs() < 1e-6);
+        assert!((back[0].words[0].end - 11.0).abs() < 1e-6);
+        assert!((back[0].words[1].t - 11.0).abs() < 1e-6);
+        assert!((back[0].words[1].end - 12.5).abs() < 1e-6);
+        assert_eq!(back[0].words[0].trailing_space, true);
+        assert_eq!(back[0].words[1].trailing_space, false);
+    }
+
+    #[test]
+    fn finalize_lines_fills_missing_word_ends_and_spaces() {
+        let mut lines = vec![
+            LyricLine {
+                t: 1.0,
+                end: Some(4.0),
+                text: "one two three".to_string(),
+                words: vec![
+                    LyricWord {
+                        t: 1.2,
+                        end: 0.0,
+                        text: "one".to_string(),
+                        trailing_space: false,
+                    },
+                    LyricWord {
+                        t: 2.0,
+                        end: 2.5,
+                        text: "two".to_string(),
+                        trailing_space: false,
+                    },
+                    LyricWord {
+                        t: 3.0,
+                        end: 0.0,
+                        text: "three".to_string(),
+                        trailing_space: false,
+                    },
+                ],
+            },
+            LyricLine {
+                t: 5.0,
+                end: None,
+                text: "four five".to_string(),
+                words: vec![
+                    LyricWord {
+                        t: 5.5,
+                        end: 0.0,
+                        text: "four".to_string(),
+                        trailing_space: false,
+                    },
+                    LyricWord {
+                        t: 5.8,
+                        end: 0.0,
+                        text: "five".to_string(),
+                        trailing_space: false,
+                    },
+                ],
+            },
+            LyricLine {
+                t: 8.0,
+                end: None,
+                text: "six".to_string(),
+                words: vec![LyricWord {
+                    t: 8.2,
+                    end: 0.0,
+                    text: "six".to_string(),
+                    trailing_space: false,
+                }],
+            },
+            LyricLine {
+                t: 10.0,
+                end: None,
+                text: "next".to_string(),
+                words: Vec::new(),
+            },
+        ];
+        finalize_lines(&mut lines);
+        assert!((lines[0].words[0].end - 2.0).abs() < 1e-6);
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert!((lines[0].words[1].end - 2.5).abs() < 1e-6);
+        assert_eq!(lines[0].words[1].trailing_space, true);
+        assert!((lines[0].words[2].end - 4.0).abs() < 1e-6);
+        assert!((lines[1].words[0].end - 5.8).abs() < 1e-6);
+        assert!((lines[1].words[1].end - 8.0).abs() < 1e-6);
+        assert!((lines[2].words[0].end - 10.0).abs() < 1e-6);
     }
 
     #[test]
@@ -2125,7 +2701,7 @@ mod tests {
         let spread: Vec<LyricLine> = (0..12).map(|i| plain(i as f64 * 10.0 + 3.0)).collect();
         assert!(quality_bonus(&real, 200.0) > quality_bonus(&spread, 200.0));
         let mut wordy = real.clone();
-        wordy[0].words = vec![LyricWord { t: 3.0, text: "la".to_string() }];
+        wordy[0].words = vec![LyricWord { t: 3.0, end: 4.0, text: "la".to_string(), trailing_space: false }];
         assert_eq!(quality_bonus(&wordy, 200.0) - quality_bonus(&real, 200.0), 40);
         let stub: Vec<LyricLine> =
             vec![1.0, 5.0, 9.0, 13.0, 17.0].into_iter().map(plain).collect();
@@ -2154,6 +2730,7 @@ mod worker_tests {
             cache_key: String::new(),
             lines,
             rx: None,
+            status: None,
             last_attempt: None,
             dead: HashSet::new(),
             last_pos: 0.0,
@@ -2241,9 +2818,9 @@ mod worker_tests {
             end: None,
             text: "one two three".to_string(),
             words: vec![
-                super::LyricWord { t: 10.5, text: "one".to_string() },
-                super::LyricWord { t: 11.0, text: "two".to_string() },
-                super::LyricWord { t: 12.0, text: "three".to_string() },
+                super::LyricWord { t: 10.5, end: 11.0, text: "one".to_string(), trailing_space: true },
+                super::LyricWord { t: 11.0, end: 12.0, text: "two".to_string(), trailing_space: true },
+                super::LyricWord { t: 12.0, end: 13.0, text: "three".to_string(), trailing_space: false },
             ],
         }]);
         w.update_pos(11.2);
@@ -2349,6 +2926,42 @@ mod worker_tests {
     }
 
     #[test]
+    fn loading_progress_updates_and_clears_on_done() {
+        let mut w = worker_with(vec![]);
+        w.key = "a|b".to_string();
+        w.cache_key = "|line||a|b".to_string();
+        w.last_track = "a|b".to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        w.rx = Some(rx);
+        w.last_attempt = Some(Instant::now() - Duration::from_secs(2));
+        let opts = FetchOpts::default();
+        tx.send(FetchMsg::Progress {
+            key: "|line||a|b".to_string(),
+            status: LoadStatus {
+                label: "lrclib".to_string(),
+                step: 3,
+                total: 8,
+            },
+        })
+        .unwrap();
+        w.update_meta(&track_at(1.0), &opts);
+        assert!(w.loading());
+        assert_eq!(
+            w.load_status().map(|s| (s.label.as_str(), s.step, s.total)),
+            Some(("lrclib", 3, 8))
+        );
+        tx.send(FetchMsg::Done {
+            key: "|line||a|b".to_string(),
+            lines: vec![],
+        })
+        .unwrap();
+        w.update_meta(&track_at(1.0), &opts);
+        assert!(!w.loading());
+        assert!(w.load_status().is_none());
+        assert!(w.dead.contains("|line||a|b"));
+    }
+
+    #[test]
     fn dead_tracks_skip_respawn() {
         let mut w = worker_with(vec![]);
         w.dead.insert("a|b".to_string());
@@ -2412,6 +3025,12 @@ mod vtt_tests {
         assert!((lines[0].words[0].t - 1.0).abs() < 1e-6);
         assert!((lines[0].words[1].t - 1.5).abs() < 1e-6);
         assert!((lines[0].words[2].t - 2.7).abs() < 1e-6);
+        assert!((lines[0].words[0].end - 1.5).abs() < 1e-6);
+        assert!((lines[0].words[1].end - 2.7).abs() < 1e-6);
+        assert!((lines[0].words[2].end - 3.0).abs() < 1e-6);
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert_eq!(lines[0].words[1].trailing_space, true);
+        assert_eq!(lines[0].words[2].trailing_space, false);
     }
 }
 
@@ -2543,8 +3162,12 @@ mod port_tests {
         assert_eq!(lines[0].words.len(), 2);
         assert_eq!(lines[0].words[0].text, "Straightening");
         assert!((lines[0].words[0].t - 12.04).abs() < 1e-6);
+        assert!((lines[0].words[0].end - 13.1).abs() < 1e-6);
+        assert_eq!(lines[0].words[0].trailing_space, true);
         assert_eq!(lines[0].words[1].text, "petals");
         assert!((lines[0].words[1].t - 13.1).abs() < 1e-6);
+        assert!((lines[0].words[1].end - 15.0).abs() < 1e-6);
+        assert_eq!(lines[0].words[1].trailing_space, false);
     }
 
     #[test]
@@ -2562,7 +3185,12 @@ mod port_tests {
         assert_eq!(lines[0].text, "hello world");
         assert_eq!(lines[0].words.len(), 2);
         assert!((lines[0].t - 2.0).abs() < 1e-6);
+        assert!((lines[0].words[0].t - 2.0).abs() < 1e-6);
+        assert!((lines[0].words[0].end - 2.5).abs() < 1e-6);
         assert!((lines[0].words[1].t - 2.5).abs() < 1e-6);
+        assert!((lines[0].words[1].end - 5.0).abs() < 1e-6);
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert_eq!(lines[0].words[1].trailing_space, false);
     }
 
     #[test]
@@ -2642,8 +3270,8 @@ mod port_tests {
                 end: None,
                 text: "two three".to_string(),
                 words: vec![
-                    super::LyricWord { t: 20.0, text: "two".to_string() },
-                    super::LyricWord { t: 21.0, text: "three".to_string() },
+                    super::LyricWord { t: 20.0, end: 21.0, text: "two".to_string(), trailing_space: true },
+                    super::LyricWord { t: 21.0, end: 22.0, text: "three".to_string(), trailing_space: false },
                 ],
             },
         ];

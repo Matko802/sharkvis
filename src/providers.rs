@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use crate::crypto::{base64_decode, hex_lower, hmac_sha256};
 use crate::lyrics::{
-    distribute_plain, normalize_name, parse_lrc, parse_ttml, sanitize_query, url_encode, FetchOpts,
-    LyricLine, LyricWord,
+    distribute_plain, finalize_lines, normalize_name, parse_inline_words, parse_lrc, parse_ttml,
+    sanitize_query, url_encode, FetchOpts, LyricLine, LyricWord,
 };
 use crate::mpris::cmd_out;
 
@@ -75,76 +75,14 @@ fn tag_time(s: &str) -> Option<f64> {
     Some(min.parse::<f64>().ok()? * 60.0 + sec)
 }
 
-fn parse_word_tags(body: &str, base: f64) -> (String, Vec<LyricWord>) {
-    let mut chunks: Vec<(f64, String)> = Vec::new();
-    let mut pending = base;
-    let mut rest = body;
-    let mut saw = false;
-    loop {
-        let Some(open) = rest.find('<') else {
-            break;
-        };
-        let Some(close_rel) = rest[open..].find('>') else {
-            break;
-        };
-        let close = open + close_rel;
-        let text = &rest[..open];
-        if !text.is_empty() {
-            chunks.push((pending, text.to_string()));
-        }
-        let tag = &rest[open + 1..close];
-        if let Some(t) = tag_time(tag) {
-            saw = true;
-            pending = t;
-        } else {
-            let parts: Vec<&str> = tag.split(':').collect();
-            let packed = if parts.len() == 3 {
-                parts[1]
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-                    .map(|t| (t, parts[0].to_string()))
-            } else {
-                None
-            };
-            match packed {
-                Some((t, word)) => {
-                    saw = true;
-                    pending = t;
-                    chunks.push((t, word));
-                }
-                None => chunks.push((pending, format!("<{}>", tag))),
-            }
-        }
-        rest = &rest[close + 1..];
-    }
-    if !rest.is_empty() {
-        chunks.push((pending, rest.to_string()));
-    }
-    let display = chunks
-        .iter()
-        .map(|(_, t)| t.as_str())
-        .collect::<Vec<_>>()
-        .join("")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let words = if !saw {
-        Vec::new()
-    } else {
-        chunks
-            .into_iter()
-            .filter_map(|(t, text)| {
-                let w = text.trim().to_string();
-                if w.is_empty() {
-                    None
-                } else {
-                    Some(LyricWord { t, text: w })
-                }
-            })
-            .collect::<Vec<_>>()
-    };
-    (display, words)
+fn parse_word_tags(
+    body: &str,
+    line_start: Option<f64>,
+    line_end: Option<f64>,
+) -> (String, Vec<LyricWord>) {
+    let parsed = parse_inline_words(body, line_start, line_end, true, true);
+    let words = if parsed.saw { parsed.words } else { Vec::new() };
+    (parsed.display, words)
 }
 
 fn parse_elrc(text: &str) -> Vec<LyricLine> {
@@ -167,12 +105,13 @@ fn parse_elrc(text: &str) -> Vec<LyricLine> {
         };
         let end = end_tag.and_then(tag_time).filter(|e| *e > t);
         let body = line[close + 1..].trim_start();
-        let (display, words) = parse_word_tags(body, t);
+        let (display, words) = parse_word_tags(body, Some(t), end);
         if !display.is_empty() {
             out.push(LyricLine { t, end, text: display, words });
         }
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    finalize_lines(&mut out);
     out
 }
 
@@ -212,12 +151,13 @@ fn parse_mlx(text: &str) -> Vec<LyricLine> {
         if let Some(pos) = body.find("[bg:") {
             body = &body[..pos];
         }
-        let (display, words) = parse_word_tags(body, t);
+        let (display, words) = parse_word_tags(body, Some(t), end);
         if !display.is_empty() {
             out.push(LyricLine { t, end, text: display, words });
         }
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    finalize_lines(&mut out);
     out
 }
 
@@ -971,45 +911,66 @@ fn parse_paxsenix(body: &str, duration: f64) -> (Vec<LyricLine>, bool) {
             continue;
         }
         let start = line.get("timestamp").and_then(|x| x.as_i64()).unwrap_or(0);
-        let end = line.get("endtime").and_then(|x| x.as_i64()).unwrap_or(0);
+        let endtime = line.get("endtime").and_then(|x| x.as_i64()).unwrap_or(0);
+        let duration = line.get("duration").and_then(|x| x.as_i64()).unwrap_or(0);
+        let line_end_ms = if endtime > start {
+            endtime
+        } else if start + duration > start {
+            start + duration
+        } else {
+            start
+        };
         let Some(words_json) = line.get("text").and_then(|x| x.as_array()) else {
             continue;
         };
         let mut words = Vec::new();
         for w in words_json {
-            let Some(text) = w.get("text").and_then(|x| x.as_str()) else {
+            let Some(raw) = w.get("text").and_then(|x| x.as_str()) else {
                 continue;
             };
-            let word = text.trim();
-            if word.is_empty() {
+            if raw.trim().is_empty() {
                 continue;
             }
-            let t = w.get("timestamp").and_then(|x| x.as_i64()).unwrap_or(0) as f64 / 1000.0;
+            let trailing_space = raw.ends_with(' ');
+            let text = if trailing_space {
+                &raw[..raw.len() - 1]
+            } else {
+                raw
+            };
+            let t_ms = w.get("timestamp").and_then(|x| x.as_i64()).unwrap_or(0);
+            let end_ms = w.get("endtime").and_then(|x| x.as_i64()).unwrap_or(0);
             words.push(LyricWord {
-                t,
-                text: word.to_string(),
+                t: t_ms as f64 / 1000.0,
+                end: end_ms as f64 / 1000.0,
+                text: text.to_string(),
+                trailing_space,
             });
         }
         if words.is_empty() {
             continue;
         }
-        let display = words
-            .iter()
-            .map(|w| w.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let t = start as f64 / 1000.0;
-        if display.is_empty() || end <= start {
+        let mut raw_display = String::new();
+        for w in &words {
+            raw_display.push_str(&w.text);
+            if w.trailing_space {
+                raw_display.push(' ');
+            }
+        }
+        let display = raw_display.trim().to_string();
+        if display.is_empty() {
             continue;
         }
+        let t = start as f64 / 1000.0;
+        let end = (line_end_ms > start).then_some(line_end_ms as f64 / 1000.0);
         out.push(LyricLine {
             t,
-            end: Some(end as f64 / 1000.0),
+            end,
             text: display,
             words,
         });
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    finalize_lines(&mut out);
     (out, false)
 }
 
@@ -1050,7 +1011,7 @@ pub(crate) fn fetch_provider(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_elrc, parse_mlx, tag_time};
+    use super::{parse_elrc, parse_mlx, parse_paxsenix, tag_time};
 
     #[test]
     fn time_tags_parse() {
@@ -1065,8 +1026,14 @@ mod tests {
         let lines = parse_mlx(text);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "hello world");
+        assert_eq!(lines[0].end, Some(3.0));
         assert_eq!(lines[0].words.len(), 2);
+        assert!((lines[0].words[0].t - 1.0).abs() < 1e-6);
+        assert!((lines[0].words[0].end - 2.0).abs() < 1e-6);
         assert!((lines[0].words[1].t - 2.0).abs() < 1e-6);
+        assert!((lines[0].words[1].end - 3.0).abs() < 1e-6);
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert_eq!(lines[0].words[1].trailing_space, false);
     }
 
     #[test]
@@ -1075,5 +1042,60 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "one two");
         assert_eq!(lines[0].words.len(), 2);
+        assert!((lines[0].words[0].end - 11.0).abs() < 1e-6);
+        assert!((lines[0].words[1].end - 11.5).abs() < 1e-6);
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert_eq!(lines[0].words[1].trailing_space, false);
+    }
+
+    #[test]
+    fn enhanced_lrc_prefix_keeps_line_start() {
+        let lines = parse_elrc("[00:01.00]First <00:01.50>word<00:02.00>\n");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "First word");
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].text, "First");
+        assert_eq!(lines[0].words[1].text, "word");
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert_eq!(lines[0].words[1].trailing_space, false);
+        assert!((lines[0].words[0].t - 1.0).abs() < 1e-6);
+        assert!((lines[0].words[0].end - 1.5).abs() < 1e-6);
+        assert!((lines[0].words[1].t - 1.5).abs() < 1e-6);
+        assert!((lines[0].words[1].end - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn paxsenix_words_keep_ends_spaces_and_duration() {
+        let body = r#"{"content":[
+            {"timestamp":1000,"endtime":3000,"text":[
+                {"text":"Hel","timestamp":1000,"endtime":1500},
+                {"text":"lo ","timestamp":1500,"endtime":2000},
+                {"text":"world","timestamp":2000,"endtime":2500}
+            ]},
+            {"timestamp":4000,"duration":2000,"text":[
+                {"text":"Bye ","timestamp":4000,"endtime":4500},
+                {"text":"now","timestamp":4500}
+            ]}
+        ]}"#;
+        let (lines, plain) = parse_paxsenix(body, 10.0);
+        assert!(!plain);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "Hello world");
+        assert_eq!(lines[0].end, Some(3.0));
+        assert_eq!(lines[0].words.len(), 3);
+        assert_eq!(lines[0].words[0].text, "Hel");
+        assert_eq!(lines[0].words[1].text, "lo");
+        assert_eq!(lines[0].words[2].text, "world");
+        assert_eq!(lines[0].words[0].trailing_space, false);
+        assert_eq!(lines[0].words[1].trailing_space, true);
+        assert!((lines[0].words[0].t - 1.0).abs() < 1e-6);
+        assert!((lines[0].words[0].end - 1.5).abs() < 1e-6);
+        assert!((lines[0].words[2].end - 2.5).abs() < 1e-6);
+        assert_eq!(lines[1].text, "Bye now");
+        assert_eq!(lines[1].end, Some(6.0));
+        assert_eq!(lines[1].words.len(), 2);
+        assert_eq!(lines[1].words[0].trailing_space, true);
+        assert!((lines[1].words[0].end - 4.5).abs() < 1e-6);
+        assert!((lines[1].words[1].end - 6.0).abs() < 1e-6);
     }
 }

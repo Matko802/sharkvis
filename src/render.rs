@@ -67,6 +67,9 @@ pub struct Renderer {
     pub text_size: usize,
     pub text_small: bool,
     pub loading: bool,
+    pub loading_status: String,
+    pub loading_step: usize,
+    pub loading_total: usize,
     pub yscale: usize,
     spin_t0: Option<std::time::Instant>,
 }
@@ -293,6 +296,9 @@ impl Renderer {
             text_size: 1,
             text_small: false,
             loading: false,
+            loading_status: String::new(),
+            loading_step: 0,
+            loading_total: 0,
             yscale: 1,
             spin_t0: None,
         };
@@ -386,6 +392,43 @@ impl Renderer {
                     0
                 } else {
                     1
+                };
+                hi.push(state);
+            }
+        }
+        if self.text != text || self.text_dim != dim || self.text_hi != hi {
+            self.text = text;
+            self.text_dim = dim;
+            self.text_hi = hi;
+            self.focus = focus;
+        }
+    }
+
+    pub fn set_anim_rows(&mut self, entries: &[(String, bool, Vec<u8>)]) {
+        let mut text = Vec::new();
+        let mut dim = Vec::new();
+        let mut hi = Vec::new();
+        let mut focus = 0;
+        let mut found = false;
+        let any_current = entries.iter().any(|(_, cur, _)| *cur);
+        for (i, (s, cur, states)) in entries.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+                dim.push(false);
+                hi.push(0);
+            }
+            let cur = *cur || !any_current;
+            if cur && !found {
+                focus = text.len();
+                found = true;
+            }
+            for (ci, c) in s.chars().take(512).enumerate() {
+                text.push(c);
+                dim.push(!cur);
+                let state = if !cur {
+                    1
+                } else {
+                    states.get(ci).copied().unwrap_or(0)
                 };
                 hi.push(state);
             }
@@ -856,6 +899,78 @@ impl Renderer {
         (elapsed_ms / 120 % 8) as usize
     }
 
+    fn draw_plain_centered(
+        &self,
+        buf: &mut Buffer,
+        x_start: usize,
+        region_w: usize,
+        y: usize,
+        text: &str,
+        modifier: Modifier,
+    ) {
+        if y >= self.rows || text.is_empty() {
+            return;
+        }
+        let x_end = (x_start + region_w).min(self.cols);
+        if x_start >= x_end {
+            return;
+        }
+        let width: usize = text.chars().map(Self::cell_width).sum();
+        let lead = region_w.min(self.cols.saturating_sub(x_start)).saturating_sub(width) / 2;
+        let mut cx = x_start + lead;
+        let mut enc = [0u8; 4];
+        for c in text.chars() {
+            let w = Self::cell_width(c);
+            if cx + w > x_end {
+                break;
+            }
+            let sym = c.encode_utf8(&mut enc);
+            put_cell(buf, cx, y, sym, self.row_col[y], modifier);
+            cx += w;
+        }
+    }
+
+    fn draw_loading_bar(
+        &self,
+        buf: &mut Buffer,
+        x_start: usize,
+        region_w: usize,
+        y: usize,
+        step: usize,
+        total: usize,
+    ) {
+        if y >= self.rows || total == 0 {
+            return;
+        }
+        let x_end = (x_start + region_w).min(self.cols);
+        let avail = x_end.saturating_sub(x_start);
+        let count = format!(" {}/{}", step.min(total), total);
+        let count_w: usize = count.chars().map(Self::cell_width).sum();
+        if avail <= count_w + 1 {
+            return;
+        }
+        let bar_w = (avail - count_w).min(32).max(1);
+        let filled = (bar_w * step.min(total) + total - 1) / total;
+        let full = self.render_glyph(8).to_string();
+        let lead = avail.saturating_sub(bar_w + count_w) / 2;
+        let x0 = x_start + lead;
+        for i in 0..bar_w {
+            let modifier = if i < filled { Modifier::empty() } else { Modifier::DIM };
+            put_cell(buf, x0 + i, y, &full, self.row_col[y], modifier);
+        }
+        let mut cx = x0 + bar_w;
+        let mut enc = [0u8; 4];
+        for c in count.chars() {
+            let w = Self::cell_width(c);
+            if cx + w > x_end {
+                break;
+            }
+            let sym = c.encode_utf8(&mut enc);
+            put_cell(buf, cx, y, sym, self.row_col[y], Modifier::empty());
+            cx += w;
+        }
+    }
+
     fn draw_spinner(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
         let rows = self.rows;
         let cols = self.cols;
@@ -894,6 +1009,31 @@ impl Renderer {
                         break;
                     }
                     put_cell(buf, x, y, &full, self.row_col[y], modifier);
+                }
+            }
+        }
+        if !self.loading_status.is_empty() || self.loading_total > 0 {
+            let bottom = oy + 2 * py + bh;
+            let y_status = bottom + 1;
+            if y_status < rows {
+                let label = if self.loading_status.is_empty() {
+                    "Loading lyrics...".to_string()
+                } else {
+                    format!("Loading lyrics: {}", self.loading_status)
+                };
+                self.draw_plain_centered(buf, x_start, region_w, y_status, &label, Modifier::empty());
+                if self.loading_total > 0 {
+                    let y_bar = y_status + 1;
+                    if y_bar < rows {
+                        self.draw_loading_bar(
+                            buf,
+                            x_start,
+                            region_w,
+                            y_bar,
+                            self.loading_step,
+                            self.loading_total,
+                        );
+                    }
                 }
             }
         }
@@ -1911,6 +2051,52 @@ mod tests {
     }
 
     #[test]
+    fn small_text_applies_anim_row_states() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.grad_lo = 0x000000;
+        r.grad_hi = 0xffffff;
+        r.set_anim_rows(&[
+            ("yesterday".to_string(), false, vec![0; 9]),
+            ("bright".to_string(), true, vec![1, 2]),
+            ("tomorrow".to_string(), false, vec![0; 8]),
+        ]);
+        r.text_small = true;
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        assert!(row_text(&buf, 10).contains("yesterday"));
+        assert!(row_text(&buf, 11).contains("bright"));
+        assert!(row_text(&buf, 12).contains("tomorrow"));
+        for y in [10usize, 12] {
+            let mut seen = false;
+            for x in 0..r.cols {
+                let c = &buf[(x as u16, y as u16)];
+                if c.symbol() != " " {
+                    seen = true;
+                    assert_eq!(c.modifier, Modifier::DIM, "context line is faint at {}", y);
+                }
+            }
+            assert!(seen);
+        }
+        let row = row_text(&buf, 11);
+        let x0 = row.find("bright").expect("current line must be visible");
+        for i in 0..6usize {
+            let c = &buf[((x0 + i) as u16, 11u16)];
+            let want = if i == 0 {
+                Modifier::DIM
+            } else if i == 1 {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            };
+            assert_eq!(c.modifier, want, "animation state at {}", i);
+        }
+        assert!(
+            buf.content.iter().all(|c| !c.modifier.contains(Modifier::UNDERLINED)),
+            "lyrics must not underline words"
+        );
+    }
+
+    #[test]
     fn small_text_follows_the_row_gradient() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.grad_idx = Some(("34".to_string(), "36".to_string()));
@@ -2042,6 +2228,39 @@ mod tests {
         assert_eq!(second.symbol(), full);
         assert_eq!(second.modifier, Modifier::DIM, "other boxes dim");
         assert_eq!(buf[(40, 12)].symbol(), " ", "center square stays empty");
+    }
+
+    #[test]
+    fn spinner_shows_loading_status_and_progress() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.loading = true;
+        r.loading_status = "lrclib".to_string();
+        r.loading_step = 3;
+        r.loading_total = 8;
+        let mut buf = blank(&r);
+        r.draw_lyrics_mode(0, 80, &mut buf);
+        let row_text = |y: u16| -> String {
+            (0..80u16)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect()
+        };
+        assert!(row_text(17).contains("Loading lyrics: lrclib"));
+        let bar = row_text(18);
+        assert!(bar.contains(" 3/8"));
+        let full = r.render_glyph(8).to_string();
+        let cells: Vec<_> = (0..80u16)
+            .map(|x| &buf[(x, 18)])
+            .filter(|c| c.symbol() == full)
+            .collect();
+        assert_eq!(cells.len(), 32);
+        assert_eq!(
+            cells.iter().filter(|c| c.modifier == Modifier::empty()).count(),
+            12
+        );
+        assert_eq!(
+            cells.iter().filter(|c| c.modifier == Modifier::DIM).count(),
+            20
+        );
     }
 
     #[test]
