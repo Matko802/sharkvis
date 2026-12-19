@@ -1,18 +1,25 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
+
+use material_colors::color::Rgb as MaterialRgb;
+use material_colors::dynamic_color::{
+    DynamicScheme, MaterialDynamicColors, Platform, SpecVersion, Variant,
+};
+use material_colors::hct::Hct;
+use material_colors::score::Score;
 
 pub type Rgb = (u8, u8, u8);
 type Pair = (Rgb, Rgb);
 
 const RETRY_AFTER: Duration = Duration::from_secs(5);
+const ARTWORK_FALLBACK_SEED: MaterialRgb = MaterialRgb::new(0x42, 0x85, 0xF4);
 
 #[derive(Clone, Copy)]
 enum Extract {
     Pair(Pair),
-    Plain,
     Failed,
 }
 
@@ -95,14 +102,6 @@ impl CoverWorker {
                     self.last = Some(pair);
                     self.last_target = Some((got, got_art));
                     changed = true;
-                    self.retry_at = None;
-                }
-                Extract::Plain => {
-                    if self.last.is_some() {
-                        self.last = None;
-                        changed = true;
-                    }
-                    self.last_target = Some((got, got_art));
                     self.retry_at = None;
                 }
                 Extract::Failed => {
@@ -239,44 +238,74 @@ fn resolve_art(url: &str) -> Option<PathBuf> {
     }
 }
 
-fn shark_colors_pair(path: &Path) -> Option<Pair> {
-    let out = std::process::Command::new("shark-colors")
-        .arg(path)
-        .args(["--mode", "auto", "--variant", "auto"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+fn select_artwork_seed(img: &image::RgbaImage) -> MaterialRgb {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    if w == 0 || h == 0 {
+        return ARTWORK_FALLBACK_SEED;
     }
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let colours = json.get("colours")?;
-    let rgb = |key: &str| -> Option<Rgb> {
-        let hex = colours.get(key)?.as_str()?;
-        let (r, g, b) = crate::config::parse_hex_rgb(hex.as_bytes())?;
-        Some((r as u8, g as u8, b as u8))
-    };
-    let primary = rgb("primary")?;
-    let container = rgb("primaryContainer")?;
-    if rgb_dist(primary, container) < 40 * 40 {
-        return None;
+    let sample_w = w.min(128);
+    let sample_h = h.min(128);
+    let mut colors = indexmap::IndexMap::with_hasher(Default::default());
+    for sy in 0..sample_h {
+        let y = (sy * h / sample_h) as u32;
+        for sx in 0..sample_w {
+            let x = (sx * w / sample_w) as u32;
+            let px = img.get_pixel(x, y).0;
+            if px[3] < 128 {
+                continue;
+            }
+            let rgb = MaterialRgb::new(px[0], px[1], px[2]);
+            *colors.entry(rgb).or_insert(0u32) += 1;
+        }
     }
-    Some(if lum(primary) <= lum(container) {
-        (primary, container)
+    if colors.is_empty() {
+        return ARTWORK_FALLBACK_SEED;
+    }
+    let ranked = Score::score(&colors, None, Some(ARTWORK_FALLBACK_SEED), None);
+    ranked.first().copied().unwrap_or(ARTWORK_FALLBACK_SEED)
+}
+
+fn artwork_palette_style(seed: MaterialRgb) -> Variant {
+    if seed == ARTWORK_FALLBACK_SEED {
+        Variant::Monochrome
     } else {
-        (container, primary)
-    })
+        let chroma = Hct::new(seed).get_chroma();
+        if chroma < 24.0 {
+            Variant::Neutral
+        } else if chroma < 48.0 {
+            Variant::TonalSpot
+        } else {
+            Variant::Vibrant
+        }
+    }
+}
+
+fn metrolist_pair(img: &image::RgbaImage) -> Pair {
+    let seed = select_artwork_seed(img);
+    let scheme = DynamicScheme::from_spec(
+        Hct::new(seed),
+        artwork_palette_style(seed),
+        true,
+        Some(0.0),
+        Platform::Phone,
+        SpecVersion::Spec2025,
+    );
+    let primary = MaterialDynamicColors::primary().get_rgb(&scheme);
+    let container = MaterialDynamicColors::primary_container().get_rgb(&scheme);
+    let a = (primary.red, primary.green, primary.blue);
+    let b = (container.red, container.green, container.blue);
+    if lum(a) <= lum(b) {
+        (a, b)
+    } else {
+        (b, a)
+    }
 }
 
 fn extract_art(url: &str) -> Extract {
     let Some(path) = resolve_art(url) else {
         return Extract::Failed;
     };
-    if let Some(pair) = shark_colors_pair(&path) {
-        return Extract::Pair(pair);
-    }
     let Ok(bytes) = std::fs::read(&path) else {
         return Extract::Failed;
     };
@@ -290,231 +319,7 @@ fn extract_art(url: &str) -> Extract {
         }
     };
     let img = img.to_rgba8();
-    let (w, h) = (img.width().max(1), img.height().max(1));
-    let step_x = (w / 64).max(1);
-    let step_y = (h / 64).max(1);
-    let mut out = Vec::new();
-    let mut y = 0;
-    while y < h {
-        let mut x = 0;
-        while x < w {
-            out.push(img.get_pixel(x, y).0);
-            x += step_x;
-        }
-        y += step_y;
-    }
-    match pick_pair(&out) {
-        Some(pair) => Extract::Pair(pair),
-        None => Extract::Plain,
-    }
-}
-
-fn rgb_to_hsv(c: Rgb) -> (f32, f32, f32) {
-    let r = c.0 as f32;
-    let g = c.1 as f32;
-    let b = c.2 as f32;
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let v = max / 255.0;
-    let d = max - min;
-    if d <= 0.0 {
-        return (0.0, 0.0, v);
-    }
-    let s = d / max;
-    let hrad = if max == r {
-        (g - b) / d
-    } else if max == g {
-        2.0 + (b - r) / d
-    } else {
-        4.0 + (r - g) / d
-    };
-    let h = (hrad / 6.0 + 1.0).fract();
-    (h, s, v)
-}
-
-fn hue_dist(a: f32, b: f32) -> f32 {
-    let d = (a - b).abs();
-    d.min(1.0 - d) * 360.0
-}
-
-#[derive(Clone, Copy)]
-struct Cluster {
-    rgb: Rgb,
-    count: u32,
-    sat: f32,
-    val: f32,
-    hue: f32,
-}
-
-impl Cluster {
-    fn score(&self) -> f32 {
-        (self.count as f32).sqrt() * (1.0 + self.sat * 2.0) * (0.35 + self.val)
-    }
-}
-
-fn rgb_dist(a: Rgb, b: Rgb) -> u32 {
-    let dr = a.0.abs_diff(b.0) as u32;
-    let dg = a.1.abs_diff(b.1) as u32;
-    let db = a.2.abs_diff(b.2) as u32;
-    dr * dr + dg * dg + db * db
-}
-
-fn clamp8(v: f32) -> u8 {
-    v.clamp(0.0, 255.0).round() as u8
-}
-
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> Rgb {
-    let hn = (h - h.floor()) * 6.0;
-    let c = v * s;
-    let x = (1.0 - (hn % 2.0 - 1.0).abs()) * c;
-    let m = v - c;
-    let (r, g, b) = if hn <= 1.0 {
-        (c, x, 0.0)
-    } else if hn <= 2.0 {
-        (x, c, 0.0)
-    } else if hn <= 3.0 {
-        (0.0, c, x)
-    } else if hn <= 4.0 {
-        (0.0, x, c)
-    } else if hn <= 5.0 {
-        (x, 0.0, c)
-    } else {
-        (c, 0.0, x)
-    };
-    (
-        clamp8((r + m) * 255.0),
-        clamp8((g + m) * 255.0),
-        clamp8((b + m) * 255.0),
-    )
-}
-
-fn boost(c: Rgb) -> Rgb {
-    let (h, s, v) = rgb_to_hsv(c);
-    let s = (s * 1.15).max(0.72).min(1.0);
-    let v = v.clamp(0.45, 0.95);
-    hsv_to_rgb(h, s, v)
-}
-
-fn pick_pair(px: &[[u8; 4]]) -> Option<(Rgb, Rgb)> {
-    let mut hue_bins: [Option<(f32, f32, f32, u32)>; 24] = [None; 24];
-    let mut opaque = 0usize;
-    let mut vivid = 0usize;
-    for pix in px {
-        if pix[3] < 128 {
-            continue;
-        }
-        opaque += 1;
-        let (h, s, v) = rgb_to_hsv((pix[0], pix[1], pix[2]));
-        if s < 0.18 || v < 0.15 {
-            continue;
-        }
-        vivid += 1;
-        let idx = ((h * 24.0) as usize).min(23);
-        let slot = &mut hue_bins[idx];
-        if let Some(slot) = slot {
-            slot.0 += pix[0] as f32;
-            slot.1 += pix[1] as f32;
-            slot.2 += pix[2] as f32;
-            slot.3 += 1;
-        } else {
-            *slot = Some((pix[0] as f32, pix[1] as f32, pix[2] as f32, 1));
-        }
-    }
-    if opaque == 0 {
-        return None;
-    }
-    if vivid * 50 < opaque {
-        return gray_pair(px);
-    }
-
-    let mut clusters = Vec::new();
-    for (i, slot) in hue_bins.into_iter().enumerate() {
-        if let Some((sr, sg, sb, count)) = slot {
-            let rgb = (
-                clamp8(sr / count as f32),
-                clamp8(sg / count as f32),
-                clamp8(sb / count as f32),
-            );
-            let (_, s, v) = rgb_to_hsv(rgb);
-            clusters.push(Cluster {
-                rgb,
-                count,
-                sat: s,
-                val: v,
-                hue: (i as f32 + 0.5) / 24.0,
-            });
-        }
-    }
-    clusters.sort_by(|a, b| {
-        b.score()
-            .partial_cmp(&a.score())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    clusters.truncate(12);
-    let Some(first) = clusters.first().copied() else {
-        return gray_pair(px);
-    };
-    if clusters.len() < 2 {
-        return single_hue_pair(first.rgb);
-    }
-
-    let mut best: Option<(f32, Cluster)> = None;
-    for c in clusters.iter().skip(1) {
-        let hd = hue_dist(first.hue, c.hue);
-        let d = rgb_dist(first.rgb, c.rgb);
-        if hd < 20.0 || d < 55_u32 * 55 {
-            continue;
-        }
-        let score = first.score() + c.score();
-        if best.is_none_or(|(old, _)| score > old) {
-            best = Some((score, *c));
-        }
-    }
-    let Some((_, second)) = best else {
-        return single_hue_pair(first.rgb);
-    };
-    let (a, b) = (boost(first.rgb), boost(second.rgb));
-    if a == b || rgb_dist(a, b) < 40_u32 * 40 {
-        return single_hue_pair(first.rgb);
-    }
-    if lum(a) <= lum(b) {
-        Some((a, b))
-    } else {
-        Some((b, a))
-    }
-}
-
-fn single_hue_pair(c: Rgb) -> Option<Pair> {
-    let (h, s, v) = rgb_to_hsv(c);
-    if s < 0.22 || v < 0.15 {
-        return None;
-    }
-    let s = (s * 1.1).clamp(0.55, 1.0);
-    let lo = hsv_to_rgb(h, s, (v * 0.45).clamp(0.18, 0.5));
-    let hi = hsv_to_rgb(h, s, (v + 0.28).clamp(0.62, 0.95));
-    if lo == hi || rgb_dist(lo, hi) < 40_u32 * 40 {
-        return None;
-    }
-    Some((lo, hi))
-}
-
-fn gray_pair(px: &[[u8; 4]]) -> Option<Pair> {
-    let mut lums: Vec<u8> = px
-        .iter()
-        .filter(|p| p[3] >= 128)
-        .map(|p| clamp8(lum((p[0], p[1], p[2]))))
-        .collect();
-    if lums.len() < 4 {
-        return None;
-    }
-    lums.sort_unstable();
-    let at = |t: f32| lums[((lums.len() - 1) as f32 * t).round() as usize];
-    let lo = at(0.01);
-    let hi = at(0.99);
-    if hi.saturating_sub(lo) < 24 {
-        return None;
-    }
-    Some(((lo, lo, lo), (hi, hi, hi)))
+    Extract::Pair(metrolist_pair(&img))
 }
 
 fn lum(c: Rgb) -> f32 {
@@ -526,62 +331,58 @@ fn lum(c: Rgb) -> f32 {
 mod tests {
     use super::*;
 
-    fn px(c: Rgb) -> [u8; 4] {
-        [c.0, c.1, c.2, 255]
-    }
-
-    #[test]
-    fn cover_pair_prefers_distinct_vivid_colors() {
-        let got = pick_pair(&[
-            px((204, 0, 0)),
-            px((204, 0, 0)),
-            px((0, 144, 204)),
-            px((0, 144, 204)),
-        ])
-        .expect("valid pair");
-        assert!(lum(got.0) <= lum(got.1));
-        assert!(rgb_dist(got.0, got.1) > 40 * 40);
-    }
-
-    #[test]
-    fn single_hue_cover_gets_a_ramp() {
-        let got = pick_pair(&[px((25, 171, 170)); 32]).expect("teal cover pair");
-        assert!(lum(got.0) < lum(got.1));
-        assert!(rgb_dist(got.0, got.1) > 40 * 40);
-        let (h0, _, _) = rgb_to_hsv(got.0);
-        let (h1, _, _) = rgb_to_hsv(got.1);
-        assert!(hue_dist(h0, h1) < 5.0);
-    }
-
-    #[test]
-    fn monochrome_cover_has_no_pair() {
-        assert!(pick_pair(&[px((10, 10, 10)); 16]).is_none());
-    }
-
-    #[test]
-    fn black_and_white_cover_gets_a_gray_ramp() {
-        let mut pixels = vec![px((250, 250, 250)); 100];
-        pixels.push(px((12, 12, 12)));
-        pixels.push(px((12, 12, 12)));
-        let got = pick_pair(&pixels).expect("gray pair");
-        assert_eq!(got.0, (got.0 .0, got.0 .0, got.0 .0));
-        assert_eq!(got.1, (got.1 .0, got.1 .0, got.1 .0));
-        assert!(lum(got.0) < lum(got.1));
-        assert!(lum(got.1) - lum(got.0) > 100.0);
-    }
-
-    #[test]
-    fn gray_cover_with_faint_color_noise_stays_gray() {
-        let mut pixels = vec![px((240, 240, 240)); 200];
-        for i in 0..5 {
-            pixels.push(px((20, 20, 20)));
-            if i == 0 {
-                pixels.push(px((20, 60, 140)));
+    fn solid(w: u32, h: u32, c: Rgb) -> image::RgbaImage {
+        let mut img = image::RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                img.put_pixel(x, y, image::Rgba([c.0, c.1, c.2, 255]));
             }
         }
-        let got = pick_pair(&pixels).expect("gray pair");
+        img
+    }
+
+    #[test]
+    fn vivid_magenta_cover_matches_metrolist_pink_scheme() {
+        let img = solid(32, 32, (0xff, 0x00, 0x92));
+        let seed = select_artwork_seed(&img);
+        assert_eq!((seed.red, seed.green, seed.blue), (0xff, 0x00, 0x92));
+        assert_eq!(artwork_palette_style(seed), Variant::Vibrant);
+        let got = metrolist_pair(&img);
+        assert_eq!(got, ((0xff, 0x6e, 0xa9), (0xff, 0x88, 0xb5)));
+        assert!(lum(got.0) <= lum(got.1));
+    }
+
+    #[test]
+    fn grayscale_cover_gets_metrolist_monochrome_pair() {
+        let img = solid(16, 16, (128, 128, 128));
+        assert_eq!(select_artwork_seed(&img), ARTWORK_FALLBACK_SEED);
+        assert_eq!(
+            artwork_palette_style(ARTWORK_FALLBACK_SEED),
+            Variant::Monochrome
+        );
+        let got = metrolist_pair(&img);
+        assert_eq!(got, ((0xd4, 0xd4, 0xd4), (0xff, 0xff, 0xff)));
+        assert!(lum(got.0) < lum(got.1));
+    }
+
+    #[test]
+    fn sparse_color_noise_stays_monochrome() {
+        let mut img = solid(16, 16, (240, 240, 240));
+        for y in 0..5 {
+            img.put_pixel(0, y, image::Rgba([20, 20, 20, 255]));
+        }
+        img.put_pixel(1, 0, image::Rgba([20, 60, 140, 255]));
+        let got = metrolist_pair(&img);
         assert_eq!(got.0, (got.0 .0, got.0 .0, got.0 .0));
         assert_eq!(got.1, (got.1 .0, got.1 .0, got.1 .0));
+    }
+
+    #[test]
+    fn transparent_cover_uses_metrolist_fallback_pair() {
+        let img = image::RgbaImage::new(16, 16);
+        assert_eq!(select_artwork_seed(&img), ARTWORK_FALLBACK_SEED);
+        let got = metrolist_pair(&img);
+        assert_eq!(got, ((0xd4, 0xd4, 0xd4), (0xff, 0xff, 0xff)));
     }
 
     #[test]
@@ -631,7 +432,8 @@ mod tests {
         }
         assert!(done, "worker should deliver a pair for a vivid cover");
         let pair = w.pair().unwrap();
-        assert!(rgb_dist(pair.0, pair.1) >= 40 * 40);
+        assert_ne!(pair.0, pair.1);
+        assert!(lum(pair.0) <= lum(pair.1));
 
         w.set_target("k", "");
         assert!(w.pair().is_none());
@@ -781,34 +583,5 @@ mod tests {
         assert_eq!(got.1, (got.1 .0, got.1 .0, got.1 .0));
         assert!(lum(got.0) < lum(got.1));
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn plain_cover_clears_the_old_pair_and_stops_retrying() {
-        let (tx, _job_rx) = mpsc::channel();
-        let (res_tx, rx) = mpsc::channel();
-        let old = ((204, 0, 0), (0, 80, 204));
-        let mut w = CoverWorker {
-            tx,
-            rx,
-            last: Some(old),
-            last_target: Some(("old".to_string(), "/old.png".to_string())),
-            pending: Some("flat".to_string()),
-            key: Some("flat".to_string()),
-            art: Some("/flat.png".to_string()),
-            retry_at: None,
-        };
-        res_tx
-            .send((
-                "flat".to_string(),
-                "/flat.png".to_string(),
-                Extract::Plain,
-            ))
-            .unwrap();
-        assert!(w.poll());
-        assert!(w.pair().is_none());
-        assert!(w.retry_at.is_none());
-        w.set_target("flat", "/flat.png");
-        assert!(w.pending.is_none());
     }
 }
