@@ -503,7 +503,7 @@ pub(crate) fn richsync_lines(calls: &Json) -> Option<Vec<crate::lyrics::LyricLin
             continue;
         }
         let words = parse_richsync_words(line, start, end).unwrap_or_default();
-        out.push(crate::lyrics::LyricLine { t: start, text, words });
+        out.push(crate::lyrics::LyricLine { t: start, end: (end > start).then_some(end), text, words });
     }
     if out.is_empty() {
         None
@@ -540,6 +540,7 @@ fn subtitles_lines(calls: &Json) -> Option<Vec<crate::lyrics::LyricLine>> {
         }
         out.push(crate::lyrics::LyricLine {
             t,
+            end: None,
             text,
             words: Vec::new(),
         });
@@ -585,6 +586,7 @@ fn try_macro(token: &str, artist: &str, title: &str, duration: f64) -> MacroOutc
     if is_instrumental(calls) {
         return MacroOutcome::Lines(vec![crate::lyrics::LyricLine {
             t: 0.0,
+            end: None,
             text: "♪ Instrumental ♪".to_string(),
             words: Vec::new(),
         }]);
@@ -693,15 +695,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sharkvis-tok-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let prev = std::env::var_os("XDG_CACHE_HOME");
-        std::env::set_var("XDG_CACHE_HOME", &dir);
+        unsafe {
+            std::env::set_var("XDG_CACHE_HOME", &dir);
+        }
         save_disk_token("abc123");
         assert_eq!(load_disk_token().as_deref(), Some("abc123"));
         let _ = std::fs::remove_file(dir.join("sharkvis/musixmatch_token.json"));
         let _ = std::fs::remove_dir_all(&dir);
         if let Some(v) = prev {
-            std::env::set_var("XDG_CACHE_HOME", v);
+            unsafe {
+                std::env::set_var("XDG_CACHE_HOME", v);
+            }
         } else {
-            std::env::remove_var("XDG_CACHE_HOME");
+            unsafe {
+                std::env::remove_var("XDG_CACHE_HOME");
+            }
         }
     }
 

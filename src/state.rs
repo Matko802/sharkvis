@@ -710,20 +710,28 @@ mod tests {
     #[test]
     fn state_path_override() {
         let _g = env_guard();
-        std::env::set_var("SHARKVIS_STATE", "/tmp/test-sharkvis-state");
+        unsafe {
+            std::env::set_var("SHARKVIS_STATE", "/tmp/test-sharkvis-state");
+        }
         assert_eq!(state_path(), "/tmp/test-sharkvis-state");
-        std::env::remove_var("SHARKVIS_STATE");
+        unsafe {
+            std::env::remove_var("SHARKVIS_STATE");
+        }
         assert!(!state_path().is_empty());
     }
 
     #[test]
     fn disabled_writer_is_noop() {
         let _g = env_guard();
-        std::env::set_var("SHARKVIS_NO_STATE", "1");
+        unsafe {
+            std::env::set_var("SHARKVIS_NO_STATE", "1");
+        }
         let mut w = StateWriter::new();
         assert!(w.path.is_none());
         w.update(0.9, 0.9, 0.9, 0.9, &LiveEnds::Rgb((0, 0, 0), (255, 255, 255)), 100.0, 100);
-        std::env::remove_var("SHARKVIS_NO_STATE");
+        unsafe {
+            std::env::remove_var("SHARKVIS_NO_STATE");
+        }
     }
 
     #[test]
@@ -772,16 +780,24 @@ mod tests {
         let _g = env_guard();
         let prev_state = std::env::var_os("SHARKVIS_STATE");
         let prev_no = std::env::var_os("SHARKVIS_NO_STATE");
-        std::env::remove_var("SHARKVIS_NO_STATE");
-        std::env::set_var("SHARKVIS_STATE", path);
+        unsafe {
+            std::env::remove_var("SHARKVIS_NO_STATE");
+            std::env::set_var("SHARKVIS_STATE", path);
+        }
         f();
         if let Some(v) = prev_state {
-            std::env::set_var("SHARKVIS_STATE", v);
+            unsafe {
+                std::env::set_var("SHARKVIS_STATE", v);
+            }
         } else {
-            std::env::remove_var("SHARKVIS_STATE");
+            unsafe {
+                std::env::remove_var("SHARKVIS_STATE");
+            }
         }
         if let Some(v) = prev_no {
-            std::env::set_var("SHARKVIS_NO_STATE", v);
+            unsafe {
+                std::env::set_var("SHARKVIS_NO_STATE", v);
+            }
         }
     }
 
@@ -824,18 +840,26 @@ mod tests {
         let path = std::env::temp_dir().join(format!("sharkvis-noop-{}", std::process::id()));
         let path = path.to_string_lossy().into_owned();
         let prev_no = std::env::var_os("SHARKVIS_NO_STATE");
-        std::env::set_var("SHARKVIS_NO_STATE", "1");
-        std::env::set_var("SHARKVIS_STATE", &path);
+        unsafe {
+            std::env::set_var("SHARKVIS_NO_STATE", "1");
+            std::env::set_var("SHARKVIS_STATE", &path);
+        }
         std::fs::write(&path, "color=#ff0000").unwrap();
         clear_state_file();
         remove_stale_state();
         assert!(std::path::Path::new(&path).exists(), "disabled writer touches nothing");
         let _ = std::fs::remove_file(&path);
-        std::env::remove_var("SHARKVIS_STATE");
+        unsafe {
+            std::env::remove_var("SHARKVIS_STATE");
+        }
         if let Some(v) = prev_no {
-            std::env::set_var("SHARKVIS_NO_STATE", v);
+            unsafe {
+                std::env::set_var("SHARKVIS_NO_STATE", v);
+            }
         } else {
-            std::env::remove_var("SHARKVIS_NO_STATE");
+            unsafe {
+                std::env::remove_var("SHARKVIS_NO_STATE");
+            }
         }
     }
 
@@ -844,20 +868,30 @@ mod tests {
         let prev_rt = std::env::var_os("XDG_RUNTIME_DIR");
         let prev_state = std::env::var_os("SHARKVIS_STATE");
         let prev_no = std::env::var_os("SHARKVIS_NO_STATE");
-        std::env::remove_var("SHARKVIS_NO_STATE");
-        std::env::remove_var("SHARKVIS_STATE");
-        std::env::set_var("XDG_RUNTIME_DIR", dir);
+        unsafe {
+            std::env::remove_var("SHARKVIS_NO_STATE");
+            std::env::remove_var("SHARKVIS_STATE");
+            std::env::set_var("XDG_RUNTIME_DIR", dir);
+        }
         f();
         if let Some(v) = prev_rt {
-            std::env::set_var("XDG_RUNTIME_DIR", v);
+            unsafe {
+                std::env::set_var("XDG_RUNTIME_DIR", v);
+            }
         } else {
-            std::env::remove_var("XDG_RUNTIME_DIR");
+            unsafe {
+                std::env::remove_var("XDG_RUNTIME_DIR");
+            }
         }
         if let Some(v) = prev_state {
-            std::env::set_var("SHARKVIS_STATE", v);
+            unsafe {
+                std::env::set_var("SHARKVIS_STATE", v);
+            }
         }
         if let Some(v) = prev_no {
-            std::env::set_var("SHARKVIS_NO_STATE", v);
+            unsafe {
+                std::env::set_var("SHARKVIS_NO_STATE", v);
+            }
         }
     }
 

@@ -361,13 +361,15 @@ impl Renderer {
         let mut hi = Vec::new();
         let mut focus = 0;
         let mut found = false;
+        let any_current = entries.iter().any(|(_, cur, ..)| *cur);
         for (i, (s, cur, lit, hot_start, hot_end)) in entries.iter().enumerate() {
             if i > 0 {
                 text.push('\n');
                 dim.push(false);
                 hi.push(0);
             }
-            if *cur && !found {
+            let cur = *cur || !any_current;
+            if cur && !found {
                 focus = text.len();
                 found = true;
             }
@@ -1805,6 +1807,21 @@ mod tests {
         assert!(
             buf.content.iter().all(|c| !c.modifier.contains(Modifier::DIM)),
             "no audio-driven dimming"
+        );
+    }
+
+    #[test]
+    fn no_lyrics_row_is_not_dimmed() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.grad_lo = 0x000000;
+        r.grad_hi = 0xffffff;
+        r.set_rich(&[("No Lyrics".to_string(), false)]);
+        r.text_small = true;
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        assert!(
+            buf.content.iter().all(|c| !c.modifier.contains(Modifier::DIM)),
+            "inactive lone row must stay bright"
         );
     }
 

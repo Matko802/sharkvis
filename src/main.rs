@@ -1408,7 +1408,9 @@ mod tests {
     fn jefetch_mode_follows_published_pair() {
         let path = std::env::temp_dir().join(format!("sharkvis-logo-specs-{}", std::process::id()));
         std::fs::write(&path, "low=#ff00ff high=#88ff00\n").unwrap();
-        std::env::set_var("SHARKVIS_LOGO_COLORS", &path);
+        unsafe {
+            std::env::set_var("SHARKVIS_LOGO_COLORS", &path);
+        }
         assert_eq!(
             logo_specs(),
             Some(("#ff00ff".to_string(), "#88ff00".to_string()))
@@ -1445,9 +1447,13 @@ mod tests {
             "the published pair wins over the configured ends"
         );
         assert_eq!(rnd.grad_amt, 2, "jefetch mode is always two colors");
-        std::env::set_var("SHARKVIS_LOGO_COLORS", "/nonexistent-sharkvis-logo-colors");
+        unsafe {
+            std::env::set_var("SHARKVIS_LOGO_COLORS", "/nonexistent-sharkvis-logo-colors");
+        }
         assert_eq!(logo_specs(), None);
-        std::env::remove_var("SHARKVIS_LOGO_COLORS");
+        unsafe {
+            std::env::remove_var("SHARKVIS_LOGO_COLORS");
+        }
         let _ = std::fs::remove_file(&path);
     }
 

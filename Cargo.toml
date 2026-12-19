@@ -1,8 +1,8 @@
 [package]
 name = "sharkvis"
 version = "3.0.1"
-edition = "2021"
-description = "Terminal audio spectrum analyzer"
+edition = "2024"
+description = "Shark Visualizer"
 license = "MIT"
 
 [dependencies]
@@ -15,5 +15,7 @@ ratatui = "0.29"
 zbus = "5"
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = true
+strip = true
+panic = "abort"

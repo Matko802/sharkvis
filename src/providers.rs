@@ -157,13 +157,19 @@ fn parse_elrc(text: &str) -> Vec<LyricLine> {
         let Some(close) = line.find(']') else {
             continue;
         };
-        let Some(t) = tag_time(&line[1..close]) else {
+        let tag = &line[1..close];
+        let (start_tag, end_tag) = match tag.split_once('~') {
+            Some((a, b)) => (a, Some(b)),
+            None => (tag, None),
+        };
+        let Some(t) = tag_time(start_tag) else {
             continue;
         };
+        let end = end_tag.and_then(tag_time).filter(|e| *e > t);
         let body = line[close + 1..].trim_start();
         let (display, words) = parse_word_tags(body, t);
         if !display.is_empty() {
-            out.push(LyricLine { t, text: display, words });
+            out.push(LyricLine { t, end, text: display, words });
         }
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
@@ -193,17 +199,22 @@ fn parse_mlx(text: &str) -> Vec<LyricLine> {
         if tag.starts_with("part") {
             continue;
         }
-        let start = tag.split('~').next().unwrap_or(tag);
+        let timing = tag.split('|').next().unwrap_or(tag);
+        let (start, end_tag) = match timing.split_once('~') {
+            Some((a, b)) => (a, Some(b)),
+            None => (timing, None),
+        };
         let Some(t) = tag_time(start) else {
             continue;
         };
+        let end = end_tag.and_then(tag_time).filter(|e| *e > t);
         let mut body = &line[close + 1..];
         if let Some(pos) = body.find("[bg:") {
             body = &body[..pos];
         }
         let (display, words) = parse_word_tags(body, t);
         if !display.is_empty() {
-            out.push(LyricLine { t, text: display, words });
+            out.push(LyricLine { t, end, text: display, words });
         }
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
@@ -993,6 +1004,7 @@ fn parse_paxsenix(body: &str, duration: f64) -> (Vec<LyricLine>, bool) {
         }
         out.push(LyricLine {
             t,
+            end: Some(end as f64 / 1000.0),
             text: display,
             words,
         });

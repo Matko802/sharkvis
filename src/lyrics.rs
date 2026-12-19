@@ -12,6 +12,7 @@ pub struct LyricWord {
 #[derive(Clone, Default)]
 pub struct LyricLine {
     pub t: f64,
+    pub end: Option<f64>,
     pub text: String,
     pub words: Vec<LyricWord>,
 }
@@ -292,16 +293,21 @@ pub(crate) fn parse_lrc(text: &str) -> Vec<LyricLine> {
             if tag.starts_with(|c: char| c.is_ascii_alphabetic()) && !tag.starts_with(|c: char| c.is_ascii_digit()) {
                 continue;
             }
-            if let Some(t) = parse_time(&tag) {
-                times.push(t);
+            let (start_tag, end_tag) = match tag.split_once('~') {
+                Some((a, b)) => (a, Some(b)),
+                None => (tag.as_str(), None),
+            };
+            if let Some(t) = parse_time(start_tag) {
+                times.push((t, end_tag.and_then(parse_time)));
             }
         }
         let text = line.trim().to_string();
         if text.is_empty() {
             continue;
         }
-        for t in times {
+        for (t, end) in times {
             let t = t + offset;
+            let end = end.map(|e| e + offset).filter(|e| *e > t);
             let (pairs, saw) = split_inline_times(&text, t);
             if pairs.is_empty() {
                 continue;
@@ -320,7 +326,7 @@ pub(crate) fn parse_lrc(text: &str) -> Vec<LyricLine> {
             } else {
                 Vec::new()
             };
-            out.push(LyricLine { t, text: clean, words });
+            out.push(LyricLine { t, end, text: clean, words });
         }
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
@@ -396,9 +402,14 @@ fn split_inline_times(s: &str, base: f64) -> (Vec<(f64, String)>, bool) {
 pub(crate) fn parse_vtt(text: &str) -> Vec<LyricLine> {
     let mut out = Vec::new();
     let mut cur_start: Option<f64> = None;
+    let mut cur_end: Option<f64> = None;
     let mut cur_text = String::new();
-    let flush = |start: &mut Option<f64>, text: &mut String, out: &mut Vec<LyricLine>| {
+    let flush = |start: &mut Option<f64>,
+                 end: &mut Option<f64>,
+                 text: &mut String,
+                 out: &mut Vec<LyricLine>| {
         if let Some(t) = start.take() {
+            let line_end = end.take().filter(|e| *e > t);
             let decoded = decode_entities(text.trim());
             let (pairs, saw) = split_inline_times(&decoded, t);
             if pairs.is_empty() {
@@ -418,14 +429,14 @@ pub(crate) fn parse_vtt(text: &str) -> Vec<LyricLine> {
             } else {
                 Vec::new()
             };
-            out.push(LyricLine { t, text: clean, words });
+            out.push(LyricLine { t, end: line_end, text: clean, words });
         }
         text.clear();
     };
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() {
-            flush(&mut cur_start, &mut cur_text, &mut out);
+            flush(&mut cur_start, &mut cur_end, &mut cur_text, &mut out);
             continue;
         }
         if line == "WEBVTT" || line.starts_with("Kind:") || line.starts_with("Language:") {
@@ -433,13 +444,18 @@ pub(crate) fn parse_vtt(text: &str) -> Vec<LyricLine> {
         }
         if line.starts_with("NOTE") {
             cur_start = None;
+            cur_end = None;
             cur_text.clear();
             continue;
         }
         if let Some(pos) = line.find("-->") {
-            flush(&mut cur_start, &mut cur_text, &mut out);
+            flush(&mut cur_start, &mut cur_end, &mut cur_text, &mut out);
             let left = line[..pos].trim();
             cur_start = parse_vtt_time(left);
+            cur_end = line[pos + 3..]
+                .split_whitespace()
+                .next()
+                .and_then(parse_vtt_time);
             continue;
         }
         if cur_start.is_some() {
@@ -449,7 +465,7 @@ pub(crate) fn parse_vtt(text: &str) -> Vec<LyricLine> {
             cur_text.push_str(line);
         }
     }
-    flush(&mut cur_start, &mut cur_text, &mut out);
+    flush(&mut cur_start, &mut cur_end, &mut cur_text, &mut out);
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
     out
 }
@@ -467,6 +483,12 @@ pub(crate) fn parse_json3(text: &str) -> Vec<LyricLine> {
             continue;
         };
         let start = event.get("tStartMs").and_then(|t| t.as_f64()).unwrap_or(0.0) / 1000.0;
+        let dur = event
+            .get("dDurationMs")
+            .and_then(|t| t.as_f64())
+            .unwrap_or(0.0)
+            / 1000.0;
+        let line_end = (dur > 0.0).then_some(start + dur);
         let mut line = String::new();
         let mut words = Vec::new();
         let has_offsets = segs.iter().any(|s| {
@@ -500,6 +522,7 @@ pub(crate) fn parse_json3(text: &str) -> Vec<LyricLine> {
         }
         out.push(LyricLine {
             t: start,
+            end: line_end,
             text: display.to_string(),
             words,
         });
@@ -769,6 +792,7 @@ pub(crate) fn parse_ttml(text: &str) -> Vec<LyricLine> {
             continue;
         }
         let p_begin = xml_attr(tag, "begin").and_then(ttml_time);
+        let p_end = xml_attr(tag, "end").and_then(ttml_time);
         let mut pieces = Vec::new();
         walk_ttml_pieces(body, p_begin, &mut pieces);
         let (display, words) = pieces_to_line(&pieces);
@@ -779,7 +803,12 @@ pub(crate) fn parse_ttml(text: &str) -> Vec<LyricLine> {
         let Some(t) = begin else {
             continue;
         };
-        out.push(LyricLine { t, text: display, words });
+        out.push(LyricLine {
+            t,
+            end: p_end.filter(|e| *e > t),
+            text: display,
+            words,
+        });
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
     out
@@ -893,14 +922,25 @@ fn fmt_ts(t: f64) -> String {
     format!("[{:02}:{:05.2}]", t as u32 / 60, t % 60.0)
 }
 
+fn fmt_line_ts(t: f64, end: Option<f64>) -> String {
+    match end {
+        Some(e) => {
+            let a = fmt_ts(t);
+            let b = fmt_ts(e);
+            format!("[{}~{}]", &a[1..a.len() - 1], &b[1..b.len() - 1])
+        }
+        None => fmt_ts(t),
+    }
+}
+
 fn serialize_lrc(lines: &[LyricLine]) -> String {
     lines
         .iter()
         .map(|l| {
             if l.words.is_empty() {
-                format!("{}{}", fmt_ts(l.t), l.text)
+                format!("{}{}", fmt_line_ts(l.t, l.end), l.text)
             } else {
-                let mut s = fmt_ts(l.t);
+                let mut s = fmt_line_ts(l.t, l.end);
                 for w in &l.words {
                     let tag = fmt_ts(w.t);
                     s.push_str(&format!("<{}>{} ", &tag[1..tag.len() - 1], w.text));
@@ -1548,7 +1588,7 @@ pub(crate) fn distribute_plain(texts: Vec<String>, duration: f64) -> Option<Vec<
     let out: Vec<LyricLine> = texts
         .into_iter()
         .enumerate()
-        .map(|(i, text)| LyricLine { t: i as f64 * step, text, words: Vec::new() })
+        .map(|(i, text)| LyricLine { t: i as f64 * step, end: None, text, words: Vec::new() })
         .collect();
     Some(out)
 }
@@ -1887,6 +1927,17 @@ impl LyricWorker {
             .collect()
     }
 
+    fn line_hidden(&self, idx: usize, pos: f64) -> bool {
+        let line = &self.lines[idx];
+        let Some(end) = line.end.filter(|e| e.is_finite() && *e > line.t) else {
+            return false;
+        };
+        match self.lines.get(idx + 1) {
+            Some(next) => pos > end && next.t - end > 5.0,
+            None => pos > end + 2.0,
+        }
+    }
+
     pub fn display_rows(&self, track: &Track, context: bool) -> Vec<LyricRow> {
         if !track.present || self.lines.is_empty() {
             return vec![LyricRow::plain("No Lyrics", false)];
@@ -1898,24 +1949,29 @@ impl LyricWorker {
                 idx = Some(i);
             }
         }
+        let hidden = idx.is_some_and(|c| self.line_hidden(c, pos));
         if !context {
             return match idx {
-                Some(c) => vec![self.row_at(c, pos, true)],
-                None => vec![LyricRow::plain("", true)],
+                Some(c) if !hidden => vec![self.row_at(c, pos, true)],
+                _ => vec![LyricRow::plain("", true)],
             };
         }
         let mut out = Vec::new();
         match idx {
             Some(c) => {
-                let mut p = c;
-                while p > 0 {
-                    p -= 1;
-                    if !self.lines[p].text.trim().is_empty() {
-                        out.push(self.row_at(p, pos, false));
-                        break;
+                if hidden {
+                    out.push(LyricRow::plain("", true));
+                } else {
+                    let mut p = c;
+                    while p > 0 {
+                        p -= 1;
+                        if !self.lines[p].text.trim().is_empty() {
+                            out.push(self.row_at(p, pos, false));
+                            break;
+                        }
                     }
+                    out.push(self.row_at(c, pos, true));
                 }
-                out.push(self.row_at(c, pos, true));
                 for (i, line) in self.lines.iter().enumerate().skip(c + 1) {
                     if !line.text.trim().is_empty() {
                         out.push(self.row_at(i, pos, false));
@@ -2060,7 +2116,7 @@ mod tests {
 
     #[test]
     fn quality_prefers_words_coverage_and_penalizes_spread() {
-        let plain = |t: f64| LyricLine { t, text: "la".to_string(), words: Vec::new() };
+        let plain = |t: f64| LyricLine { t, end: None, text: "la".to_string(), words: Vec::new() };
         let real: Vec<LyricLine> =
             vec![3.0, 9.5, 14.0, 22.5, 31.0, 40.5, 52.0, 63.5, 75.0, 88.0, 101.5, 118.0]
                 .into_iter()
@@ -2125,10 +2181,42 @@ mod worker_tests {
     }
 
     #[test]
+    fn lrc_round_trip_keeps_line_end() {
+        let lrc = "[00:10.00~00:12.50]hello\n";
+        let lines = parse_lrc(lrc);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].end, Some(12.5));
+        let back = parse_lrc(&serialize_lrc(&lines));
+        assert_eq!(back[0].end, Some(12.5));
+    }
+
+    #[test]
+    fn hides_lines_in_long_gaps_and_after_end() {
+        let mut w = worker_with(vec![
+            LyricLine { t: 10.0, end: Some(12.0), text: "one".to_string(), words: Vec::new() },
+            LyricLine { t: 20.0, end: Some(22.0), text: "two".to_string(), words: Vec::new() },
+        ]);
+        w.update_pos(12.5);
+        assert_eq!(w.display_lines(&track_at(12.5)), vec![(String::new(), true)]);
+        w.update_pos(20.0);
+        assert_eq!(
+            w.display_lines(&track_at(20.0)),
+            vec![("two".to_string(), true)]
+        );
+        w.update_pos(22.5);
+        assert_eq!(
+            w.display_lines(&track_at(22.5)),
+            vec![("two".to_string(), true)]
+        );
+        w.update_pos(25.0);
+        assert_eq!(w.display_lines(&track_at(25.0)), vec![(String::new(), true)]);
+    }
+
+    #[test]
     fn shows_whole_current_line() {
         let mut w = worker_with(vec![
-            LyricLine { t: 10.0, text: "one two three four".to_string(), words: Vec::new() },
-            LyricLine { t: 20.0, text: "next line".to_string(), words: Vec::new() },
+            LyricLine { t: 10.0, end: None, text: "one two three four".to_string(), words: Vec::new() },
+            LyricLine { t: 20.0, end: None, text: "next line".to_string(), words: Vec::new() },
         ]);
         w.update_pos(5.0);
         assert_eq!(w.display_lines(&track_at(5.0)), vec![(String::new(), true)]);
@@ -2150,6 +2238,7 @@ mod worker_tests {
     fn word_timed_rows_mark_progress() {
         let mut w = worker_with(vec![LyricLine {
             t: 10.0,
+            end: None,
             text: "one two three".to_string(),
             words: vec![
                 super::LyricWord { t: 10.5, text: "one".to_string() },
@@ -2191,7 +2280,7 @@ mod worker_tests {
     #[test]
     fn no_lyrics_when_track_not_present() {
         let w = worker_with(vec![
-            LyricLine { t: 10.0, text: "old song".to_string(), words: Vec::new() },
+            LyricLine { t: 10.0, end: None, text: "old song".to_string(), words: Vec::new() },
         ]);
         let mut gone = track_at(50.0);
         gone.present = false;
@@ -2208,10 +2297,10 @@ mod worker_tests {
     #[test]
     fn context_shows_prev_current_next() {
         let mut w = worker_with(vec![
-            LyricLine { t: 10.0, text: "first".to_string(), words: Vec::new() },
-            LyricLine { t: 20.0, text: String::new(), words: Vec::new() },
-            LyricLine { t: 30.0, text: "second".to_string(), words: Vec::new() },
-            LyricLine { t: 40.0, text: "third".to_string(), words: Vec::new() },
+            LyricLine { t: 10.0, end: None, text: "first".to_string(), words: Vec::new() },
+            LyricLine { t: 20.0, end: None, text: String::new(), words: Vec::new() },
+            LyricLine { t: 30.0, end: None, text: "second".to_string(), words: Vec::new() },
+            LyricLine { t: 40.0, end: None, text: "third".to_string(), words: Vec::new() },
         ]);
         w.update_pos(35.0);
         assert_eq!(
@@ -2255,7 +2344,7 @@ mod worker_tests {
         assert!(!w.loading(), "grace period hides instant hits");
         w.last_attempt = Some(Instant::now() - Duration::from_secs(2));
         assert!(w.loading());
-        w.lines = vec![LyricLine { t: 1.0, text: "x".to_string(), words: Vec::new() }];
+        w.lines = vec![LyricLine { t: 1.0, end: None, text: "x".to_string(), words: Vec::new() }];
         assert!(!w.loading());
     }
 
@@ -2363,7 +2452,7 @@ mod rolling_tests {
     use super::{dedup_rolling, LyricLine};
 
     fn line(t: f64, text: &str) -> LyricLine {
-        LyricLine { t, text: text.to_string(), words: Vec::new() }
+        LyricLine { t, end: None, text: text.to_string(), words: Vec::new() }
     }
 
     #[test]
@@ -2436,7 +2525,7 @@ mod port_tests {
     use crate::mpris::Track;
 
     fn line(t: f64, text: &str) -> LyricLine {
-        LyricLine { t, text: text.to_string(), words: Vec::new() }
+        LyricLine { t, end: None, text: text.to_string(), words: Vec::new() }
     }
 
     #[test]
@@ -2550,6 +2639,7 @@ mod port_tests {
             line(10.0, "one"),
             LyricLine {
                 t: 20.0,
+                end: None,
                 text: "two three".to_string(),
                 words: vec![
                     super::LyricWord { t: 20.0, text: "two".to_string() },
