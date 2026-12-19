@@ -137,7 +137,9 @@ fn anim_boosts(cells: &[AnimCell], text: &[char]) -> Vec<f32> {
             continue;
         }
         if let Some(cell) = cells.get(i) {
-            own[i] = cell_boost(*cell);
+            if cell.state != STATE_UNLIT {
+                own[i] = cell_boost(*cell);
+            }
         }
     }
     let mut out = own.clone();
@@ -1266,7 +1268,11 @@ impl Renderer {
                 }
                 let cell = anim_cells.get(s + off).copied().unwrap_or_default();
                 let modifier = cell_modifier(cell);
-                let boost = boosts.get(s + off).copied().unwrap_or(0.0);
+                let boost = if cell.state == STATE_UNLIT {
+                    0.0
+                } else {
+                    boosts.get(s + off).copied().unwrap_or(0.0)
+                };
                 let fg = highlight_color(self.row_col[y], boost);
                 let sym = c.encode_utf8(&mut enc);
                 put_cell(buf, cx, y, sym, fg, modifier);
@@ -1360,7 +1366,11 @@ impl Renderer {
                 let cell = cells.get(ci).copied().unwrap_or_default();
                 let outline = matches!(cell.state, STATE_LIT | STATE_TRANSITION);
                 let modifier = if outline { Modifier::empty() } else { cell_modifier(cell) };
-                let boost = boosts.get(ci).copied().unwrap_or(0.0);
+                let boost = if cell.state == STATE_UNLIT {
+                    0.0
+                } else {
+                    boosts.get(ci).copied().unwrap_or(0.0)
+                };
                 let em_h = (*h as f32) * sy as f32;
                 let dy = -(((0.05 * cell.lift + 0.035 * cell.pulse + 0.05 * cell.active) * em_h)
                     .round() as i32);
@@ -2304,6 +2314,35 @@ mod tests {
         assert!(level(c.fg) > level(near.fg));
         assert!(level(near.fg) > level(far.fg));
         assert!(level(far.fg) > 0);
+    }
+
+    #[test]
+    fn small_text_keeps_unsung_letters_unboosted() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.grad_lo = 0;
+        r.grad_hi = 0;
+        let sung = AnimCell {
+            state: STATE_TRANSITION,
+            pulse: 0.5,
+            glow: 0.4,
+            band: 0.5,
+            ..AnimCell::default()
+        };
+        r.set_anim_cells(&[(
+            "ab".to_string(),
+            true,
+            vec![sung, AnimCell::with_state(STATE_UNLIT)],
+        )]);
+        r.text_small = true;
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        let row = row_text(&buf, 11);
+        let x0 = row.find("ab").expect("line must be visible");
+        let base = r.row_col[11];
+        let next = &buf[((x0 + 1) as u16, 11u16)];
+        assert_eq!(next.fg, base, "unsung letter must not get brighter");
+        assert_eq!(next.modifier, Modifier::DIM);
+        assert_ne!(buf[(x0 as u16, 11u16)].fg, base);
     }
 
     #[test]
