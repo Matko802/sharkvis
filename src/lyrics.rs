@@ -643,21 +643,25 @@ fn clean_inline_text(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn walk_ttml_inline(s: &str, text: &mut String, words: &mut Vec<LyricWord>) {
+fn walk_ttml_pieces(s: &str, inherited: Option<f64>, out: &mut Vec<(Option<f64>, String)>) {
     let mut i = 0;
+    let mut buf = String::new();
     while i < s.len() {
         let Some(rel) = s[i..].find('<') else {
-            text.push_str(&decode_entities(&s[i..]));
+            buf.push_str(&decode_entities(&s[i..]));
             break;
         };
         let start = i + rel;
         if start > i {
-            text.push_str(&decode_entities(&s[i..start]));
+            buf.push_str(&decode_entities(&s[i..start]));
         }
         let Some(end) = xml_tag_end(s, start) else {
-            text.push_str(&decode_entities(&s[start..]));
+            buf.push_str(&decode_entities(&s[start..]));
             break;
         };
+        if !buf.is_empty() {
+            out.push((inherited, std::mem::take(&mut buf)));
+        }
         let tag = &s[start + 1..end];
         let name = tag
             .split_whitespace()
@@ -665,7 +669,7 @@ fn walk_ttml_inline(s: &str, text: &mut String, words: &mut Vec<LyricWord>) {
             .unwrap_or("")
             .trim_end_matches('/');
         if name == "br" {
-            text.push(' ');
+            out.push((None, " ".to_string()));
             i = end + 1;
             continue;
         }
@@ -682,18 +686,49 @@ fn walk_ttml_inline(s: &str, text: &mut String, words: &mut Vec<LyricWord>) {
             i = after;
             continue;
         }
-        let mut inner_text = String::new();
-        let mut inner_words = Vec::new();
-        walk_ttml_inline(inner, &mut inner_text, &mut inner_words);
-        text.push_str(&inner_text);
-        words.extend(inner_words);
-        let begin = xml_attr(tag, "begin").and_then(ttml_time);
-        let word = clean_inline_text(&inner_text);
-        if let (Some(t), false) = (begin, word.is_empty()) {
-            words.push(LyricWord { t, text: word });
-        }
+        let begin = xml_attr(tag, "begin").and_then(ttml_time).or(inherited);
+        walk_ttml_pieces(inner, begin, out);
         i = after;
     }
+    if !buf.is_empty() {
+        out.push((inherited, buf));
+    }
+}
+
+fn pieces_to_line(pieces: &[(Option<f64>, String)]) -> (String, Vec<LyricWord>) {
+    let mut text = String::new();
+    let mut words: Vec<LyricWord> = Vec::new();
+    let mut cur = String::new();
+    let mut start: Option<f64> = None;
+    for (time, piece) in pieces {
+        for c in piece.chars() {
+            if c.is_whitespace() {
+                if !cur.is_empty() {
+                    if let Some(t) = start.take() {
+                        words.push(LyricWord {
+                            t,
+                            text: std::mem::take(&mut cur),
+                        });
+                    } else {
+                        cur.clear();
+                    }
+                }
+                text.push(' ');
+            } else {
+                if cur.is_empty() {
+                    start = *time;
+                }
+                cur.push(c);
+                text.push(c);
+            }
+        }
+    }
+    if !cur.is_empty() {
+        if let Some(t) = start {
+            words.push(LyricWord { t, text: cur });
+        }
+    }
+    (clean_inline_text(&text), words)
 }
 
 fn ttml_time(s: &str) -> Option<f64> {
@@ -722,7 +757,7 @@ fn ttml_time(s: &str) -> Option<f64> {
 pub(crate) fn parse_ttml(text: &str) -> Vec<LyricLine> {
     let mut out = Vec::new();
     let mut search = 0;
-    while let Some((start, attrs, end)) = find_xml_open(text, search, "p") {
+    while let Some((_, attrs, end)) = find_xml_open(text, search, "p") {
         let tag = &text[attrs..end];
         let body_start = end + 1;
         let Some((body, after)) = xml_element_inner(text, body_start, "p") else {
@@ -733,27 +768,15 @@ pub(crate) fn parse_ttml(text: &str) -> Vec<LyricLine> {
         if xml_attr(tag, "role") == Some("x-bg") {
             continue;
         }
-        let mut line_text = String::new();
-        let mut words = Vec::new();
-        walk_ttml_inline(body, &mut line_text, &mut words);
-        let display = clean_inline_text(&line_text);
-        let display = if display.is_empty() && !words.is_empty() {
-            words
-                .iter()
-                .map(|w| w.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else {
-            display
-        };
+        let p_begin = xml_attr(tag, "begin").and_then(ttml_time);
+        let mut pieces = Vec::new();
+        walk_ttml_pieces(body, p_begin, &mut pieces);
+        let (display, words) = pieces_to_line(&pieces);
         if display.is_empty() {
             continue;
         }
-        let begin = xml_attr(tag, "begin")
-            .and_then(ttml_time)
-            .or_else(|| words.first().map(|w| w.t));
+        let begin = p_begin.or_else(|| words.first().map(|w| w.t));
         let Some(t) = begin else {
-            let _ = start;
             continue;
         };
         out.push(LyricLine { t, text: display, words });
@@ -763,9 +786,9 @@ pub(crate) fn parse_ttml(text: &str) -> Vec<LyricLine> {
 }
 
 pub(crate) fn normalize_name(s: &str) -> String {
-    canonicalize(&s.to_ascii_lowercase())
+    canonicalize(&s.to_lowercase())
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -960,6 +983,172 @@ fn dedup_rolling(lines: Vec<LyricLine>) -> Vec<LyricLine> {
     out
 }
 
+struct VideoHit {
+    id: String,
+    title: String,
+    channel: String,
+    duration: f64,
+}
+
+const VARIANT_PHRASES: [&str; 20] = [
+    "cover",
+    "remix",
+    "nightcore",
+    "slowed",
+    "reverb",
+    "sped up",
+    "speed up",
+    "pitched",
+    "instrumental",
+    "karaoke",
+    "acoustic",
+    "live",
+    "demo",
+    "reaction",
+    "mashup",
+    "tutorial",
+    "loop",
+    "extended",
+    "8d",
+    "bass boosted",
+];
+
+fn phrase_in(haystack: &str, phrase: &str) -> bool {
+    let p = normalize_name(phrase);
+    if p.is_empty() {
+        return false;
+    }
+    format!(" {} ", haystack).contains(&format!(" {} ", p))
+}
+
+fn has_disqualified_variant(text: &str, query: &str) -> bool {
+    let norm = normalize_name(text);
+    let q = normalize_name(query);
+    VARIANT_PHRASES
+        .iter()
+        .any(|p| phrase_in(&norm, p) && !phrase_in(&q, p))
+}
+
+fn search_video_hits(artist: &str, title: &str) -> Vec<VideoHit> {
+    let query = format!("ytsearch5:{} {}", artist.trim(), title.trim());
+    let Some(body) = cmd_out(
+        "yt-dlp",
+        &[
+            "-J",
+            "--flat-playlist",
+            "--skip-download",
+            "--socket-timeout",
+            "15",
+            &query,
+        ],
+        30000,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return Vec::new();
+    };
+    let Some(entries) = v.get("entries").and_then(|e| e.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        let Some(id) = e
+            .get("id")
+            .and_then(|x| x.as_str())
+            .and_then(valid_video_id)
+        else {
+            continue;
+        };
+        let title = e
+            .get("title")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let channel = e
+            .get("channel")
+            .or_else(|| e.get("uploader"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let duration = e.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        out.push(VideoHit {
+            id,
+            title,
+            channel,
+            duration,
+        });
+    }
+    out
+}
+
+fn hit_score(artist: &str, title: &str, duration: f64, hit: &VideoHit) -> Option<i64> {
+    let query_all = format!("{} {}", title, artist);
+    if has_disqualified_variant(&hit.title, &query_all)
+        || has_disqualified_variant(&hit.channel, &query_all)
+    {
+        return None;
+    }
+    if duration >= 30.0 && hit.duration > 0.0 {
+        let lo = (duration - 45.0).max(15.0);
+        if hit.duration < lo || hit.duration > duration + 90.0 {
+            return None;
+        }
+    }
+    let q_title = normalize_name(&sanitize_query(title));
+    let q_full = normalize_name(title);
+    let h_title = normalize_name(&hit.title);
+    let h_clean = normalize_name(&sanitize_query(&hit.title));
+    if (q_title.is_empty() && q_full.is_empty()) || h_title.is_empty() {
+        return None;
+    }
+    let title_score = if !q_title.is_empty() && (h_title == q_title || h_clean == q_title) {
+        70
+    } else if !q_full.is_empty() && (h_title == q_full || h_clean == q_full) {
+        65
+    } else if !q_title.is_empty() && (h_title.contains(&q_title) || h_clean.contains(&q_title)) {
+        52
+    } else if !q_full.is_empty() && h_title.contains(&q_full) {
+        48
+    } else if !h_clean.is_empty() && q_title.contains(&h_clean) {
+        42
+    } else {
+        let base = if q_title.is_empty() { &q_full } else { &q_title };
+        let words: Vec<&str> = base.split(' ').filter(|w| w.chars().count() > 2).collect();
+        if words.is_empty() {
+            return None;
+        }
+        let h_words: HashSet<&str> = h_clean.split(' ').collect();
+        let common = words.iter().filter(|w| h_words.contains(*w)).count();
+        if common * 10 < words.len() * 7 {
+            return None;
+        }
+        30 + (common as i64 * 10 / words.len() as i64)
+    };
+    let mut score = title_score;
+    let a = normalize_name(artist);
+    if !a.is_empty() {
+        let ch = normalize_name(&hit.channel);
+        let artist_ok = phrase_in(&ch, &a) || phrase_in(&a, &ch) || phrase_in(&h_title, &a);
+        if artist_ok {
+            score += 30;
+        } else if title_score >= 65 {
+            score += 5;
+        } else {
+            return None;
+        }
+    }
+    if duration >= 30.0 && hit.duration > 0.0 {
+        let diff = (hit.duration - duration).abs();
+        if diff <= 10.0 {
+            score += 15;
+        } else if diff <= 30.0 {
+            score += 8;
+        }
+    }
+    Some(score)
+}
+
 fn fetch_subs(url: &str, cache_path: &str) -> Vec<LyricLine> {
     if !url.contains("youtube.com/watch") && !url.contains("youtu.be/") {
         return Vec::new();
@@ -968,15 +1157,22 @@ fn fetch_subs(url: &str, cache_path: &str) -> Vec<LyricLine> {
 }
 
 fn fetch_search_subs(artist: &str, title: &str, duration: f64, cache_path: &str) -> Vec<LyricLine> {
-    let query = format!("ytsearch3:{} {}", artist.trim(), title.trim());
-    let filter = if duration > 30.0 {
-        let lo = (duration - 45.0).max(15.0) as u32;
-        let hi = (duration + 90.0) as u32;
-        Some(format!("duration > {} & duration < {}", lo, hi))
-    } else {
-        None
-    };
-    download_subs(&query, cache_path, filter.as_deref())
+    let mut scored: Vec<(i64, usize, VideoHit)> = search_video_hits(artist, title)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, hit)| {
+            hit_score(artist, title, duration, &hit).map(|score| (score, i, hit))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    for (_, _, hit) in scored.into_iter().take(3) {
+        let url = format!("https://www.youtube.com/watch?v={}", hit.id);
+        let subs = download_subs(&url, cache_path, None);
+        if !subs.is_empty() {
+            return subs;
+        }
+    }
+    Vec::new()
 }
 
 fn download_subs(target: &str, cache_path: &str, match_filter: Option<&str>) -> Vec<LyricLine> {
@@ -2250,6 +2446,19 @@ mod port_tests {
     }
 
     #[test]
+    fn ttml_syllable_spans_merge_into_words() {
+        let body = r#"<tt><body><div><p begin="00:00:12.040" end="00:00:15.000"><span begin="00:00:12.040">Straight</span><span begin="00:00:12.440">en</span><span begin="00:00:12.730">ing</span> <span begin="00:00:13.100">petals</span></p></div></body></tt>"#;
+        let lines = super::parse_ttml(body);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Straightening petals");
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].text, "Straightening");
+        assert!((lines[0].words[0].t - 12.04).abs() < 1e-6);
+        assert_eq!(lines[0].words[1].text, "petals");
+        assert!((lines[0].words[1].t - 13.1).abs() < 1e-6);
+    }
+
+    #[test]
     fn json3_captions_keep_word_offsets() {
         let body = r#"{"events":[
             {"tStartMs":1000,"dDurationMs":500,"aAppend":1,"segs":[{"utf8":"\n"}]},
@@ -2265,6 +2474,49 @@ mod port_tests {
         assert_eq!(lines[0].words.len(), 2);
         assert!((lines[0].t - 2.0).abs() < 1e-6);
         assert!((lines[0].words[1].t - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn search_hits_prefer_the_real_upload() {
+        let want = super::VideoHit {
+            id: "QwxauuaX3SA".to_string(),
+            title: "Flower Man (WITH LYRICS!)【chai!】(DELTARUNE CHAPTER 5)".to_string(),
+            channel: "chai t. leaves!".to_string(),
+            duration: 196.0,
+        };
+        let cover = super::VideoHit {
+            id: "CzQrCxJ2MYA".to_string(),
+            title: "Flower Man Cover, But it's Pitched Down".to_string(),
+            channel: "Dirt Humor".to_string(),
+            duration: 193.0,
+        };
+        let wrong_artist = super::VideoHit {
+            id: "ix89MyAF_tM".to_string(),
+            title: "Flower Man".to_string(),
+            channel: "Some Other Channel".to_string(),
+            duration: 193.0,
+        };
+        assert!(super::hit_score(
+            "chai t. leaves!",
+            "Flower Man (WITH LYRICS!)【Chai!】(DELTARUNE CHAPTER 5)",
+            169.0,
+            &want
+        )
+        .is_some());
+        assert!(super::hit_score(
+            "chai t. leaves!",
+            "Flower Man (WITH LYRICS!)【Chai!】(DELTARUNE CHAPTER 5)",
+            169.0,
+            &cover
+        )
+        .is_none());
+        assert!(super::hit_score(
+            "chai t. leaves!",
+            "Flower Man (WITH LYRICS!)【Chai!】(DELTARUNE CHAPTER 5)",
+            169.0,
+            &wrong_artist
+        )
+        .is_none());
     }
 
     #[test]
