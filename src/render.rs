@@ -4,6 +4,7 @@ use ratatui::style::{Color, Modifier};
 use ratatui::widgets::Widget;
 
 use crate::config::DEFAULT_CHARS;
+use crate::lyric_anim::{AnimCell, STATE_LIT, STATE_TRANSITION, STATE_UNLIT};
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum RenderMode {
@@ -61,7 +62,7 @@ pub struct Renderer {
     pub wave_fps: u32,
     text: Vec<char>,
     text_dim: Vec<bool>,
-    text_hi: Vec<u8>,
+    text_cells: Vec<AnimCell>,
     focus: usize,
     pub text_left: bool,
     pub text_size: usize,
@@ -82,6 +83,49 @@ fn put_cell(buf: &mut Buffer, x: usize, y: usize, symbol: &str, fg: Color, modif
             cell.bg = Color::Reset;
             cell.modifier = modifier;
         }
+    }
+}
+
+fn cell_modifier(cell: AnimCell) -> Modifier {
+    let mut m = match cell.state {
+        STATE_UNLIT => Modifier::DIM,
+        STATE_TRANSITION => Modifier::BOLD,
+        _ => Modifier::empty(),
+    };
+    let pulse = cell.pulse.max(0.0);
+    let growing = cell.heavy && cell.grow > 0.0 && cell.grow < 1.0;
+    if growing || pulse > 0.12 || cell.active > 0.1 || cell.glow > 0.08 || cell.band > 0.15 {
+        m |= Modifier::BOLD;
+    }
+    if m.contains(Modifier::DIM)
+        && (pulse > 0.12 || cell.glow > 0.05 || cell.band > 0.1 || cell.active > 0.1)
+    {
+        m.remove(Modifier::DIM);
+    }
+    m
+}
+
+fn cell_boost(cell: AnimCell) -> f32 {
+    let pulse = cell.pulse.clamp(0.0, 1.5);
+    (cell.glow.max(0.0) * 1.7
+        + cell.band.max(0.0) * 0.75
+        + pulse * 0.35
+        + cell.active.max(0.0) * 0.18)
+        .clamp(0.0, 0.88)
+}
+
+fn highlight_color(base: Color, t: f32) -> Color {
+    if t <= 0.001 {
+        return base;
+    }
+    let k = t.clamp(0.0, 1.0);
+    match base {
+        Color::Rgb(r, g, b) => Color::Rgb(
+            (r as f32 + (255.0 - r as f32) * k).round().clamp(0.0, 255.0) as u8,
+            (g as f32 + (255.0 - g as f32) * k).round().clamp(0.0, 255.0) as u8,
+            (b as f32 + (255.0 - b as f32) * k).round().clamp(0.0, 255.0) as u8,
+        ),
+        _ => base,
     }
 }
 
@@ -290,7 +334,7 @@ impl Renderer {
             wave_fps: 60,
             text: "SHARKVIS".chars().collect(),
             text_dim: Vec::new(),
-            text_hi: Vec::new(),
+            text_cells: Vec::new(),
             focus: 0,
             text_left: false,
             text_size: 1,
@@ -348,7 +392,7 @@ impl Renderer {
             self.focus = v.len().saturating_sub(1);
             self.text = v;
             self.text_dim.clear();
-            self.text_hi.clear();
+            self.text_cells.clear();
         }
     }
 
@@ -361,10 +405,11 @@ impl Renderer {
         self.set_rich_rows(&rows);
     }
 
+    #[cfg(test)]
     pub fn set_rich_rows(&mut self, entries: &[(String, bool, usize, usize, usize)]) {
         let mut text = Vec::new();
         let mut dim = Vec::new();
-        let mut hi = Vec::new();
+        let mut cells = Vec::new();
         let mut focus = 0;
         let mut found = false;
         let any_current = entries.iter().any(|(_, cur, ..)| *cur);
@@ -372,7 +417,7 @@ impl Renderer {
             if i > 0 {
                 text.push('\n');
                 dim.push(false);
-                hi.push(0);
+                cells.push(AnimCell::default());
             }
             let cur = *cur || !any_current;
             if cur && !found {
@@ -393,21 +438,39 @@ impl Renderer {
                 } else {
                     1
                 };
-                hi.push(state);
+                cells.push(AnimCell::with_state(state));
             }
         }
-        if self.text != text || self.text_dim != dim || self.text_hi != hi {
+        if self.text != text || self.text_dim != dim || self.text_cells != cells {
             self.text = text;
             self.text_dim = dim;
-            self.text_hi = hi;
+            self.text_cells = cells;
             self.focus = focus;
         }
     }
 
+    #[cfg(test)]
     pub fn set_anim_rows(&mut self, entries: &[(String, bool, Vec<u8>)]) {
+        let mapped: Vec<(String, bool, Vec<AnimCell>)> = entries
+            .iter()
+            .map(|(s, cur, states)| {
+                (
+                    s.clone(),
+                    *cur,
+                    states
+                        .iter()
+                        .map(|&state| AnimCell::with_state(state))
+                        .collect(),
+                )
+            })
+            .collect();
+        self.set_anim_cells(&mapped);
+    }
+
+    pub fn set_anim_cells(&mut self, entries: &[(String, bool, Vec<AnimCell>)]) {
         let mut text = Vec::new();
         let mut dim = Vec::new();
-        let mut hi = Vec::new();
+        let mut cells = Vec::new();
         let mut focus = 0;
         let mut found = false;
         let any_current = entries.iter().any(|(_, cur, _)| *cur);
@@ -415,7 +478,7 @@ impl Renderer {
             if i > 0 {
                 text.push('\n');
                 dim.push(false);
-                hi.push(0);
+                cells.push(AnimCell::with_state(STATE_LIT));
             }
             let cur = *cur || !any_current;
             if cur && !found {
@@ -425,18 +488,18 @@ impl Renderer {
             for (ci, c) in s.chars().take(512).enumerate() {
                 text.push(c);
                 dim.push(!cur);
-                let state = if !cur {
-                    1
+                let cell = if !cur {
+                    AnimCell::with_state(STATE_UNLIT)
                 } else {
-                    states.get(ci).copied().unwrap_or(0)
+                    states.get(ci).copied().unwrap_or_default()
                 };
-                hi.push(state);
+                cells.push(cell);
             }
         }
-        if self.text != text || self.text_dim != dim || self.text_hi != hi {
+        if self.text != text || self.text_dim != dim || self.text_cells != cells {
             self.text = text;
             self.text_dim = dim;
-            self.text_hi = hi;
+            self.text_cells = cells;
             self.focus = focus;
         }
     }
@@ -1064,7 +1127,7 @@ impl Renderer {
             return;
         }
         self.row_colors();
-        let hi = self.text_hi.clone();
+        let anim_cells = self.text_cells.clone();
         let mut paras: Vec<(usize, usize)> = Vec::new();
         let mut start = 0;
         for (i, c) in text.iter().enumerate() {
@@ -1126,16 +1189,11 @@ impl Renderer {
                 if cx + w > x_end {
                     break;
                 }
-                let st = hi.get(s + off).copied().unwrap_or(0);
-                let modifier = if st == 1 {
-                    Modifier::DIM
-                } else if st == 2 {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                };
+                let cell = anim_cells.get(s + off).copied().unwrap_or_default();
+                let modifier = cell_modifier(cell);
+                let fg = highlight_color(self.row_col[y], cell_boost(cell));
                 let sym = c.encode_utf8(&mut enc);
-                put_cell(buf, cx, y, sym, self.row_col[y], modifier);
+                put_cell(buf, cx, y, sym, fg, modifier);
                 cx += w;
             }
         }
@@ -1168,10 +1226,35 @@ impl Renderer {
         for line in &lines {
             total_h += Self::line_height(line, &heights) * sy;
         }
-        let top = rows.saturating_sub(total_h) / 2;
         let x_end = (x_start + region_w).min(cols);
         let full = self.render_glyph(8).to_string();
-        let hi = self.text_hi.clone();
+        let cells = self.text_cells.clone();
+        let any_motion = cells.iter().any(|c| {
+            c.lift > 0.02 || c.pulse > 0.02 || c.active > 0.02 || c.shift.abs() > 0.02
+        });
+        let max_cell = cells
+            .iter()
+            .map(|c| {
+                0.05 * c.lift.max(0.0) + 0.035 * c.pulse.max(0.0) + 0.05 * c.active.max(0.0)
+            })
+            .fold(0.0f32, f32::max);
+        let mut max_h = 7usize;
+        for line in &lines {
+            for &ci in line {
+                max_h = max_h.max(heights[ci]);
+            }
+        }
+        let max_dy = if any_motion && max_cell > 0.0 {
+            ((max_h * sy) as f32 * max_cell).round() as usize
+        } else {
+            0
+        };
+        let headroom = max_dy.min(rows.saturating_sub(total_h));
+        let top = if max_dy > 0 {
+            rows.saturating_sub(total_h + headroom) / 2 + headroom
+        } else {
+            rows.saturating_sub(total_h) / 2
+        };
         let mut y0 = top;
         for line in lines.iter() {
             if line.is_empty() {
@@ -1195,29 +1278,34 @@ impl Renderer {
             };
             let mut x0 = x_start + lead;
             for (k, &ci) in line.iter().enumerate() {
-                let (g, w, _) = &gs[k];
+                let (g, w, h) = &gs[k];
                 let box_w = if k + 1 < line.len() { (w + 1) * s } else { w * s };
-                let st = hi.get(ci).copied().unwrap_or(0);
-                let modifier = if st == 1 {
-                    Modifier::DIM
-                } else if st == 2 {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                };
+                let cell = cells.get(ci).copied().unwrap_or_default();
+                let modifier = cell_modifier(cell);
+                let boost = cell_boost(cell);
+                let em_h = (*h as f32) * sy as f32;
+                let dy = -(((0.05 * cell.lift + 0.035 * cell.pulse + 0.05 * cell.active) * em_h)
+                    .round() as i32);
+                let dx = (cell.shift * 0.08 * box_w as f32).round() as i32;
                 for gr in 0..lh {
                     for pr in 0..sy {
-                        let y = y0 + gr * sy + pr;
-                        if y >= rows {
-                            break;
+                        let base_y = y0 + gr * sy + pr;
+                        if base_y >= rows {
+                            continue;
                         }
+                        let yd = base_y as i32 + dy;
+                        if yd < 0 || yd >= rows as i32 {
+                            continue;
+                        }
+                        let y = yd as usize;
+                        let fg = highlight_color(self.row_col[base_y], boost);
                         for px in 0..box_w {
-                            let x = x0 + px;
-                            if x >= x_end {
-                                break;
+                            let xd = x0 as i32 + px as i32 + dx;
+                            if xd < x_start as i32 || xd >= x_end as i32 {
+                                continue;
                             }
                             if Self::glyph_on(g, px / s, gr, lh) {
-                                put_cell(buf, x, y, &full, self.row_col[y], modifier);
+                                put_cell(buf, xd as usize, y, &full, fg, modifier);
                             }
                         }
                     }
@@ -2094,6 +2182,72 @@ mod tests {
             buf.content.iter().all(|c| !c.modifier.contains(Modifier::UNDERLINED)),
             "lyrics must not underline words"
         );
+    }
+
+    #[test]
+    fn small_text_emphasises_animated_cells() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.grad_lo = 0x000000;
+        r.grad_hi = 0x000000;
+        let glow = AnimCell {
+            state: STATE_LIT,
+            glow: 0.4,
+            pulse: 0.5,
+            ..AnimCell::default()
+        };
+        r.set_anim_cells(&[(
+            "hit".to_string(),
+            true,
+            vec![glow, AnimCell::default(), AnimCell::default()],
+        )]);
+        r.text_small = true;
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        let row = row_text(&buf, 11);
+        let x0 = row.find("hit").expect("line must be visible");
+        let c = &buf[(x0 as u16, 11u16)];
+        assert!(c.modifier.contains(Modifier::BOLD));
+        match c.fg {
+            Color::Rgb(rr, gg, bb) => assert!(rr > 100 && gg > 100 && bb > 100),
+            other => panic!("expected bright rgb, got {:?}", other),
+        }
+        let plain = &buf[((x0 + 1) as u16, 11u16)];
+        assert_eq!(plain.modifier, Modifier::empty());
+        assert_eq!(plain.fg, r.row_col[11]);
+    }
+
+    #[test]
+    fn big_text_bounces_active_cells() {
+        let mut r = Renderer::new(40, 80, 2, 1, 8);
+        r.grad_lo = 0x000000;
+        r.grad_hi = 0x000000;
+        r.text_size = 0;
+        r.set_text("A");
+        let mut still = blank(&r);
+        r.draw_text(0, 80, &mut still);
+        let full = r.render_glyph(8).to_string();
+        let rows = r.rows;
+        let cols = r.cols;
+        let first_row = |buf: &Buffer| -> usize {
+            for y in 0..rows {
+                for x in 0..cols {
+                    if buf[(x as u16, y as u16)].symbol() == full {
+                        return y;
+                    }
+                }
+            }
+            usize::MAX
+        };
+        let rest = first_row(&still);
+        let lifted = AnimCell {
+            state: STATE_LIT,
+            active: 1.0,
+            ..AnimCell::default()
+        };
+        r.set_anim_cells(&[("A".to_string(), true, vec![lifted])]);
+        let mut moving = blank(&r);
+        r.draw_text(0, 80, &mut moving);
+        assert!(first_row(&moving) < rest, "active syllable must lift upward");
     }
 
     #[test]

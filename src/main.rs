@@ -1277,7 +1277,7 @@ fn main() {
                 .map(|r| {
                     format!(
                         "{}|{}|{}|{}|{}|{:?}",
-                        r.text, r.current, r.lit, r.hot_start, r.hot_end, r.hi
+                        r.text, r.current, r.lit, r.hot_start, r.hot_end, r.cells
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1286,11 +1286,11 @@ fn main() {
                 last_lyric_shown = shown;
                 force_draw = true;
             }
-            let rich: Vec<(String, bool, Vec<u8>)> = rows
+            let rich: Vec<(String, bool, Vec<crate::lyric_anim::AnimCell>)> = rows
                 .iter()
-                .map(|r| (r.text.clone(), r.current, r.hi.clone()))
+                .map(|r| (r.text.clone(), r.current, r.cells.clone()))
                 .collect();
-            rnd.set_anim_rows(&rich);
+            rnd.set_anim_cells(&rich);
         }
 
         let mut need_draw = force_draw || in_settings;

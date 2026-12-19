@@ -1316,6 +1316,10 @@ fn mark_dead(path: &str) {
     let _ = std::fs::write(path, now_secs().to_string());
 }
 
+fn parse_cached_lrc(text: &str) -> Vec<LyricLine> {
+    parse_lrc(text)
+}
+
 fn dedup_rolling(lines: Vec<LyricLine>) -> Vec<LyricLine> {
     let norm = |s: &str| {
         s.to_ascii_lowercase()
@@ -2013,7 +2017,7 @@ pub struct LyricRow {
     pub lit: usize,
     pub hot_start: usize,
     pub hot_end: usize,
-    pub hi: Vec<u8>,
+    pub cells: Vec<crate::lyric_anim::AnimCell>,
 }
 
 impl LyricRow {
@@ -2024,7 +2028,7 @@ impl LyricRow {
             lit: 0,
             hot_start: usize::MAX,
             hot_end: usize::MAX,
-            hi: Vec::new(),
+            cells: Vec::new(),
         }
     }
 }
@@ -2299,7 +2303,7 @@ impl LyricWorker {
         };
         if let Ok(text) = std::fs::read_to_string(&path) {
             if !text.trim().is_empty() {
-                let lines = dedup_rolling(parse_lrc(&text));
+                let lines = parse_cached_lrc(&text);
                 if !lines.is_empty() {
                     self.lines = lines;
                     self.status = None;
@@ -2458,7 +2462,7 @@ impl LyricWorker {
                 lit: len,
                 hot_start: usize::MAX,
                 hot_end: usize::MAX,
-                hi: vec![0; len],
+                cells: vec![crate::lyric_anim::AnimCell::default(); len],
             };
         }
         let ranges = word_ranges(line);
@@ -2468,7 +2472,7 @@ impl LyricWorker {
                 hot = Some(i);
             }
         }
-        let hi = crate::lyric_anim::line_states(line, pos);
+        let cells = crate::lyric_anim::line_cells(line, pos);
         match hot {
             Some(k) => {
                 let (start, end) = ranges.get(k).copied().unwrap_or((len, len));
@@ -2478,7 +2482,7 @@ impl LyricWorker {
                     lit: start,
                     hot_start: start,
                     hot_end: end,
-                    hi,
+                    cells,
                 }
             }
             None => LyricRow {
@@ -2487,7 +2491,7 @@ impl LyricWorker {
                 lit: 0,
                 hot_start: usize::MAX,
                 hot_end: usize::MAX,
-                hi,
+                cells,
             },
         }
     }
@@ -2812,6 +2816,19 @@ mod worker_tests {
     }
 
     #[test]
+    fn repeated_lyric_lines_show_each_occurrence() {
+        let lrc = "[01:52.46~01:55.40]<01:52.46>I <01:52.83>hope <01:53.00>you <01:53.53>kill <01:53.73>yourself\n[01:58.02~02:01.30]<01:58.02>I <01:58.35>hope <01:58.41>you <01:59.12>kill <01:59.84>yourself\n";
+        let lines = super::parse_cached_lrc(lrc);
+        assert_eq!(lines.len(), 2);
+        let mut w = worker_with(lines);
+        w.update_pos(119.0);
+        assert_eq!(
+            w.display_lines(&track_at(119.0)),
+            vec![("I hope you kill yourself".to_string(), true)]
+        );
+    }
+
+    #[test]
     fn word_timed_rows_mark_progress() {
         let mut w = worker_with(vec![LyricLine {
             t: 10.0,
@@ -3068,10 +3085,21 @@ mod local_tests {
 
 #[cfg(test)]
 mod rolling_tests {
-    use super::{dedup_rolling, LyricLine};
+    use super::{dedup_rolling, parse_cached_lrc, LyricLine};
 
     fn line(t: f64, text: &str) -> LyricLine {
         LyricLine { t, end: None, text: text.to_string(), words: Vec::new() }
+    }
+
+    #[test]
+    fn cached_lyrics_keep_repeated_lines() {
+        let lrc = "[01:52.46~01:55.40]I hope you kill yourself\n[01:58.02~02:01.30]I hope you kill yourself\n[02:04.24~02:07.18]I hope you kill yourself\n";
+        let lines = parse_cached_lrc(lrc);
+        assert_eq!(lines.len(), 3);
+        assert!((lines[0].t - 112.46).abs() < 1e-6);
+        assert!((lines[1].t - 118.02).abs() < 1e-6);
+        assert!((lines[2].t - 124.24).abs() < 1e-6);
+        assert!(lines.iter().all(|l| l.text == "I hope you kill yourself"));
     }
 
     #[test]

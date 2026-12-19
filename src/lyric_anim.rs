@@ -1,8 +1,46 @@
 use crate::lyrics::{LyricLine, LyricWord};
 
-const STATE_LIT: u8 = 0;
-const STATE_UNLIT: u8 = 1;
-const STATE_TRANSITION: u8 = 2;
+pub(crate) const STATE_LIT: u8 = 0;
+pub(crate) const STATE_UNLIT: u8 = 1;
+pub(crate) const STATE_TRANSITION: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AnimCell {
+    pub state: u8,
+    pub grow: f32,
+    pub lift: f32,
+    pub pulse: f32,
+    pub glow: f32,
+    pub active: f32,
+    pub shift: f32,
+    pub band: f32,
+    pub heavy: bool,
+}
+
+impl Default for AnimCell {
+    fn default() -> Self {
+        AnimCell {
+            state: STATE_LIT,
+            grow: 0.0,
+            lift: 0.0,
+            pulse: 0.0,
+            glow: 0.0,
+            active: 0.0,
+            shift: 0.0,
+            band: 0.0,
+            heavy: false,
+        }
+    }
+}
+
+impl AnimCell {
+    pub(crate) fn with_state(state: u8) -> Self {
+        AnimCell {
+            state,
+            ..AnimCell::default()
+        }
+    }
+}
 
 #[derive(Clone)]
 struct AlignedSyllable {
@@ -32,7 +70,6 @@ struct ClusterMeta {
     x: f32,
     width: f32,
     is_heavy: bool,
-    is_rtl: bool,
     is_joining_script: bool,
     word_index: i32,
     word_start_ms: i64,
@@ -52,10 +89,11 @@ struct VisualCluster {
     x: f32,
     width: f32,
     is_heavy: bool,
-    is_joining_script: bool,
     word_start_ms: i64,
     word_end_ms: i64,
     intensity: f32,
+    char_shadow_intensity: f32,
+    norm_x: f32,
     char_delay_ms: i64,
     char_translate_y_peak: f32,
     syllable_index: i32,
@@ -684,7 +722,6 @@ fn build_initial_metas(main: &[char]) -> Vec<ClusterMeta> {
             x: i as f32,
             width: 1.0,
             is_heavy: false,
-            is_rtl: false,
             is_joining_script: false,
             word_index: -1,
             word_start_ms: 0,
@@ -828,10 +865,11 @@ fn build_visual_clusters(metas: &[ClusterMeta], aligned: &[AlignedSyllable]) -> 
                 x: m.x,
                 width: m.width,
                 is_heavy: true,
-                is_joining_script: false,
                 word_start_ms: m.word_start_ms,
                 word_end_ms: m.word_end_ms,
                 intensity: m.intensity,
+                char_shadow_intensity: m.char_shadow_intensity,
+                norm_x: m.norm_x,
                 char_delay_ms: m.char_delay_ms,
                 char_translate_y_peak: m.char_translate_y_peak,
                 syllable_index: si,
@@ -880,10 +918,11 @@ fn build_visual_clusters(metas: &[ClusterMeta], aligned: &[AlignedSyllable]) -> 
                 x: run_left,
                 width: run_right - run_left,
                 is_heavy: true,
-                is_joining_script: true,
                 word_start_ms: m.word_start_ms,
                 word_end_ms: m.word_end_ms,
                 intensity: m.intensity,
+                char_shadow_intensity: m.char_shadow_intensity,
+                norm_x: m.norm_x,
                 char_delay_ms: 0,
                 char_translate_y_peak: m.char_translate_y_peak,
                 syllable_index: first_syl_idx,
@@ -944,10 +983,11 @@ fn build_visual_clusters(metas: &[ClusterMeta], aligned: &[AlignedSyllable]) -> 
                 x: run_left,
                 width: run_right - run_left,
                 is_heavy: false,
-                is_joining_script: m.is_joining_script,
                 word_start_ms: 0,
                 word_end_ms: 0,
                 intensity: 0.0,
+                char_shadow_intensity: 0.0,
+                norm_x: 0.0,
                 char_delay_ms: 0,
                 char_translate_y_peak: 0.0,
                 syllable_index: run_syl_idx,
@@ -1026,7 +1066,6 @@ fn emphasis_span_ms(c: &VisualCluster) -> f32 {
     (c.char_translate_y_peak + emphasis_response_sec(c) * 2000.0).max(1.0)
 }
 
-#[allow(dead_code)]
 fn emphasis_spring(t_sec: f32, response_sec: f32) -> f32 {
     if t_sec <= 0.0 {
         return 0.0;
@@ -1035,7 +1074,6 @@ fn emphasis_spring(t_sec: f32, response_sec: f32) -> f32 {
     1.0 - (1.0 + i) * (-i).exp()
 }
 
-#[allow(dead_code)]
 fn emphasis_glow_opacity(fraction: f32) -> f32 {
     if fraction <= 0.0 || fraction >= 1.0 {
         0.0
@@ -1050,7 +1088,6 @@ fn emphasis_glow_opacity(fraction: f32) -> f32 {
     }
 }
 
-#[allow(dead_code)]
 fn emphasis_frame(c: &VisualCluster, frame: i32, out: &mut EmphasisSample) {
     if frame >= 60 {
         out.lift = 1.0;
@@ -1065,7 +1102,6 @@ fn emphasis_frame(c: &VisualCluster, frame: i32, out: &mut EmphasisSample) {
     out.pulse = sp * (1.0 - emphasis_spring(t - hold, response));
 }
 
-#[allow(dead_code)]
 fn build_emphasis_table(c: &VisualCluster) -> Vec<f32> {
     let mut table = vec![0.0f32; 61 * 2];
     let mut tmp = EmphasisSample::default();
@@ -1077,7 +1113,6 @@ fn build_emphasis_table(c: &VisualCluster) -> Vec<f32> {
     table
 }
 
-#[allow(dead_code)]
 fn sample_emphasis(table: &[f32], fraction: f32, out: &mut EmphasisSample) {
     out.glow = emphasis_glow_opacity(fraction);
     if fraction <= 0.0 {
@@ -1204,7 +1239,18 @@ fn compute_wipe(
     }
 }
 
-pub(crate) fn line_states(line: &LyricLine, pos: f64) -> Vec<u8> {
+fn active_envelope(progress: f32) -> f32 {
+    let p = progress.clamp(0.0, 1.0);
+    if p < 0.2 {
+        p / 0.2
+    } else if p > 0.8 {
+        (1.0 - p) / 0.2
+    } else {
+        1.0
+    }
+}
+
+pub(crate) fn line_cells(line: &LyricLine, pos: f64) -> Vec<AnimCell> {
     let main: Vec<char> = line.text.chars().collect();
     let n = main.len();
     if n == 0 {
@@ -1245,16 +1291,49 @@ pub(crate) fn line_states(line: &LyricLine, pos: f64) -> Vec<u8> {
     let active_line_idx = if active_syl_idx >= 0 { 0 } else { -1 };
     let is_active_syl_last_of_line =
         active_syl_idx >= 0 && active_syl_idx == aligned.len() as i32 - 1;
-    let mut states = vec![STATE_UNLIT; n];
+    let mut cells = vec![AnimCell::with_state(STATE_UNLIT); n];
     for c in &clusters {
         let grow = if c.is_heavy {
             grow_fraction(c, pos_ms)
         } else {
             0.0
         };
+        let mut sample = EmphasisSample::default();
+        if c.is_heavy {
+            let table = build_emphasis_table(c);
+            sample_emphasis(&table, grow, &mut sample);
+        }
+        let pulse = sample.pulse * c.intensity;
+        let glow = c.char_shadow_intensity * sample.glow;
+        let shift = c.norm_x * pulse;
+        let last_syl_idx = if c.last_syllable_index != -1 {
+            c.last_syllable_index
+        } else {
+            c.syllable_index
+        };
+        let active = if !c.is_heavy
+            && active_syl_idx >= 0
+            && c.syllable_index != -1
+            && active_syl_idx >= c.syllable_index
+            && active_syl_idx <= last_syl_idx
+        {
+            active_envelope(active_syl_progress)
+        } else {
+            0.0
+        };
         if c.is_heavy && grow > 0.0 && grow < 1.0 {
             for ci in c.start..c.end.min(n) {
-                states[ci] = STATE_TRANSITION;
+                cells[ci] = AnimCell {
+                    state: STATE_TRANSITION,
+                    grow,
+                    lift: sample.lift,
+                    pulse,
+                    glow,
+                    active,
+                    shift,
+                    band: 0.0,
+                    heavy: true,
+                };
             }
             continue;
         }
@@ -1273,9 +1352,9 @@ pub(crate) fn line_states(line: &LyricLine, pos: f64) -> Vec<u8> {
             gradient_width,
         );
         for ci in c.start..c.end.min(n) {
-            let state = match wipe.mode {
-                WipeMode::Past => STATE_LIT,
-                WipeMode::Unlit => STATE_UNLIT,
+            let (state, band) = match wipe.mode {
+                WipeMode::Past => (STATE_LIT, 0.0),
+                WipeMode::Unlit => (STATE_UNLIT, 0.0),
                 WipeMode::Band => {
                     let cell_center = (ci - c.start) as f32 + 0.5;
                     let denom = wipe.band_end - wipe.band_start;
@@ -1286,19 +1365,40 @@ pub(crate) fn line_states(line: &LyricLine, pos: f64) -> Vec<u8> {
                     } else {
                         0.0
                     };
-                    if t <= 0.1 {
+                    let state = if t <= 0.1 {
                         STATE_LIT
                     } else if t >= 0.9 {
                         STATE_UNLIT
                     } else {
                         STATE_TRANSITION
-                    }
+                    };
+                    let band = if t > 0.0 && t < 1.0 {
+                        (1.0 - (2.0 * t - 1.0).abs()).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (state, band)
                 }
             };
-            states[ci] = state;
+            cells[ci] = AnimCell {
+                state,
+                grow,
+                lift: sample.lift,
+                pulse,
+                glow,
+                active,
+                shift,
+                band,
+                heavy: c.is_heavy,
+            };
         }
     }
-    states
+    cells
+}
+
+#[cfg(test)]
+pub(crate) fn line_states(line: &LyricLine, pos: f64) -> Vec<u8> {
+    line_cells(line, pos).into_iter().map(|c| c.state).collect()
 }
 
 #[cfg(test)]
@@ -1429,10 +1529,11 @@ mod tests {
             x: 0.0,
             width: 2.0,
             is_heavy: true,
-            is_joining_script: false,
             word_start_ms: 1000,
             word_end_ms: 2000,
             intensity: 1.0,
+            char_shadow_intensity: 0.45,
+            norm_x: 0.0,
             char_delay_ms: 100,
             char_translate_y_peak: 400.0,
             syllable_index: 0,
@@ -1449,6 +1550,42 @@ mod tests {
     }
 
     #[test]
+    fn cells_carry_heavy_emphasis_motion_and_glow() {
+        let l = line("bold", vec![word(1.0, 3.0, "bold", false)]);
+        let cells = line_cells(&l, 1.5);
+        let c = cells[0];
+        assert_eq!(c.state, STATE_TRANSITION);
+        assert!(c.heavy);
+        assert!(c.grow > 0.0 && c.grow < 1.0);
+        assert!(c.lift > 0.0);
+        assert!(c.pulse > 0.0);
+        assert!(c.glow > 0.0);
+        let done = line_cells(&l, 10.0);
+        assert_eq!(done[0].state, STATE_LIT);
+        assert!(done[0].lift > 0.5);
+        assert_eq!(done[0].pulse, 0.0);
+        assert_eq!(done[0].glow, 0.0);
+    }
+
+    #[test]
+    fn cells_lift_active_syllable_and_glow_wipe_band() {
+        let active = line(
+            "one two",
+            vec![
+                word(1.0, 1.6, "one", true),
+                word(2.0, 2.6, "two", false),
+            ],
+        );
+        let cells = line_cells(&active, 1.3);
+        assert!(cells[0].active > 0.9);
+        assert_eq!(cells[4].active, 0.0);
+        let wipe = line("one two", vec![word(1.0, 1.5, "one", true)]);
+        let wcells = line_cells(&wipe, 1.25);
+        assert!(wcells.iter().any(|c| c.band > 0.4));
+        assert!(wcells.iter().any(|c| c.state == STATE_TRANSITION && c.band > 0.4));
+    }
+
+    #[test]
     fn compute_wipe_returns_past_and_unlit_modes() {
         let c = VisualCluster {
             start: 0,
@@ -1457,10 +1594,11 @@ mod tests {
             x: 0.0,
             width: 3.0,
             is_heavy: false,
-            is_joining_script: false,
             word_start_ms: 0,
             word_end_ms: 0,
             intensity: 0.0,
+            char_shadow_intensity: 0.0,
+            norm_x: 0.0,
             char_delay_ms: 0,
             char_translate_y_peak: 0.0,
             syllable_index: 0,
