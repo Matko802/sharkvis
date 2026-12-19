@@ -89,7 +89,7 @@ fn put_cell(buf: &mut Buffer, x: usize, y: usize, symbol: &str, fg: Color, modif
 fn cell_modifier(cell: AnimCell) -> Modifier {
     let mut m = match cell.state {
         STATE_UNLIT => Modifier::DIM,
-        STATE_LIT | STATE_TRANSITION => Modifier::BOLD,
+        STATE_TRANSITION => Modifier::BOLD,
         _ => Modifier::empty(),
     };
     let pulse = cell.pulse.max(0.0);
@@ -774,6 +774,41 @@ impl Renderer {
         }
     }
 
+    fn glyph_outline_on(
+        g: &BigGlyph,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        scale_x: usize,
+        scale_y: usize,
+        row_in_px: usize,
+    ) -> bool {
+        let gx = x / scale_x;
+        let gy = y / scale_y;
+        if !Self::glyph_on(g, gx, gy, h) {
+            return false;
+        }
+        let cell_w = w * scale_x;
+        let left = x > 0 && Self::glyph_on(g, (x - 1) / scale_x, gy, h);
+        let right = x + 1 < cell_w && Self::glyph_on(g, (x + 1) / scale_x, gy, h);
+        let up = if row_in_px > 0 {
+            true
+        } else if gy > 0 {
+            Self::glyph_on(g, gx, gy - 1, h)
+        } else {
+            false
+        };
+        let down = if row_in_px + 1 < scale_y {
+            true
+        } else if gy + 1 < h {
+            Self::glyph_on(g, gx, gy + 1, h)
+        } else {
+            false
+        };
+        !(left && right && up && down)
+    }
+
     fn cell_width(c: char) -> usize {
         if c.is_ascii() {
             return 1;
@@ -1323,7 +1358,8 @@ impl Renderer {
                 let (g, w, h) = &gs[k];
                 let box_w = if k + 1 < line.len() { (w + 1) * s } else { w * s };
                 let cell = cells.get(ci).copied().unwrap_or_default();
-                let modifier = cell_modifier(cell);
+                let outline = matches!(cell.state, STATE_LIT | STATE_TRANSITION);
+                let modifier = if outline { Modifier::empty() } else { cell_modifier(cell) };
                 let boost = boosts.get(ci).copied().unwrap_or(0.0);
                 let em_h = (*h as f32) * sy as f32;
                 let dy = -(((0.05 * cell.lift + 0.035 * cell.pulse + 0.05 * cell.active) * em_h)
@@ -1346,7 +1382,12 @@ impl Renderer {
                             if xd < x_start as i32 || xd >= x_end as i32 {
                                 continue;
                             }
-                            if Self::glyph_on(g, px / s, gr, lh) {
+                            let on = if outline {
+                                Self::glyph_outline_on(g, px, gr * sy + pr, *w, lh, s, sy, pr)
+                            } else {
+                                Self::glyph_on(g, px / s, gr, lh)
+                            };
+                            if on {
                                 put_cell(buf, xd as usize, y, &full, fg, modifier);
                             }
                         }
@@ -2148,7 +2189,7 @@ mod tests {
             let c = &buf[(x as u16, 11u16)];
             if c.symbol() != " " {
                 assert_eq!(c.fg, r.row_col[11]);
-                assert_eq!(c.modifier, Modifier::BOLD, "current line keeps full style");
+                assert_eq!(c.modifier, Modifier::empty(), "current line keeps full style");
             }
         }
     }
@@ -2165,7 +2206,9 @@ mod tests {
         assert!(row.contains("one ") && row.contains("two") && row.contains(" three"));
         for i in 0..13usize {
             let c = &buf[((x0 + i) as u16, 11u16)];
-            let want = if i < 7 {
+            let want = if i < 4 {
+                Modifier::empty()
+            } else if i < 7 {
                 Modifier::BOLD
             } else {
                 Modifier::DIM
@@ -2211,8 +2254,10 @@ mod tests {
             let c = &buf[((x0 + i) as u16, 11u16)];
             let want = if i == 0 {
                 Modifier::DIM
-            } else {
+            } else if i == 1 {
                 Modifier::BOLD
+            } else {
+                Modifier::empty()
             };
             assert_eq!(c.modifier, want, "animation state at {}", i);
         }
@@ -2250,7 +2295,7 @@ mod tests {
             other => panic!("expected bright rgb, got {:?}", other),
         }
         let near = &buf[((x0 + 1) as u16, 11u16)];
-        assert_eq!(near.modifier, Modifier::BOLD);
+        assert_eq!(near.modifier, Modifier::empty());
         let far = &buf[((x0 + 2) as u16, 11u16)];
         let level = |c: Color| match c {
             Color::Rgb(r, _, _) => r,
@@ -2296,6 +2341,39 @@ mod tests {
     }
 
     #[test]
+    fn big_text_outlines_sung_letters() {
+        let mut r = Renderer::new(40, 80, 2, 1, 8);
+        r.text_size = 3;
+        let full = r.render_glyph(8).to_string();
+        let count = |buf: &Buffer| {
+            buf.content.iter().filter(|c| c.symbol() == full).count()
+        };
+        r.set_anim_cells(&[(
+            "I".to_string(),
+            true,
+            vec![AnimCell::with_state(STATE_LIT)],
+        )]);
+        let mut lit = blank(&r);
+        r.draw_text(0, 80, &mut lit);
+        r.set_anim_cells(&[(
+            "I".to_string(),
+            true,
+            vec![AnimCell::with_state(STATE_UNLIT)],
+        )]);
+        let mut unlit = blank(&r);
+        r.draw_text(0, 80, &mut unlit);
+        assert!(count(&lit) > 0, "sung glyph must draw outline cells");
+        assert!(count(&lit) < count(&unlit), "outline must hollow the glyph");
+        assert!(
+            lit.content
+                .iter()
+                .filter(|c| c.symbol() == full)
+                .all(|c| !c.modifier.contains(Modifier::BOLD)),
+            "outlined sung letters must not be bold"
+        );
+    }
+
+    #[test]
     fn small_text_follows_the_row_gradient() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.grad_idx = Some(("34".to_string(), "36".to_string()));
@@ -2327,7 +2405,7 @@ mod tests {
             let c = &buf[(x as u16, 11u16)];
             if c.symbol() != " " {
                 assert_eq!(c.fg, Color::Cyan);
-                assert_eq!(c.modifier, Modifier::BOLD);
+                assert_eq!(c.modifier, Modifier::empty());
             }
         }
         assert!(
