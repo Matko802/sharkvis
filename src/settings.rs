@@ -608,7 +608,7 @@ impl SettingsUi {
                 }
             }
             S_PROVIDER => {
-                const ORDER: [&str; 8] = [
+                const ORDER: [&str; 9] = [
                     "auto",
                     "lyrio",
                     "betterlyrics",
@@ -617,6 +617,7 @@ impl SettingsUi {
                     "lrclib",
                     "kugou",
                     "paxsenix",
+                    "limusic",
                 ];
                 let mut idx = 0;
                 for (i, name) in ORDER.iter().enumerate() {
@@ -1356,13 +1357,14 @@ mod tests {
             "lrclib",
             "kugou",
             "paxsenix",
+            "limusic",
             "auto",
         ] {
             SettingsUi::adjust(&mut cfg, S_PROVIDER, 1, &mut changed);
             assert_eq!(cfg.provider, want);
         }
         SettingsUi::adjust(&mut cfg, S_PROVIDER, -1, &mut changed);
-        assert_eq!(cfg.provider, "paxsenix");
+        assert_eq!(cfg.provider, "limusic");
         SettingsUi::adjust(&mut cfg, S_PROVIDER, 1, &mut changed);
         assert_eq!(cfg.provider, "auto");
     }

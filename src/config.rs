@@ -526,6 +526,7 @@ pub fn config_load(cfg: &mut Config, path: &str) -> bool {
                 || s == "lrclib"
                 || s == "kugou"
                 || s == "paxsenix"
+                || s == "limusic"
             {
                 cfg.provider = s.to_string();
             }

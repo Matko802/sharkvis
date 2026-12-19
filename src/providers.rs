@@ -745,6 +745,221 @@ fn find_jwt(s: &str) -> Option<String> {
     None
 }
 
+fn fetch_limusic(opts: &FetchOpts) -> ProviderOutcome {
+    let video_id = opts.video_id.trim();
+    if video_id.len() != 11
+        || !video_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return none(false);
+    }
+    let url = format!("https://lyrics.limusic.app/v1/lyrics/{}", video_id);
+    let Some((status, body)) = get(
+        &url,
+        &[
+            (
+                "User-Agent",
+                "Metrolist (https://github.com/MetrolistGroup/Metrolist)",
+            ),
+            ("Accept", "application/json"),
+        ],
+    ) else {
+        return none(false);
+    };
+    if !(200..300).contains(&status) {
+        return none(true);
+    }
+    match parse_limusic(&body, video_id) {
+        Some(lines) => ProviderOutcome {
+            lines: Some(lines),
+            contacted: true,
+            plain: false,
+        },
+        None => none(true),
+    }
+}
+
+struct LimusicWordRaw {
+    text: String,
+    start: i64,
+    end: i64,
+    bg: bool,
+}
+
+fn limusic_opt_i64(obj: &Value, key: &str) -> Result<Option<i64>, ()> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_i64().map(Some).ok_or(()),
+    }
+}
+
+fn limusic_req_i64(obj: &Value, key: &str) -> Result<i64, ()> {
+    obj.get(key).and_then(Value::as_i64).ok_or(())
+}
+
+fn limusic_opt_str<'a>(obj: &'a Value, key: &str) -> Result<Option<&'a str>, ()> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().map(Some).ok_or(()),
+    }
+}
+
+fn limusic_words(v: &Value, key: &str) -> Result<Vec<LimusicWordRaw>, ()> {
+    let Some(field) = v.get(key) else {
+        return Ok(Vec::new());
+    };
+    if field.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = field.as_array().ok_or(())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for w in arr {
+        if !w.is_object() {
+            return Err(());
+        }
+        let text = w.get("text").and_then(Value::as_str).ok_or(())?;
+        let start = limusic_req_i64(w, "start_ms")?;
+        let end = limusic_req_i64(w, "end_ms")?;
+        let bg = match w.get("bg") {
+            None => false,
+            Some(x) => x.as_bool().ok_or(())?,
+        };
+        out.push(LimusicWordRaw {
+            text: text.to_string(),
+            start,
+            end,
+            bg,
+        });
+    }
+    Ok(out)
+}
+
+fn limusic_line_words(words: &[LimusicWordRaw], bg: bool) -> (String, Vec<LyricWord>) {
+    let selected: Vec<&LimusicWordRaw> = words.iter().filter(|w| w.bg == bg).collect();
+    let raw: String = selected.iter().map(|w| w.text.as_str()).collect();
+    let display = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = Vec::new();
+    for w in selected {
+        let clean = w.text.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        out.push(LyricWord {
+            t: w.start as f64 / 1000.0,
+            end: w.end as f64 / 1000.0,
+            text: clean.to_string(),
+            trailing_space: false,
+        });
+    }
+    (display, out)
+}
+
+fn parse_limusic(body: &str, video_id: &str) -> Option<Vec<LyricLine>> {
+    let root: Value = serde_json::from_str(body).ok()?;
+    if !root.is_object() {
+        return None;
+    }
+    if root.get("video_id").and_then(Value::as_str) != Some(video_id) {
+        return None;
+    }
+    let instrumental = match root.get("instrumental") {
+        None => false,
+        Some(v) => v.as_bool()?,
+    };
+    if instrumental {
+        return None;
+    }
+    let raw_lines = root.get("lines")?.as_array()?;
+    if raw_lines.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for line in raw_lines {
+        if !line.is_object() {
+            return None;
+        }
+        let text = line.get("text").and_then(Value::as_str)?;
+        let line_start = limusic_opt_i64(line, "time_ms").ok()?;
+        let line_end = limusic_opt_i64(line, "end_time_ms").ok()?;
+        let words = limusic_words(line, "words").ok()?;
+        let roman_words = limusic_words(line, "romanized_words").ok()?;
+        let _romanized = limusic_opt_str(line, "romanized").ok()?;
+        let start = line_start.or_else(|| words.iter().map(|w| w.start).min());
+        let end = line_end.or_else(|| words.iter().map(|w| w.end).max());
+        if start.is_none() && text.trim().is_empty() {
+            continue;
+        }
+        if let Some(s) = start {
+            if s < 0 || end.is_some_and(|e| e < s) {
+                return None;
+            }
+        }
+        if words.iter().any(|w| w.start < 0 || w.end < w.start) {
+            return None;
+        }
+        if roman_words.iter().any(|w| w.start < 0 || w.end < w.start) {
+            return None;
+        }
+        let Some(s) = start else {
+            out.push(LyricLine {
+                t: 0.0,
+                end: None,
+                text: text.trim().to_string(),
+                words: Vec::new(),
+            });
+            continue;
+        };
+        let t = s as f64 / 1000.0;
+        let Some(e) = end else {
+            let display = text.trim();
+            if display.is_empty() {
+                continue;
+            }
+            out.push(LyricLine {
+                t,
+                end: None,
+                text: display.to_string(),
+                words: Vec::new(),
+            });
+            continue;
+        };
+        let line_end_s = e as f64 / 1000.0;
+        if words.is_empty() {
+            let display = text.trim();
+            if display.is_empty() {
+                continue;
+            }
+            out.push(LyricLine {
+                t,
+                end: Some(line_end_s),
+                text: display.to_string(),
+                words: Vec::new(),
+            });
+            continue;
+        }
+        let (mut display, mut lyric_words) = limusic_line_words(&words, false);
+        if display.is_empty() {
+            (display, lyric_words) = limusic_line_words(&words, true);
+        }
+        if display.is_empty() {
+            continue;
+        }
+        out.push(LyricLine {
+            t,
+            end: Some(line_end_s),
+            text: display,
+            words: lyric_words,
+        });
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    finalize_lines(&mut out);
+    Some(out)
+}
+
 fn fetch_paxsenix(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
     let Some(token) = apple_token() else {
         return none(false);
@@ -1005,13 +1220,14 @@ pub(crate) fn fetch_provider(
         "lrclib" => fetch_lrclib(artist, title, duration),
         "kugou" => fetch_kugou(artist, title, duration),
         "paxsenix" => fetch_paxsenix(artist, title, duration),
+        "limusic" => fetch_limusic(opts),
         _ => none(false),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_elrc, parse_mlx, parse_paxsenix, tag_time};
+    use super::{parse_elrc, parse_limusic, parse_mlx, parse_paxsenix, tag_time};
 
     #[test]
     fn time_tags_parse() {
@@ -1097,5 +1313,126 @@ mod tests {
         assert_eq!(lines[1].words[0].trailing_space, true);
         assert!((lines[1].words[0].end - 4.5).abs() < 1e-6);
         assert!((lines[1].words[1].end - 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn limusic_parses_words_backing_and_romanized_timing() {
+        let response = r#"{
+          "video_id":"J42CQsVbEGU","revision":2,"origin":"community","authors":["alex","sam"],
+          "singers":{"v2":"Guest"},
+          "lines":[
+            {"time_ms":16977,"end_time_ms":18821,"agent":"v2","text":"Good morning Echo","words":[
+              {"text":"Good ","start_ms":16977,"end_ms":17194},
+              {"text":"morn","start_ms":17327,"end_ms":17577},
+              {"text":"ing","start_ms":17577,"end_ms":18821},
+              {"text":"Echo","start_ms":17113,"end_ms":17930,"bg":true}
+            ]},
+            {"time_ms":19600,"agent":"v2","text":"Next line"},
+            {"time_ms":19600,"agent":"v1","text":"朝","romanized":"asa"},
+            {"time_ms":101484,"end_time_ms":103997,"agent":"v1","text":"난 사탕을 Baby (Baby)","words":[
+              {"text":"난 ","start_ms":101484,"end_ms":101673},
+              {"text":"사탕을 ","start_ms":101673,"end_ms":102280},
+              {"text":"Baby ","start_ms":102847,"end_ms":103609},
+              {"text":"(Baby)","start_ms":103414,"end_ms":103997,"bg":true}
+            ],"romanized":"nan sa tang eul Baby (Baby)","romanized_words":[
+              {"text":"nan ","start_ms":101484,"end_ms":101673},
+              {"text":"sa tang eul ","start_ms":101673,"end_ms":102280},
+              {"text":"Baby ","start_ms":102847,"end_ms":103609},
+              {"text":"(Baby)","start_ms":103414,"end_ms":103997,"bg":true}
+            ]}
+          ]
+        }"#;
+        assert!(parse_limusic(response, "otherVideo1").is_none());
+        let lines = parse_limusic(response, "J42CQsVbEGU").unwrap();
+        assert_eq!(lines.len(), 4);
+        assert!((lines[0].t - 16.977).abs() < 1e-6);
+        assert_eq!(lines[0].end, Some(18.821));
+        assert_eq!(lines[0].text, "Good morning");
+        assert_eq!(lines[0].words.len(), 3);
+        assert_eq!(lines[0].words[0].text, "Good");
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert!((lines[0].words[0].end - 17.194).abs() < 1e-6);
+        assert!((lines[0].words[1].t - 17.327).abs() < 1e-6);
+        assert_eq!(lines[0].words[1].trailing_space, false);
+        assert_eq!(lines[1].text, "Next line");
+        assert_eq!(lines[1].end, None);
+        assert_eq!(lines[2].text, "朝");
+        assert_eq!(lines[2].end, None);
+        assert_eq!(lines[3].text, "난 사탕을 Baby");
+        assert_eq!(lines[3].end, Some(103.997));
+        assert_eq!(lines[3].words.len(), 3);
+        assert_eq!(lines[3].words[0].text, "난");
+        assert_eq!(lines[3].words[0].trailing_space, true);
+        assert_eq!(lines[3].words[2].trailing_space, false);
+        assert!((lines[3].words[1].end - 102.28).abs() < 1e-6);
+    }
+
+    #[test]
+    fn limusic_uses_backing_when_no_lead_and_infers_line_timing() {
+        let response = r#"{
+          "video_id":"J42CQsVbEGU",
+          "lines":[
+            {"text":"Echo","words":[
+              {"text":"Echo ","start_ms":1000,"end_ms":1500,"bg":true},
+              {"text":"echo","start_ms":1600,"end_ms":2000,"bg":true}
+            ]},
+            {"text":"Lead","time_ms":3000,"end_time_ms":3400}
+          ]
+        }"#;
+        let lines = parse_limusic(response, "J42CQsVbEGU").unwrap();
+        assert_eq!(lines.len(), 2);
+        assert!((lines[0].t - 1.0).abs() < 1e-6);
+        assert_eq!(lines[0].end, Some(2.0));
+        assert_eq!(lines[0].text, "Echo echo");
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert!((lines[1].t - 3.0).abs() < 1e-6);
+        assert_eq!(lines[1].end, Some(3.4));
+        assert_eq!(lines[1].text, "Lead");
+        assert!(lines[1].words.is_empty());
+    }
+
+    #[test]
+    fn limusic_rejects_invalid_or_instrumental_payloads() {
+        let base = |lines: &str| {
+            format!(r#"{{"video_id":"J42CQsVbEGU","lines":[{}]}}"#, lines)
+        };
+        assert!(parse_limusic(
+            r#"{"video_id":"J42CQsVbEGU","instrumental":true,"lines":[{"time_ms":1000,"text":"x"}]}"#,
+            "J42CQsVbEGU"
+        )
+        .is_none());
+        assert!(parse_limusic(r#"{"video_id":"J42CQsVbEGU","lines":[]}"#, "J42CQsVbEGU").is_none());
+        assert!(parse_limusic(r#"{"video_id":"J42CQsVbEGU","lines":[{"text":"   "}]}"#, "J42CQsVbEGU").is_none());
+        assert!(parse_limusic(&base(r#"{"time_ms":-1,"text":"x"}"#), "J42CQsVbEGU").is_none());
+        assert!(parse_limusic(
+            &base(r#"{"time_ms":2000,"end_time_ms":1000,"text":"x"}"#),
+            "J42CQsVbEGU"
+        )
+        .is_none());
+        assert!(parse_limusic(
+            &base(r#"{"time_ms":1000,"text":"x","words":[{"text":"x","start_ms":1000,"end_ms":900}]}"#),
+            "J42CQsVbEGU"
+        )
+        .is_none());
+        assert!(parse_limusic(
+            &base(r#"{"time_ms":1000,"text":"x","romanized_words":[{"text":"x","start_ms":-1,"end_ms":900}]}"#),
+            "J42CQsVbEGU"
+        )
+        .is_none());
+        assert!(parse_limusic(
+            &base(r#"{"time_ms":"1000","text":"x"}"#),
+            "J42CQsVbEGU"
+        )
+        .is_none());
+        assert!(parse_limusic("not json", "J42CQsVbEGU").is_none());
+    }
+
+    #[test]
+    fn limusic_provider_requires_exact_video_id() {
+        let opts = super::FetchOpts::default();
+        let out = super::fetch_provider("limusic", "Artist", "Title", 180.0, &opts);
+        assert!(out.lines.is_none());
+        assert!(!out.contacted);
     }
 }

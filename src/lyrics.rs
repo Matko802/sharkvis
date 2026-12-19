@@ -1665,7 +1665,7 @@ fn stage_label(name: &str) -> &str {
     }
 }
 
-pub(crate) const AUTO_PROVIDERS: [&str; 7] = [
+pub(crate) const AUTO_PROVIDERS: [&str; 8] = [
     "lyrio",
     "betterlyrics",
     "lrcred",
@@ -1673,6 +1673,7 @@ pub(crate) const AUTO_PROVIDERS: [&str; 7] = [
     "lrclib",
     "kugou",
     "paxsenix",
+    "limusic",
 ];
 
 pub(crate) fn timing_kind(lines: &[LyricLine]) -> u8 {
@@ -1722,6 +1723,7 @@ fn provider_order(pref: &str) -> Vec<&'static str> {
         "lrclib" => vec!["lrclib"],
         "kugou" => vec!["kugou"],
         "paxsenix" => vec!["paxsenix"],
+        "limusic" => vec!["limusic"],
         _ => AUTO_PROVIDERS.to_vec(),
     }
 }
@@ -3279,6 +3281,12 @@ mod port_tests {
             Some("yKNxeF4KMsY".to_string())
         );
         assert_eq!(super::video_id_from("https://example.com/cover.jpg"), None);
+    }
+
+    #[test]
+    fn limusic_provider_is_selectable_and_in_auto_order() {
+        assert_eq!(super::provider_order("limusic"), vec!["limusic"]);
+        assert!(super::AUTO_PROVIDERS.contains(&"limusic"));
     }
 
     #[test]

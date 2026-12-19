@@ -928,7 +928,7 @@ fn main() {
                     lyric.set_follow(!lyric.following(), track.position);
                     force_draw = true;
                 } else if is_k(&key, 'p') {
-                    const ORDER: [&str; 8] = [
+                    const ORDER: [&str; 9] = [
                         "auto",
                         "lyrio",
                         "betterlyrics",
@@ -937,6 +937,7 @@ fn main() {
                         "lrclib",
                         "kugou",
                         "paxsenix",
+                        "limusic",
                     ];
                     let cur = ORDER
                         .iter()
