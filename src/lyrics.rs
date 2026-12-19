@@ -1297,7 +1297,7 @@ fn now_secs() -> u64 {
 }
 
 fn dead_path(cache_path: &str) -> String {
-    format!("{}.none", cache_path)
+    format!("{}.v2.none", cache_path)
 }
 
 fn dead_fresh(path: &str) -> bool {
@@ -1553,10 +1553,15 @@ fn download_subs(target: &str, cache_path: &str, match_filter: Option<&str>) -> 
         Some(p) => p.to_string_lossy().into_owned(),
         None => return Vec::new(),
     };
-    let stem = format!("subs_{}", std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0));
+    static SUBS_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stem = format!(
+        "subs_{}_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
+        SUBS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     let out_tpl = format!("{}/{}.%(id)s.%(ext)s", dir, stem);
     let mut args = vec![
         "--skip-download",
@@ -1797,6 +1802,72 @@ fn consider_candidate(
     }
 }
 
+type FetchJob = Box<dyn FnOnce() -> crate::providers::ProviderOutcome + Send>;
+
+fn spawn_fetch_jobs(
+    jobs: Vec<(&'static str, FetchJob)>,
+) -> std::sync::mpsc::Receiver<(usize, crate::providers::ProviderOutcome)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (idx, (_, job)) in jobs.into_iter().enumerate() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let out = job();
+            let _ = tx.send((idx, out));
+        });
+    }
+    rx
+}
+
+fn lines_outcome(
+    lines: Option<Vec<LyricLine>>,
+    contacted: bool,
+) -> crate::providers::ProviderOutcome {
+    crate::providers::ProviderOutcome {
+        lines: lines.filter(|l| !l.is_empty()),
+        contacted,
+        plain: false,
+    }
+}
+
+fn run_ordered_parallel(
+    jobs: Vec<(&'static str, FetchJob)>,
+    prog: &mut Progress,
+    on_result: &mut dyn FnMut(
+        usize,
+        crate::providers::ProviderOutcome,
+    ) -> Option<Vec<LyricLine>>,
+) -> Option<Vec<LyricLine>> {
+    let count = jobs.len();
+    if count == 0 {
+        return None;
+    }
+    let labels: Vec<&'static str> = jobs.iter().map(|(label, _)| *label).collect();
+    let rx = spawn_fetch_jobs(jobs);
+    let mut pending: Vec<Option<crate::providers::ProviderOutcome>> =
+        (0..count).map(|_| None).collect();
+    let mut connected = true;
+    let mut next = 0usize;
+    while next < count {
+        while pending[next].is_none() && connected {
+            match rx.recv() {
+                Ok((idx, out)) => pending[idx] = Some(out),
+                Err(_) => connected = false,
+            }
+        }
+        let Some(out) = pending[next].take() else {
+            next += 1;
+            continue;
+        };
+        prog.stage(stage_label(labels[next]));
+        prog.next();
+        if let Some(lines) = on_result(next, out) {
+            return Some(lines);
+        }
+        next += 1;
+    }
+    None
+}
+
 fn fetch_auto(
     artist: &str,
     title: &str,
@@ -1810,57 +1881,94 @@ fn fetch_auto(
     let mut contacted = false;
     let preferred = if opts.prefer_word_synced { 2 } else { 1 };
     let mut best: Option<(usize, Vec<LyricLine>, u8)> = None;
-    for (idx, name) in AUTO_PROVIDERS.iter().enumerate() {
-        prog.stage(stage_label(name));
-        let out = crate::providers::fetch_provider(name, artist, title, duration, opts);
+    let has_query = !artist.trim().is_empty() && !title.trim().is_empty();
+    let mut jobs: Vec<(&'static str, FetchJob)> = AUTO_PROVIDERS
+        .iter()
+        .map(|&name| {
+            let artist = artist.to_string();
+            let title = title.to_string();
+            let opts = opts.clone();
+            let job: FetchJob = Box::new(move || {
+                crate::providers::fetch_provider(name, &artist, &title, duration, &opts)
+            });
+            (name, job)
+        })
+        .collect();
+    if let Some(id) = video_id_from(art_url).or_else(|| video_id_from(url)) {
+        let cache_path = cache_path.to_string();
+        jobs.push((
+            "youtube",
+            Box::new(move || {
+                let subs = fetch_subs(
+                    &format!("https://www.youtube.com/watch?v={}", id),
+                    &cache_path,
+                );
+                lines_outcome(Some(subs), true)
+            }),
+        ));
+    }
+    let search_idx = if has_query {
+        let artist = artist.to_string();
+        let title = title.to_string();
+        let cache_path = cache_path.to_string();
+        let idx = jobs.len();
+        jobs.push((
+            "search",
+            Box::new(move || {
+                let subs = fetch_search_subs(&artist, &title, duration, &cache_path);
+                lines_outcome(Some(subs), true)
+            }),
+        ));
+        Some(idx)
+    } else {
+        None
+    };
+    let labels: Vec<&'static str> = jobs.iter().map(|(label, _)| *label).collect();
+    let count = jobs.len();
+    if count == 0 {
+        return (Vec::new(), false);
+    }
+    let rx = spawn_fetch_jobs(jobs);
+    let mut completed = vec![false; count];
+    let mut pending: Vec<Option<crate::providers::ProviderOutcome>> =
+        (0..count).map(|_| None).collect();
+    let mut connected = true;
+    let mut next = 0usize;
+    while next < count {
+        while pending[next].is_none() && connected {
+            match rx.recv() {
+                Ok((idx, out)) => pending[idx] = Some(out),
+                Err(_) => connected = false,
+            }
+        }
+        let Some(out) = pending[next].take() else {
+            next += 1;
+            continue;
+        };
+        completed[next] = true;
+        prog.stage(stage_label(labels[next]));
         prog.next();
         contacted |= out.contacted;
-        if let Some(lines) = out.lines {
-            consider_candidate(
-                opts.prefer_word_synced,
-                idx,
-                lines,
-                out.plain,
-                duration,
-                &mut best,
-            );
+        if search_idx != Some(next) || best.is_none() {
+            if let Some(lines) = out.lines {
+                consider_candidate(
+                    opts.prefer_word_synced,
+                    next,
+                    lines,
+                    out.plain,
+                    duration,
+                    &mut best,
+                );
+            }
         }
-        if best.as_ref().is_some_and(|(_, _, t)| *t >= preferred) {
-            break;
+        let ready = best.as_ref().is_some_and(|(best_idx, _, timing)| {
+            *timing >= preferred && completed[..*best_idx].iter().all(|done| *done)
+        });
+        if ready {
+            let (_, lines, _) = best.take().unwrap();
+            return (lines, true);
         }
-    }
-    if best.as_ref().is_none_or(|(_, _, t)| *t < preferred) {
-        if let Some(id) = video_id_from(art_url).or_else(|| video_id_from(url)) {
-            prog.stage(stage_label("youtube"));
-            contacted = true;
-            let subs = fetch_subs(
-                &format!("https://www.youtube.com/watch?v={}", id),
-                cache_path,
-            );
-            prog.next();
-            consider_candidate(
-                opts.prefer_word_synced,
-                AUTO_PROVIDERS.len(),
-                subs,
-                false,
-                duration,
-                &mut best,
-            );
-        }
-    }
-    if best.is_none() && !artist.trim().is_empty() && !title.trim().is_empty() {
-        prog.stage(stage_label("search"));
-        contacted = true;
-        let subs = fetch_search_subs(artist, title, duration, cache_path);
-        prog.next();
-        consider_candidate(
-            opts.prefer_word_synced,
-            AUTO_PROVIDERS.len() + 1,
-            subs,
-            false,
-            duration,
-            &mut best,
-        );
+        next += 1;
     }
     match best {
         Some((_, lines, _)) => (lines, true),
@@ -1935,7 +2043,7 @@ fn fetch_lyrics(
         usize::from(video_id_from(art_url).or_else(|| video_id_from(url)).is_some())
             + usize::from(has_query)
     } else {
-        usize::from(!url.is_empty()) + usize::from(has_query)
+        usize::from(!url.is_empty()) + usize::from(has_query) * 2
     };
     let total = usize::from(local) + providers.len().max(1) + extra;
     let mut prog = Progress::new(report, total);
@@ -1952,48 +2060,65 @@ fn fetch_lyrics(
     if auto {
         return fetch_auto(artist, title, duration, opts, url, art_url, cache_path, &mut prog);
     }
-    let mut contacted = false;
-    for name in providers {
-        prog.stage(stage_label(name));
-        let hit = if name == "musixmatch" {
-            crate::providers::ProviderOutcome {
-                lines: crate::musixmatch::fetch_musixmatch(artist, title, duration),
-                contacted: true,
-                plain: false,
-            }
-        } else {
-            crate::providers::fetch_provider(name, artist, title, duration, opts)
-        };
-        prog.next();
-        contacted |= hit.contacted;
-        if let Some(lines) = hit.lines {
-            if !lines.is_empty() {
-                return (lines, true);
-            }
-        }
-    }
+    let mut jobs: Vec<(&'static str, FetchJob)> = providers
+        .iter()
+        .map(|&name| {
+            let artist = artist.to_string();
+            let title = title.to_string();
+            let opts = opts.clone();
+            let job: FetchJob = Box::new(move || {
+                if name == "musixmatch" {
+                    crate::providers::ProviderOutcome {
+                        lines: crate::musixmatch::fetch_musixmatch(&artist, &title, duration),
+                        contacted: true,
+                        plain: false,
+                    }
+                } else {
+                    crate::providers::fetch_provider(name, &artist, &title, duration, &opts)
+                }
+            });
+            (name, job)
+        })
+        .collect();
     if !url.is_empty() {
-        prog.stage(stage_label("youtube"));
-        let subs = fetch_subs(url, cache_path);
-        prog.next();
-        if !subs.is_empty() {
-            return (subs, true);
-        }
+        let url = url.to_string();
+        let cache_path = cache_path.to_string();
+        jobs.push((
+            "youtube",
+            Box::new(move || {
+                let subs = fetch_subs(&url, &cache_path);
+                lines_outcome(Some(subs), false)
+            }),
+        ));
     }
     if has_query {
-        prog.stage(stage_label("search"));
-        let subs = fetch_search_subs(artist, title, duration, cache_path);
-        if !subs.is_empty() {
-            prog.next();
-            return (subs, true);
-        }
-        let plain = fetch_search_plain(artist, title, duration);
-        prog.next();
-        if let Some(lines) = plain {
-            if !lines.is_empty() {
-                return (lines, true);
-            }
-        }
+        let search_artist = artist.to_string();
+        let search_title = title.to_string();
+        let cache_path = cache_path.to_string();
+        jobs.push((
+            "search",
+            Box::new(move || {
+                let subs =
+                    fetch_search_subs(&search_artist, &search_title, duration, &cache_path);
+                lines_outcome(Some(subs), false)
+            }),
+        ));
+        let search_artist = artist.to_string();
+        let search_title = title.to_string();
+        jobs.push((
+            "search",
+            Box::new(move || {
+                let lines = fetch_search_plain(&search_artist, &search_title, duration);
+                lines_outcome(lines, false)
+            }),
+        ));
+    }
+    let mut contacted = false;
+    if let Some(lines) = run_ordered_parallel(jobs, &mut prog, &mut |_, out| {
+        contacted |= out.contacted;
+        out.lines.filter(|lines| !lines.is_empty())
+    }) {
+        return (lines, true);
     }
     (Vec::new(), contacted)
 }
