@@ -1,6 +1,14 @@
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use zbus::blocking::{Connection, Proxy};
+use zbus::zvariant::{OwnedValue, Value};
+
+const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
+const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
+const MPRIS_PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
 
 #[derive(Clone, Default)]
 pub struct Track {
@@ -72,6 +80,39 @@ pub(crate) fn cmd_out(cmd: &str, args: &[&str], timeout_ms: u64) -> Option<Strin
     String::from_utf8(out).ok().map(|s| s.trim().to_string())
 }
 
+fn bus() -> Option<&'static Connection> {
+    static CONN: OnceLock<Connection> = OnceLock::new();
+    if let Some(conn) = CONN.get() {
+        return Some(conn);
+    }
+    let conn = Connection::session().ok()?;
+    let _ = CONN.set(conn);
+    CONN.get()
+}
+
+fn destination(player: &str) -> String {
+    if player.starts_with(MPRIS_PREFIX) {
+        player.to_string()
+    } else {
+        format!("{}{}", MPRIS_PREFIX, player)
+    }
+}
+
+fn get_prop<T>(player: &str, name: &str) -> Option<T>
+where
+    T: TryFrom<OwnedValue>,
+    T::Error: Into<zbus::Error>,
+{
+    let conn = bus()?;
+    let dest = destination(player);
+    let proxy = Proxy::new(conn, dest.as_str(), MPRIS_PATH, MPRIS_PLAYER_IFACE).ok()?;
+    proxy.get_property::<T>(name).ok()
+}
+
+fn player_status(player: &str) -> Option<String> {
+    get_prop::<String>(player, "PlaybackStatus").map(|s| s.trim().to_ascii_lowercase())
+}
+
 pub fn player_list() -> Vec<String> {
     static CACHE: std::sync::Mutex<(Vec<String>, Option<Instant>)> =
         std::sync::Mutex::new((Vec::new(), None));
@@ -83,11 +124,22 @@ pub fn player_list() -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    if let Some(list) = cmd_out("playerctl", &["-l"], 500) {
-        for line in list.lines() {
-            let p = line.trim();
-            if !p.is_empty() {
-                out.push(p.to_string());
+    if let Some(conn) = bus() {
+        if let Ok(reply) = conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "ListNames",
+            &(),
+        ) {
+            if let Ok(names) = reply.body().deserialize::<Vec<String>>() {
+                for name in names {
+                    if let Some(short) = name.strip_prefix(MPRIS_PREFIX) {
+                        if !short.is_empty() && !out.iter().any(|p| p == short) {
+                            out.push(short.to_string());
+                        }
+                    }
+                }
             }
         }
     }
@@ -100,8 +152,8 @@ pub fn player_list() -> Vec<String> {
 
 pub fn any_active_player() -> bool {
     for p in player_list() {
-        if let Some(st) = cmd_out("playerctl", &["-p", &p, "status"], 500) {
-            if st.eq_ignore_ascii_case("playing") || st.eq_ignore_ascii_case("paused") {
+        if let Some(st) = player_status(&p) {
+            if st == "playing" || st == "paused" {
                 return true;
             }
         }
@@ -109,52 +161,92 @@ pub fn any_active_player() -> bool {
     false
 }
 
-fn playing_player(allow: &[String]) -> Option<String> {
-    let mut names: Vec<String> = player_list();
+fn pick_player(names: &[String], allow: &[String], status: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mut names: Vec<String> = names.to_vec();
     names.sort_by_key(|p| if p == "playerctld" { 0 } else { 1 });
     let mut paused_fallback = None;
     for p in &names {
         if !allow.is_empty() && !allow.iter().any(|a| p == a || p.starts_with(a)) {
             continue;
         }
-        if let Some(st) = cmd_out("playerctl", &["-p", p, "status"], 500) {
-            if st.eq_ignore_ascii_case("playing") {
-                return Some(p.to_string());
+        if let Some(st) = status(p) {
+            if st == "playing" {
+                return Some(p.clone());
             }
-            if paused_fallback.is_none() && st.eq_ignore_ascii_case("paused") {
-                paused_fallback = Some(p.to_string());
+            if paused_fallback.is_none() && st == "paused" {
+                paused_fallback = Some(p.clone());
             }
         }
     }
     paused_fallback
 }
 
+fn playing_player(allow: &[String]) -> Option<String> {
+    let names = player_list();
+    pick_player(&names, allow, player_status)
+}
+
+fn value_string(v: &Value<'_>) -> Option<String> {
+    match v {
+        Value::Str(s) => Some(s.to_string()),
+        Value::Value(inner) => value_string(inner),
+        _ => None,
+    }
+}
+
+fn value_strings(v: &Value<'_>) -> Vec<String> {
+    match v {
+        Value::Array(arr) => arr.inner().iter().filter_map(value_string).collect(),
+        Value::Value(inner) => value_strings(inner),
+        _ => value_string(v).into_iter().collect(),
+    }
+}
+
+fn value_i64(v: &Value<'_>) -> Option<i64> {
+    match v {
+        Value::I64(x) => Some(*x),
+        Value::U64(x) => i64::try_from(*x).ok(),
+        Value::I32(x) => Some(*x as i64),
+        Value::U32(x) => Some(*x as i64),
+        Value::Value(inner) => value_i64(inner),
+        _ => None,
+    }
+}
+
 fn fill_meta(t: &mut Track, player: &str) {
     t.player = player.to_string();
-    let meta = cmd_out(
-        "playerctl",
-        &[
-            "-p",
-            player,
-            "metadata",
-            "--format",
-            "{{artist}}\x1f{{title}}\x1f{{mpris:length}}\x1f{{xesam:url}}\x1f{{mpris:artUrl}}",
-        ],
-        500,
-    )
-    .unwrap_or_default();
-    let mut parts = meta.splitn(5, '\x1f');
-    t.artist = parts.next().unwrap_or("").trim().to_string();
-    t.title = parts.next().unwrap_or("").trim().to_string();
-    t.duration = parts
-        .next()
-        .unwrap_or("")
-        .trim()
-        .parse::<f64>()
-        .map(|us| us / 1_000_000.0)
+    let Some(meta) = get_prop::<HashMap<String, OwnedValue>>(player, "Metadata") else {
+        return;
+    };
+    let field = |key: &str| meta.get(key).map(|v| &**v);
+    let mut artist = field("xesam:artist")
+        .map(value_strings)
+        .unwrap_or_default()
+        .join(", ");
+    if artist.trim().is_empty() {
+        artist = field("xesam:albumArtist")
+            .map(value_strings)
+            .unwrap_or_default()
+            .join(", ");
+    }
+    let title = field("xesam:title")
+        .and_then(value_string)
+        .unwrap_or_default();
+    let duration = field("mpris:length")
+        .and_then(value_i64)
+        .map(|us| us as f64 / 1_000_000.0)
         .unwrap_or(0.0);
-    t.url = parts.next().unwrap_or("").trim().to_string();
-    t.art_url = parts.next().unwrap_or("").trim().to_string();
+    let url = field("xesam:url")
+        .and_then(value_string)
+        .unwrap_or_default();
+    let art_url = field("mpris:artUrl")
+        .and_then(value_string)
+        .unwrap_or_default();
+    t.artist = artist.trim().to_string();
+    t.title = title.trim().to_string();
+    t.duration = duration;
+    t.url = url.trim().to_string();
+    t.art_url = art_url.trim().to_string();
     if t.title.is_empty() && t.url.is_empty() {
         return;
     }
@@ -184,8 +276,7 @@ pub fn poll_position(player: &str) -> Option<f64> {
     if player.is_empty() {
         return None;
     }
-    cmd_out("playerctl", &["-p", player, "position"], 300)
-        .and_then(|s| s.parse::<f64>().ok())
+    get_prop::<i64>(player, "Position").map(|us| us as f64 / 1_000_000.0)
 }
 
 #[derive(Clone, Default)]
@@ -316,6 +407,95 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "timeout must reap grandchildren holding the pipe"
+        );
+    }
+
+    #[test]
+    fn pick_player_prefers_playing_over_paused() {
+        let names = vec!["spotify".to_string(), "mpv".to_string()];
+        let status = |p: &str| match p {
+            "spotify" => Some("paused".to_string()),
+            "mpv" => Some("playing".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            pick_player(&names, &[], status),
+            Some("mpv".to_string())
+        );
+    }
+
+    #[test]
+    fn pick_player_prefers_playerctld_when_playing() {
+        let names = vec!["spotify".to_string(), "playerctld".to_string()];
+        let status = |p: &str| match p {
+            "spotify" => Some("playing".to_string()),
+            "playerctld" => Some("playing".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            pick_player(&names, &[], status),
+            Some("playerctld".to_string())
+        );
+    }
+
+    #[test]
+    fn pick_player_falls_back_to_paused() {
+        let names = vec!["spotify".to_string()];
+        let status = |p: &str| (p == "spotify").then(|| "paused".to_string());
+        assert_eq!(
+            pick_player(&names, &[], status),
+            Some("spotify".to_string())
+        );
+    }
+
+    #[test]
+    fn pick_player_respects_allow_list() {
+        let names = vec!["spotify".to_string(), "mpv".to_string()];
+        let status = |p: &str| (p == "mpv").then(|| "playing".to_string());
+        assert_eq!(
+            pick_player(&names, &["spotify".to_string()], status),
+            None
+        );
+        assert_eq!(
+            pick_player(&names, &["mp".to_string()], status),
+            Some("mpv".to_string())
+        );
+    }
+
+    #[test]
+    fn pick_player_ignores_stopped_and_unknown() {
+        let names = vec!["a".to_string(), "b".to_string()];
+        let status = |p: &str| match p {
+            "a" => Some("stopped".to_string()),
+            _ => None,
+        };
+        assert_eq!(pick_player(&names, &[], status), None);
+    }
+
+    #[test]
+    fn metadata_values_extract_strings_and_lengths() {
+        let s = Value::from("buzzG");
+        assert_eq!(value_string(&s).as_deref(), Some("buzzG"));
+        let arr = Value::from(vec!["a", "b"]);
+        assert_eq!(
+            value_strings(&arr),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(
+            value_strings(&Value::from("solo")),
+            vec!["solo".to_string()]
+        );
+        assert_eq!(value_i64(&Value::from(194_000_000i64)), Some(194_000_000));
+        assert_eq!(value_i64(&Value::from(42u64)), Some(42));
+        assert_eq!(value_i64(&Value::from("x")), None);
+    }
+
+    #[test]
+    fn destination_prefixes_short_player_names() {
+        assert_eq!(destination("spotify"), "org.mpris.MediaPlayer2.spotify");
+        assert_eq!(
+            destination("org.mpris.MediaPlayer2.metrolist"),
+            "org.mpris.MediaPlayer2.metrolist"
         );
     }
 }
