@@ -48,7 +48,7 @@
           nativeBuildInputs = [ pkgs.cmake pkgs.nasm ];
           preBuild = ''
             rm -rf target
-            cp -r ${deps}/target target
+            cp -r ${deps} target
             chmod -R u+w target
             find target -path '*/.fingerprint/sharkvis-*' -exec rm -rf {} +
             find target -path '*/release/deps/sharkvis-*' -exec rm -rf {} +
