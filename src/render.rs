@@ -1355,24 +1355,15 @@ impl Renderer {
             .iter()
             .position(|&(s, e)| focus >= s && (focus < e || (s == e && focus == s)))
             .unwrap_or(0);
-        let top = if spans.len() <= rows {
-            rows.saturating_sub(spans.len()) / 2
-        } else {
-            0
-        };
-        let first_idx = if spans.len() <= rows {
-            0isize
-        } else {
-            cur_span as isize - ((rows.saturating_sub(1)) / 2) as isize
-        };
-        let visible = spans.len().min(rows);
+        let center = rows.saturating_sub(1) / 2;
+        let first_idx = cur_span as isize - center as isize;
         let mut enc = [0u8; 4];
-        for slot in 0..visible {
+        for slot in 0..rows {
             let idx = first_idx + slot as isize;
             if idx < 0 || idx >= spans.len() as isize {
                 continue;
             }
-            let y = top + slot;
+            let y = slot;
             let (s, e) = spans[idx as usize];
             let line = &text[s..e];
             let cells: usize = line.iter().map(|&c| Self::cell_width(c)).sum();
@@ -2329,6 +2320,34 @@ mod tests {
             !buf.content.iter().any(|c| c.symbol() == block),
             "small mode must not use block glyphs"
         );
+    }
+
+    #[test]
+    fn small_text_keeps_current_line_centered_with_short_context() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.set_rich(&[
+            ("first".to_string(), true),
+            ("second".to_string(), false),
+            ("third".to_string(), false),
+        ]);
+        r.text_small = true;
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        assert!(row_text(&buf, 11).contains("first"));
+        assert!(row_text(&buf, 12).contains("second"));
+        assert!(row_text(&buf, 13).contains("third"));
+        assert!(row_text(&buf, 10).trim().is_empty());
+        r.set_rich(&[
+            ("first".to_string(), false),
+            ("second".to_string(), false),
+            ("third".to_string(), true),
+        ]);
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        assert!(row_text(&buf, 11).contains("third"));
+        assert!(row_text(&buf, 10).contains("second"));
+        assert!(row_text(&buf, 9).contains("first"));
+        assert!(row_text(&buf, 12).trim().is_empty());
     }
 
     #[test]

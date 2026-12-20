@@ -42,8 +42,9 @@ const S_ALIGN: usize = S_OFFSET + 2;
 const S_WAVESM: usize = S_OFFSET + 3;
 const S_WORD: usize = S_OFFSET + 4;
 const S_COUNT: usize = S_OFFSET + 5;
-const S_LYRICS_ORDER: usize = S_COUNT;
-const S_RESET: usize = S_COUNT + 1;
+const S_SETTINGS_ANIM: usize = S_COUNT;
+const S_LYRICS_ORDER: usize = S_COUNT + 1;
+const S_RESET: usize = S_COUNT + 2;
 const CONFIRM_TIMEOUT_MS: i64 = 5000;
 const LABEL_W: usize = 13;
 const MAX_CHARSET_CHARS: usize = 64;
@@ -629,6 +630,17 @@ impl SettingsUi {
                     *changed |= CH_LAYOUT;
                 }
             }
+            S_SETTINGS_ANIM => {
+                let next = if cfg.settings_anim == "left" {
+                    "top"
+                } else {
+                    "left"
+                };
+                if cfg.settings_anim != next {
+                    cfg.settings_anim = next.to_string();
+                    *changed |= CH_LAYOUT;
+                }
+            }
             S_RATE => {
                 let mut idx = 0;
                 for i in 0..RATES.len() {
@@ -723,7 +735,7 @@ impl SettingsUi {
     }
 
     fn sections_with(cfg: &Config, lyrics_order_open: bool) -> Vec<(&'static str, Vec<usize>)> {
-        let mut visualizer = vec![S_MODE, S_FPS];
+        let mut visualizer = vec![S_MODE, S_FPS, S_SETTINGS_ANIM];
         if cfg.mode == "wave" {
             visualizer.push(S_WAVESM);
         }
@@ -1301,6 +1313,8 @@ impl SettingsUi {
                         "reset all"
                     } else if id == S_LYRICS_ORDER {
                         "lyrics order"
+                    } else if id == S_SETTINGS_ANIM {
+                        "panel anim"
                     } else {
                         LABELS[id]
                     };
@@ -1419,6 +1433,7 @@ fn format_value(cfg: &Config, id: usize) -> String {
             }
         }
         S_MODE => cfg.mode.clone(),
+        S_SETTINGS_ANIM => cfg.settings_anim.clone(),
         S_NOISE => format!("{:.2}", cfg.noise_reduction),
         S_WAVESM => format!("{:.2}", cfg.wave_smoothing),
         S_SENS => format!("{:.0}", cfg.sensitivity),
@@ -1836,6 +1851,19 @@ mod tests {
         assert!(ui.lyrics_order_open);
         ui.key(&mut cfg, key(KeyCode::Left), &mut changed);
         assert!(!ui.lyrics_order_open);
+    }
+
+    #[test]
+    fn settings_anim_toggles_left_and_top() {
+        let mut cfg = Config::default();
+        let mut changed = 0;
+        assert_eq!(format_value(&cfg, S_SETTINGS_ANIM), "left");
+        SettingsUi::adjust(&mut cfg, S_SETTINGS_ANIM, 1, &mut changed);
+        assert_eq!(cfg.settings_anim, "top");
+        assert_eq!(format_value(&cfg, S_SETTINGS_ANIM), "top");
+        assert_ne!(changed & CH_LAYOUT, 0);
+        SettingsUi::adjust(&mut cfg, S_SETTINGS_ANIM, -1, &mut changed);
+        assert_eq!(cfg.settings_anim, "left");
     }
 
     #[test]

@@ -37,6 +37,7 @@ panel save automatically when you close it.
     },
     "visualizer": {
         "mode": "lyrics",
+        "settings_anim": "left",
         "text_align": "center",
         "text_size": 1,
         "text_style": "big ahh",
@@ -132,6 +133,10 @@ its own gradient from `gradient_low` (left) to `gradient_high` (right).
 | `text_align` | `"left"` or `"center"` |
 | `text_size` | `1`–`5` scales the letters, `0` means auto fit. An explicit size keeps its scale and crops to a window that follows the current line when taller than the screen |
 | `text_style` | `"big ahh"` block letters (default), `"normal"` plain small terminal text with a 50-line window around the current line and surrounding lines forced grey |
+
+`settings_anim` chooses whether the settings panel slides open from the
+`left` (default) or from the `top`; switch it in settings with the
+`panel anim` row.
 
 In settings, the `charset` row appears under Layout in every mode and
 cycles built-in presets (`blocks`, `half`, `shades`, `braille`,

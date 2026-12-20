@@ -80,6 +80,7 @@ pub struct Config {
     pub colors: String,
     pub gradient_amt: u32,
     pub mode: String,
+    pub settings_anim: String,
     pub text_align: String,
     pub text_size: u32,
     pub text_style: String,
@@ -116,6 +117,7 @@ impl Default for Config {
             colors: String::new(),
             gradient_amt: 100,
             mode: "bars".to_string(),
+            settings_anim: "left".to_string(),
             text_align: "center".to_string(),
             text_size: 1,
             text_style: "big ahh".to_string(),
@@ -563,6 +565,11 @@ pub fn config_load(cfg: &mut Config, path: &str) -> bool {
                 cfg.mode = "lyrics".to_string();
             }
         }
+        if let Some(s) = vis.get("settings_anim").and_then(|v| v.as_str()) {
+            if s == "left" || s == "top" {
+                cfg.settings_anim = s.to_string();
+            }
+        }
         if let Some(s) = vis.get("text_align").and_then(|v| v.as_str()) {
             if s == "left" || s == "center" {
                 cfg.text_align = s.to_string();
@@ -690,6 +697,10 @@ pub fn config_save(cfg: &Config, path: &str) -> bool {
     out.push_str("    },\n");
     out.push_str("    \"visualizer\": {\n");
     out.push_str(&format!("        \"mode\": {},\n", json_escape(&cfg.mode)));
+    out.push_str(&format!(
+        "        \"settings_anim\": {},\n",
+        json_escape(&cfg.settings_anim)
+    ));
     out.push_str(&format!(
         "        \"text_align\": {},\n",
         json_escape(&cfg.text_align)
@@ -829,7 +840,7 @@ mod tests {
                 "gradient": 50
             },
             "visualizer": {
-                "mode": "wave", "text_align": "left", "text_size": 3,
+                "mode": "wave", "settings_anim": "top", "text_align": "left", "text_size": 3,
                 "text_style": "small", "provider": "lrclib", "offset_ms": -250,
                 "chars": "ab"
             },
@@ -858,6 +869,7 @@ mod tests {
         assert_eq!(c.colors, "jefetch");
         assert_eq!(c.gradient_amt, 50);
         assert_eq!(c.mode, "wave");
+        assert_eq!(c.settings_anim, "top");
         assert_eq!(c.text_align, "left");
         assert_eq!(c.text_size, 3);
         assert_eq!(c.text_style, "normal");
@@ -907,6 +919,7 @@ mod tests {
         c.colors = "jefetch".to_string();
         c.gradient_amt = 42;
         c.method = "auto".to_string();
+        c.settings_anim = "top".to_string();
         c.provider_order = vec!["simpmusic".to_string(), "lyprio".to_string()];
         c.prefer_word_synced = true;
         c.lyprio_url = "https://x".to_string();
@@ -924,6 +937,7 @@ mod tests {
         assert_eq!(c2.colors, "jefetch");
         assert_eq!(c2.gradient_amt, 42);
         assert_eq!(c2.method, "auto");
+        assert_eq!(c2.settings_anim, "top");
         assert_eq!(c2.provider_order[0].as_str(), "simpmusic");
         assert_eq!(c2.provider_order[1].as_str(), "lyprio");
         assert_eq!(c2.provider_order.len(), crate::lyrics::ALL_PROVIDERS.len());

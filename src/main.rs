@@ -107,8 +107,8 @@ fn settings_ease(t: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn settings_anim_width(pw: usize, anim: f64) -> usize {
-    ((pw as f64) * settings_ease(anim)).round() as usize
+fn settings_anim_extent(full: usize, anim: f64) -> usize {
+    ((full as f64) * settings_ease(anim)).round() as usize
 }
 
 fn bar_count_for(cols: u32, cfg: &Config) -> usize {
@@ -991,7 +991,7 @@ fn main() {
             settings_anim = (settings_anim - anim_step).max(anim_target);
         }
         let animating = settings_anim != anim_target;
-        let new_offset = settings_anim_width(panel_width_for(cols), settings_anim);
+        let new_offset = settings_anim_extent(panel_width_for(cols), settings_anim);
         if new_offset != settings_offset {
             settings_offset = new_offset;
             rnd.set_offset(new_offset);
@@ -1341,34 +1341,6 @@ fn main() {
             let _ = terminal.draw(|frame| {
                 let area = frame.area();
                 frame.buffer_mut().reset();
-                let panel_pw = panel_width_for(cols).min(area.width as usize) as u16;
-                let visible_pw =
-                    settings_anim_width(panel_pw as usize, settings_anim).min(panel_pw as usize)
-                        as u16;
-                if visible_pw > 0 {
-                    let (lo, hi) = settings_accent(&rnd);
-                    let panel = Rect::new(area.x, area.y, panel_pw, area.height);
-                    if visible_pw >= panel_pw {
-                        SettingsWidget::new(&mut st, &cfg)
-                            .with_accent(lo, hi)
-                            .render(panel, frame.buffer_mut());
-                    } else {
-                        let mut temp = Buffer::empty(panel);
-                        SettingsWidget::new(&mut st, &cfg)
-                            .with_accent(lo, hi)
-                            .render(panel, &mut temp);
-                        let buf = frame.buffer_mut();
-                        for py in panel.y..panel.y + panel.height {
-                            for px in panel.x..panel.x + visible_pw {
-                                if let (Some(src), Some(dst)) =
-                                    (temp.cell((px, py)), buf.cell_mut((px, py)))
-                                {
-                                    *dst = src.clone();
-                                }
-                            }
-                        }
-                    }
-                }
                 if cfg.channels > 1 {
                     frame.render_widget(
                         RendererWidget::stereo(&mut rnd, &heights[0], &heights[1], pcl, pcr),
@@ -1376,6 +1348,61 @@ fn main() {
                     );
                 } else {
                     frame.render_widget(RendererWidget::new(&mut rnd, &heights[0]), area);
+                }
+                let panel_pw = panel_width_for(cols).min(area.width as usize) as u16;
+                let panel = Rect::new(area.x, area.y, panel_pw, area.height);
+                if cfg.settings_anim == "top" {
+                    let visible_h = settings_anim_extent(panel.height as usize, settings_anim)
+                        .min(panel.height as usize) as u16;
+                    if visible_h > 0 {
+                        let (lo, hi) = settings_accent(&rnd);
+                        if visible_h >= panel.height {
+                            SettingsWidget::new(&mut st, &cfg)
+                                .with_accent(lo, hi)
+                                .render(panel, frame.buffer_mut());
+                        } else {
+                            let mut temp = Buffer::empty(panel);
+                            SettingsWidget::new(&mut st, &cfg)
+                                .with_accent(lo, hi)
+                                .render(panel, &mut temp);
+                            let buf = frame.buffer_mut();
+                            for py in panel.y..panel.y + visible_h {
+                                for px in panel.x..panel.x + panel.width {
+                                    if let (Some(src), Some(dst)) =
+                                        (temp.cell((px, py)), buf.cell_mut((px, py)))
+                                    {
+                                        *dst = src.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let visible_w = settings_anim_extent(panel.width as usize, settings_anim)
+                        .min(panel.width as usize) as u16;
+                    if visible_w > 0 {
+                        let (lo, hi) = settings_accent(&rnd);
+                        if visible_w >= panel.width {
+                            SettingsWidget::new(&mut st, &cfg)
+                                .with_accent(lo, hi)
+                                .render(panel, frame.buffer_mut());
+                        } else {
+                            let mut temp = Buffer::empty(panel);
+                            SettingsWidget::new(&mut st, &cfg)
+                                .with_accent(lo, hi)
+                                .render(panel, &mut temp);
+                            let buf = frame.buffer_mut();
+                            for py in panel.y..panel.y + panel.height {
+                                for px in panel.x..panel.x + visible_w {
+                                    if let (Some(src), Some(dst)) =
+                                        (temp.cell((px, py)), buf.cell_mut((px, py)))
+                                    {
+                                        *dst = src.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Some(q) = search_buf.as_ref() {
                     let line = Rect::new(
