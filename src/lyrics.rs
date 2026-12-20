@@ -3111,7 +3111,11 @@ mod worker_tests {
         w.update_pos(45.0);
         assert_eq!(
             w.display_context(&track_at(45.0)),
-            vec![("second".to_string(), false), ("third".to_string(), true)]
+            vec![
+                ("first".to_string(), false),
+                ("second".to_string(), false),
+                ("third".to_string(), true),
+            ]
         );
     }
 
