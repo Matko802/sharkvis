@@ -432,6 +432,8 @@ static LYPRIO_V2_UNSUPPORTED_UNTIL: Mutex<Option<u64>> = Mutex::new(None);
 
 const LYPRIO_V2_PATH: &str = "/v2/lyrics/search";
 const LYPRIO_V1_PATH: &str = "/v1/lyrics/search";
+const DEFAULT_LYPRIO_URL: &str = "https://ly.meowery.eu";
+const DEFAULT_LYPRIO_KEY: &str = "gB0UAN5dVQt8OAAI1JM1lJyzMndkysCA+M7yojKYYlg=";
 const LYPRIO_MAX_TOTAL_WAIT_MS: u64 = 20_000;
 const LYPRIO_READY_POLL_INTERVAL_MS: i64 = 2_000;
 const LYPRIO_UNSUPPORTED_TTL_SECONDS: u64 = 600;
@@ -1289,12 +1291,22 @@ fn lyprio_request_search(
     )
 }
 
+fn lyprio_endpoint(opts: &FetchOpts) -> (&str, &str) {
+    let url = opts.lyprio_url.trim();
+    let key = opts.lyprio_key.trim();
+    if url.is_empty() && key.is_empty() {
+        (DEFAULT_LYPRIO_URL, DEFAULT_LYPRIO_KEY)
+    } else {
+        (url.trim_end_matches('/'), key)
+    }
+}
+
 fn fetch_lyprio(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> ProviderOutcome {
-    let base = opts.lyprio_url.trim().trim_end_matches('/');
+    let (base, key_text) = lyprio_endpoint(opts);
     if !lyprio_valid_base_url(base) {
         return none(false);
     }
-    let Some(key) = base64_decode(opts.lyprio_key.trim()) else {
+    let Some(key) = base64_decode(key_text) else {
         return none(false);
     };
     if key.len() != 32 {
@@ -2403,9 +2415,10 @@ pub(crate) fn fetch_provider(
 #[cfg(test)]
 mod tests {
     use super::{
-        lyprio_artists_match, lyprio_request_body, lyprio_result_names_artist,
+        lyprio_artists_match, lyprio_endpoint, lyprio_request_body, lyprio_result_names_artist,
         lyprio_result_to_lines, lyprio_retry_delay_ms, lyprio_valid_base_url, mlx_song_artist,
-        parse_elrc, parse_limusic, parse_mlx, parse_paxsenix, parse_simpmusic, tag_time,
+        parse_elrc, parse_limusic, parse_mlx, parse_paxsenix, parse_simpmusic, tag_time, FetchOpts,
+        DEFAULT_LYPRIO_KEY, DEFAULT_LYPRIO_URL,
     };
 
     #[test]
@@ -2825,6 +2838,50 @@ mod tests {
         assert!((lines[0].words[1].t - 11.5).abs() < 1e-6);
         assert_eq!(lines[1].text, "Again");
         assert!((lines[1].t - 14.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lyprio_uses_builtin_endpoint_when_config_empty() {
+        let mut opts = FetchOpts {
+            local_folder: String::new(),
+            provider: "lyprio".to_string(),
+            prefer_word_synced: true,
+            lyprio_url: String::new(),
+            lyprio_key: String::new(),
+            video_id: String::new(),
+        };
+        let (url, key) = lyprio_endpoint(&opts);
+        assert_eq!(url, DEFAULT_LYPRIO_URL);
+        assert_eq!(key, DEFAULT_LYPRIO_KEY);
+        assert!(lyprio_valid_base_url(url));
+        assert_eq!(crate::crypto::base64_decode(key).unwrap().len(), 32);
+
+        opts.lyprio_url = " https://lyrics.example.com/ ".to_string();
+        opts.lyprio_key = " custom ".to_string();
+        assert_eq!(
+            lyprio_endpoint(&opts),
+            ("https://lyrics.example.com", "custom")
+        );
+    }
+
+    #[test]
+    fn lyprio_api_mlx_json_preserves_word_timing() {
+        let body = r#"{"lines":[{"endMs":5045,"startMs":2389,"text":"That's just who I am it's just my radio","words":[{"endMs":2637,"startMs":2389,"text":"That's "},{"endMs":2837,"startMs":2637,"text":"just "},{"endMs":3037,"startMs":2837,"text":"who "},{"endMs":3357,"startMs":3037,"text":"I "},{"endMs":3581,"startMs":3357,"text":"am "},{"endMs":3861,"startMs":3581,"text":"it's "},{"endMs":4125,"startMs":3861,"text":"just "},{"endMs":4469,"startMs":4125,"text":"my "},{"endMs":5045,"startMs":4469,"text":"radio"}]}],"provider":"LYPRIO","song":{"artist":"femtanyl","title":"I MIGHT B3 SICK"},"sourceFormat":"krc","subprovider":"KUGOU","syncType":"word","version":2}"#;
+        let (lines, plain) = lyprio_result_to_lines(
+            "mlx",
+            "word",
+            body,
+            "I MIGHT B3 SICK",
+            "femtanyl",
+            99.0,
+        )
+        .unwrap();
+        assert!(!plain);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(crate::lyrics::timing_kind(&lines), 2);
+        assert_eq!(lines[0].words.len(), 9);
+        assert_eq!(lines[0].words[0].text, "That's");
+        assert!(lines[0].words[0].trailing_space);
     }
 
     #[test]
