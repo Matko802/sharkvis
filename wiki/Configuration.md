@@ -143,6 +143,11 @@ loading status (which provider or fallback step is being tried) and a
 progress bar with the step count. Songs with no lyrics anywhere show a
 dimmed `No Lyrics` line instead.
 
+When the displayed lyric line changes, the previous line slides upward
+out of view while the new line slides in from below with smoothstep
+easing over 320 ms. This applies to both big and normal text styles;
+empty placeholder and `No Lyrics` rows do not animate.
+
 ## Lyrics
 
 Local `.lrc` files under `folder` win first (fuzzy matched on artist

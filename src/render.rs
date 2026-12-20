@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
@@ -5,6 +7,8 @@ use ratatui::widgets::Widget;
 
 use crate::config::DEFAULT_CHARS;
 use crate::lyric_anim::{AnimCell, STATE_LIT, STATE_UNLIT};
+
+const LYRIC_SCROLL_MS: u128 = 320;
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum RenderMode {
@@ -18,6 +22,13 @@ enum BigGlyph {
     Block([u8; 7]),
     Uni(&'static unifont::Glyph),
     Blank,
+}
+
+struct LyricTransition {
+    started: Instant,
+    text: Vec<char>,
+    cells: Vec<AnimCell>,
+    focus: usize,
 }
 
 pub struct Renderer {
@@ -64,6 +75,8 @@ pub struct Renderer {
     text_dim: Vec<bool>,
     text_cells: Vec<AnimCell>,
     focus: usize,
+    transition: Option<LyricTransition>,
+    lyric_seen: bool,
     pub text_left: bool,
     pub text_size: usize,
     pub text_small: bool,
@@ -163,6 +176,32 @@ fn anim_boosts(cells: &[AnimCell], text: &[char]) -> Vec<f32> {
         seg_start = end + 1;
     }
     out
+}
+
+fn scrollable_row(text: &[char], focus: usize) -> bool {
+    let pos = focus.min(text.len());
+    let mut start = pos;
+    while start > 0 && text[start - 1] != '\n' {
+        start -= 1;
+    }
+    let mut end = pos;
+    while end < text.len() && text[end] != '\n' {
+        end += 1;
+    }
+    if end <= start {
+        return false;
+    }
+    let row: String = text[start..end].iter().collect();
+    !row.trim().is_empty() && row != "No Lyrics"
+}
+
+fn lyric_scroll_shifts(rows: usize, elapsed_ms: u128) -> (f32, i32, i32) {
+    let p = (elapsed_ms as f32 / LYRIC_SCROLL_MS as f32).clamp(0.0, 1.0);
+    let eased = p * p * (3.0 - 2.0 * p);
+    let travel = (rows as f32 * 0.75).round().max(1.0);
+    let old_shift = -(eased * travel).round() as i32;
+    let new_shift = ((1.0 - eased) * travel).round() as i32;
+    (p, old_shift, new_shift)
 }
 
 impl Renderer {
@@ -372,6 +411,8 @@ impl Renderer {
             text_dim: Vec::new(),
             text_cells: Vec::new(),
             focus: 0,
+            transition: None,
+            lyric_seen: false,
             text_left: false,
             text_size: 1,
             text_small: false,
@@ -393,6 +434,7 @@ impl Renderer {
         self.osc_glow = vec![0; rows * cols];
         self.row_col = vec![Color::Reset; rows];
         self.grad_sig = (0, 0, false, 0, 100, None);
+        self.transition = None;
     }
 
     pub fn set_offset(&mut self, x_off: usize) {
@@ -404,6 +446,8 @@ impl Renderer {
             return;
         }
         self.mode = m;
+        self.transition = None;
+        self.lyric_seen = false;
         if m == RenderMode::Oscilloscope {
             self.osc_glow.fill(0);
         }
@@ -429,6 +473,8 @@ impl Renderer {
             self.text = v;
             self.text_dim.clear();
             self.text_cells.clear();
+            self.transition = None;
+            self.lyric_seen = false;
         }
     }
 
@@ -532,12 +578,37 @@ impl Renderer {
                 cells.push(cell);
             }
         }
-        if self.text != text || self.text_dim != dim || self.text_cells != cells {
+        let text_changed = self.text != text;
+        if self.text != text
+            || self.text_dim != dim
+            || self.text_cells != cells
+            || self.focus != focus
+        {
+            if text_changed
+                && self.mode == RenderMode::Lyrics
+                && self.lyric_seen
+                && scrollable_row(&self.text, self.focus)
+                && scrollable_row(&text, focus)
+            {
+                self.transition = Some(LyricTransition {
+                    started: Instant::now(),
+                    text: std::mem::take(&mut self.text),
+                    cells: std::mem::take(&mut self.text_cells),
+                    focus: self.focus,
+                });
+            } else if text_changed {
+                self.transition = None;
+            }
             self.text = text;
             self.text_dim = dim;
             self.text_cells = cells;
             self.focus = focus;
         }
+        self.lyric_seen = true;
+    }
+
+    pub fn lyrics_scrolling(&self) -> bool {
+        self.transition.is_some()
     }
 
     pub fn set_wave(&mut self, sample_rate: u32) {
@@ -1216,18 +1287,68 @@ impl Renderer {
 
     fn draw_small_text(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
         let rows = self.rows;
-        let cols = self.cols;
         if rows == 0 || region_w == 0 {
             return;
         }
         self.clear_region(buf, x_start, region_w);
-        let text = self.text.clone();
+        self.row_colors();
+        if let Some(mut tr) = self.transition.take() {
+            let elapsed = tr.started.elapsed().as_millis();
+            let (p, old_shift, new_shift) = lyric_scroll_shifts(rows, elapsed);
+            if p < 1.0 {
+                self.draw_small_text_content(
+                    x_start,
+                    region_w,
+                    buf,
+                    &tr.text,
+                    &tr.cells,
+                    tr.focus,
+                    old_shift,
+                );
+            }
+            let text = std::mem::take(&mut self.text);
+            let cells = std::mem::take(&mut self.text_cells);
+            let focus = self.focus;
+            self.draw_small_text_content(
+                x_start,
+                region_w,
+                buf,
+                &text,
+                &cells,
+                focus,
+                if p < 1.0 { new_shift } else { 0 },
+            );
+            self.text = text;
+            self.text_cells = cells;
+            if p < 1.0 {
+                self.transition = Some(tr);
+            }
+        } else {
+            let text = std::mem::take(&mut self.text);
+            let cells = std::mem::take(&mut self.text_cells);
+            let focus = self.focus;
+            self.draw_small_text_content(x_start, region_w, buf, &text, &cells, focus, 0);
+            self.text = text;
+            self.text_cells = cells;
+        }
+    }
+
+    fn draw_small_text_content(
+        &mut self,
+        x_start: usize,
+        region_w: usize,
+        buf: &mut Buffer,
+        text: &[char],
+        anim_cells: &[AnimCell],
+        focus: usize,
+        y_shift: i32,
+    ) {
+        let rows = self.rows;
+        let cols = self.cols;
         if text.is_empty() {
             return;
         }
-        self.row_colors();
-        let anim_cells = self.text_cells.clone();
-        let boosts = anim_boosts(&anim_cells, &text);
+        let boosts = anim_boosts(anim_cells, text);
         let mut paras: Vec<(usize, usize)> = Vec::new();
         let mut start = 0;
         for (i, c) in text.iter().enumerate() {
@@ -1270,7 +1391,7 @@ impl Renderer {
         let box_w = em_h * 6.0 / 7.0;
         let cur_span = spans
             .iter()
-            .position(|&(s, e)| self.focus >= s && self.focus < e)
+            .position(|&(s, e)| focus >= s && focus < e)
             .unwrap_or(0);
         let max_up = spans
             .get(cur_span)
@@ -1294,9 +1415,12 @@ impl Renderer {
                 y += headroom;
             }
             let line = &text[s..e];
-            let base_y = y;
+            let base_y = y as i32 + y_shift;
             y += 1;
-            if base_y >= rows {
+            if base_y < 0 {
+                continue;
+            }
+            if base_y >= rows as i32 {
                 break;
             }
             let cells: usize = line.iter().map(|&c| Self::cell_width(c)).sum();
@@ -1311,7 +1435,7 @@ impl Renderer {
                 let cell = anim_cells.get(s + off).copied().unwrap_or_default();
                 let (dx, dy) = cell_motion(cell, em_h, box_w);
                 let xd = cx as i32 + dx;
-                let yd = base_y as i32 + dy;
+                let yd = base_y + dy;
                 if xd >= x_start as i32
                     && xd + w as i32 <= x_end as i32
                     && yd >= 0
@@ -1323,7 +1447,7 @@ impl Renderer {
                     } else {
                         boosts.get(s + off).copied().unwrap_or(0.0)
                     };
-                    let fg = highlight_color(self.row_col[base_y], boost);
+                    let fg = highlight_color(self.row_col[base_y as usize], boost);
                     let sym = c.encode_utf8(&mut enc);
                     put_cell(buf, xd as usize, yd as usize, sym, fg, modifier);
                 }
@@ -1334,19 +1458,70 @@ impl Renderer {
 
     fn draw_text(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
         let rows = self.rows;
-        let cols = self.cols;
         if rows == 0 || region_w == 0 {
             return;
         }
         self.clear_region(buf, x_start, region_w);
-        let text = self.text.clone();
+        self.row_colors();
+        if let Some(mut tr) = self.transition.take() {
+            let elapsed = tr.started.elapsed().as_millis();
+            let (p, old_shift, new_shift) = lyric_scroll_shifts(rows, elapsed);
+            if p < 1.0 {
+                self.draw_text_content(
+                    x_start,
+                    region_w,
+                    buf,
+                    &tr.text,
+                    &tr.cells,
+                    tr.focus,
+                    old_shift,
+                );
+            }
+            let text = std::mem::take(&mut self.text);
+            let cells = std::mem::take(&mut self.text_cells);
+            let focus = self.focus;
+            self.draw_text_content(
+                x_start,
+                region_w,
+                buf,
+                &text,
+                &cells,
+                focus,
+                if p < 1.0 { new_shift } else { 0 },
+            );
+            self.text = text;
+            self.text_cells = cells;
+            if p < 1.0 {
+                self.transition = Some(tr);
+            }
+        } else {
+            let text = std::mem::take(&mut self.text);
+            let cells = std::mem::take(&mut self.text_cells);
+            let focus = self.focus;
+            self.draw_text_content(x_start, region_w, buf, &text, &cells, focus, 0);
+            self.text = text;
+            self.text_cells = cells;
+        }
+    }
+
+    fn draw_text_content(
+        &mut self,
+        x_start: usize,
+        region_w: usize,
+        buf: &mut Buffer,
+        text: &[char],
+        cells: &[AnimCell],
+        focus: usize,
+        y_shift: i32,
+    ) {
+        let rows = self.rows;
+        let cols = self.cols;
         let m = text.len();
         if m == 0 {
             return;
         }
-        self.row_colors();
         let ys = self.yscale.max(1);
-        let (s, lines) = Self::layout_text(&text, region_w, rows, self.focus, self.text_size, ys);
+        let (s, lines) = Self::layout_text(text, region_w, rows, focus, self.text_size, ys);
         if lines.is_empty() {
             return;
         }
@@ -1361,8 +1536,7 @@ impl Renderer {
         }
         let x_end = (x_start + region_w).min(cols);
         let full = self.render_glyph(8).to_string();
-        let cells = self.text_cells.clone();
-        let boosts = anim_boosts(&cells, &text);
+        let boosts = anim_boosts(cells, text);
         let any_motion = cells.iter().any(|c| {
             c.lift > 0.02 || c.pulse > 0.02 || c.active > 0.02 || c.shift.abs() > 0.02
         });
@@ -1425,16 +1599,16 @@ impl Renderer {
                 let (dx, dy) = cell_motion(cell, em_h, box_w as f32);
                 for gr in 0..lh {
                     for pr in 0..sy {
-                        let base_y = y0 + gr * sy + pr;
-                        if base_y >= rows {
+                        let base_y = y0 as i32 + (gr * sy + pr) as i32 + y_shift;
+                        if base_y < 0 || base_y >= rows as i32 {
                             continue;
                         }
-                        let yd = base_y as i32 + dy;
+                        let yd = base_y + dy;
                         if yd < 0 || yd >= rows as i32 {
                             continue;
                         }
                         let y = yd as usize;
-                        let fg = highlight_color(self.row_col[base_y], boost);
+                        let fg = highlight_color(self.row_col[base_y as usize], boost);
                         for px in 0..box_w {
                             let xd = x0 as i32 + px as i32 + dx;
                             if xd < x_start as i32 || xd >= x_end as i32 {
@@ -2525,6 +2699,85 @@ mod tests {
         let mut moving = blank(&r);
         r.draw_small_text(0, 80, &mut moving);
         assert!(first_row(&moving) < rest, "active syllable must lift upward");
+    }
+
+    #[test]
+    fn lyric_change_scrolls_small_text() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.mode = RenderMode::Lyrics;
+        r.text_small = true;
+        r.grad_lo = 0;
+        r.grad_hi = 0;
+        r.set_anim_cells(&[(
+            "old words".to_string(),
+            true,
+            vec![AnimCell::default(); 9],
+        )]);
+        assert!(!r.lyrics_scrolling());
+        r.set_anim_cells(&[(
+            "new words".to_string(),
+            true,
+            vec![AnimCell::default(); 9],
+        )]);
+        assert!(r.lyrics_scrolling());
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        let rows: Vec<String> = (0..r.rows).map(|y| row_text(&buf, y)).collect();
+        assert!(rows.iter().any(|s| s.contains("old words")));
+        assert!(rows.iter().all(|s| !s.contains("new words")));
+        if let Some(tr) = r.transition.as_mut() {
+            tr.started = std::time::Instant::now() - std::time::Duration::from_millis(1000);
+        }
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        let rows: Vec<String> = (0..r.rows).map(|y| row_text(&buf, y)).collect();
+        assert!(rows.iter().all(|s| !s.contains("old words")));
+        assert!(rows.iter().any(|s| s.contains("new words")));
+        assert!(!r.lyrics_scrolling());
+    }
+
+    #[test]
+    fn lyric_change_scrolls_big_text() {
+        let mut r = Renderer::new(40, 80, 2, 1, 8);
+        r.mode = RenderMode::Lyrics;
+        r.text_size = 0;
+        r.grad_lo = 0;
+        r.grad_hi = 0;
+        r.set_anim_cells(&[("A".to_string(), true, vec![AnimCell::default()])]);
+        let mut old_buf = blank(&r);
+        r.draw_text(0, 80, &mut old_buf);
+        r.set_anim_cells(&[("B".to_string(), true, vec![AnimCell::default()])]);
+        assert!(r.lyrics_scrolling());
+        let mut start_buf = blank(&r);
+        r.draw_text(0, 80, &mut start_buf);
+        assert_eq!(start_buf, old_buf);
+        if let Some(tr) = r.transition.as_mut() {
+            tr.started = std::time::Instant::now() - std::time::Duration::from_millis(1000);
+        }
+        let mut done_buf = blank(&r);
+        r.draw_text(0, 80, &mut done_buf);
+        assert!(!r.lyrics_scrolling());
+        let mut reference = Renderer::new(40, 80, 2, 1, 8);
+        reference.text_size = 0;
+        reference.grad_lo = 0;
+        reference.grad_hi = 0;
+        reference.set_anim_cells(&[("B".to_string(), true, vec![AnimCell::default()])]);
+        let mut expected = blank(&reference);
+        reference.draw_text(0, 80, &mut expected);
+        assert_eq!(done_buf, expected);
+    }
+
+    #[test]
+    fn lyric_scroll_ignores_empty_and_no_lyrics_rows() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.mode = RenderMode::Lyrics;
+        r.text_small = true;
+        r.set_anim_cells(&[("No Lyrics".to_string(), false, Vec::new())]);
+        r.set_anim_cells(&[("old".to_string(), true, vec![AnimCell::default(); 3])]);
+        assert!(!r.lyrics_scrolling());
+        r.set_anim_cells(&[("".to_string(), true, Vec::new())]);
+        r.set_anim_cells(&[("new".to_string(), true, vec![AnimCell::default(); 3])]);
+        assert!(!r.lyrics_scrolling());
     }
 
     #[test]

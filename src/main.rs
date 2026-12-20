@@ -1383,7 +1383,7 @@ fn main() {
                     }
                 }
             } else if rnd.mode == RenderMode::Lyrics {
-                need_draw = n > 0;
+                need_draw = n > 0 || rnd.lyrics_scrolling();
                 if !need_draw
                     && rnd.loading
                     && last_static_draw.elapsed() >= Duration::from_millis(120)
