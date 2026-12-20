@@ -1316,7 +1316,7 @@ impl SettingsUi {
         } else {
             let w = table_area.width as usize;
             let lw = LABEL_W.min(w.saturating_sub(8)).max(1);
-            vec![Constraint::Length(lw as u16), Constraint::Min(8)]
+            vec![Constraint::Length(lw as u16), Constraint::Min(7)]
         };
         let gauge_w = if three {
             let fixed = (LABEL_W + 1) + 13 + 2;
