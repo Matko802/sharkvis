@@ -391,7 +391,20 @@ impl Renderer {
     }
 
     fn row_colors(&mut self) {
-        let sig = (
+        let unchanged = self.grad_sig.0 == self.grad_lo
+            && self.grad_sig.1 == self.grad_hi
+            && self.grad_sig.2 == self.color_256
+            && self.grad_sig.3 == self.rows
+            && self.grad_sig.4 == self.grad_amt
+            && match (&self.grad_sig.5, &self.grad_idx) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            };
+        if unchanged {
+            return;
+        }
+        self.grad_sig = (
             self.grad_lo,
             self.grad_hi,
             self.color_256,
@@ -399,10 +412,6 @@ impl Renderer {
             self.grad_amt,
             self.grad_idx.clone(),
         );
-        if self.grad_sig == sig {
-            return;
-        }
-        self.grad_sig = sig;
         for y in 0..self.rows {
             self.row_col[y] = self.bar_color((self.rows - 1 - y) as u32, self.rows as u32);
         }
@@ -1264,12 +1273,12 @@ impl Renderer {
         }
         let bar_w = (avail - count_w).min(32).max(1);
         let filled = (bar_w * step.min(total) + total - 1) / total;
-        let full = self.render_glyph(8).to_string();
+        let full = self.render_glyph(8);
         let lead = avail.saturating_sub(bar_w + count_w) / 2;
         let x0 = x_start + lead;
         for i in 0..bar_w {
             let modifier = if i < filled { Modifier::empty() } else { Modifier::DIM };
-            put_cell(buf, x0 + i, y, &full, self.row_col[y], modifier);
+            put_cell(buf, x0 + i, y, full, self.row_col[y], modifier);
         }
         let mut cx = x0 + bar_w;
         let mut enc = [0u8; 4];
@@ -1305,7 +1314,7 @@ impl Renderer {
         let ox = x_start + region_w.saturating_sub(2 * px + bw) / 2;
         let oy = rows.saturating_sub(2 * py + bh) / 2;
         let x_end = (x_start + region_w).min(cols);
-        let full = self.render_glyph(8).to_string();
+        let full = self.render_glyph(8);
         for (i, &(gc, gr)) in POS.iter().enumerate() {
             let on = i == active;
             let modifier = if on { Modifier::empty() } else { Modifier::DIM };
@@ -1321,7 +1330,7 @@ impl Renderer {
                     if x >= x_end {
                         break;
                     }
-                    put_cell(buf, x, y, &full, self.row_col[y], modifier);
+                    put_cell(buf, x, y, full, self.row_col[y], modifier);
                 }
             }
         }
@@ -1586,7 +1595,7 @@ impl Renderer {
             total_h += Self::line_height(line, &heights) * sy;
         }
         let x_end = (x_start + region_w).min(cols);
-        let full = self.render_glyph(8).to_string();
+        let full = self.render_glyph(8);
         let boosts = anim_boosts(cells, text);
         let any_motion = cells.iter().any(|c| {
             c.lift > 0.02
@@ -1694,7 +1703,7 @@ impl Renderer {
                             let py = gr * sy + pr;
                             let on = Self::glyph_draw_on(g, px, py, *w, lh, s, sy);
                             if on {
-                                put_cell(buf, xd as usize, y, &full, fg, modifier);
+                                put_cell(buf, xd as usize, y, full, fg, modifier);
                             }
                         }
                     }
@@ -1889,7 +1898,7 @@ impl Renderer {
             pr = Some(yr);
         }
 
-        let glyph = self.render_glyph(8).to_string();
+        let glyph = self.render_glyph(8);
         for y in 0..self.rows {
             let yy = y as i64;
             let colr = self.row_col[y];
@@ -1897,7 +1906,7 @@ impl Renderer {
                 if (yy >= self.sc_lo[c] && yy <= self.sc_hi[c])
                     || (yy >= self.sc_lo2[c] && yy <= self.sc_hi2[c])
                 {
-                    put_cell(buf, x_start + c, y, &glyph, colr, Modifier::empty());
+                    put_cell(buf, x_start + c, y, glyph, colr, Modifier::empty());
                 }
             }
         }
@@ -2001,13 +2010,13 @@ impl Renderer {
         }
 
         let x_end = (x_start + region_w).min(cols);
-        let glyph = self.render_glyph(8).to_string();
+        let glyph = self.render_glyph(8);
         for y in 0..rows {
             let colr = self.row_col[y];
             for x in x_start..x_end {
                 let idx = y * cols + x;
                 if idx < self.osc_glow.len() && self.osc_glow[idx] != 0 {
-                    put_cell(buf, x, y, &glyph, colr, Modifier::empty());
+                    put_cell(buf, x, y, glyph, colr, Modifier::empty());
                 }
             }
         }

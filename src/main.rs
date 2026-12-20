@@ -38,7 +38,7 @@ use crate::audio::Audio;
 use crate::config::{config_default_path, config_load, config_save, colors_mode, Config};
 use crate::cover::CoverWorker;
 use crate::dsp::Dsp;
-use crate::lyrics::{FetchOpts, LyricWorker};
+use crate::lyrics::{FetchOpts, LyricRow, LyricWorker};
 use crate::mpris::{Track, TrackWorker};
 use crate::render::{RenderMode, Renderer, RendererWidget};
 use crate::settings::{SettingsUi, SettingsWidget, CH_AUDIO, CH_DSP};
@@ -726,7 +726,18 @@ fn main() {
     let mut last_color_stamp: Option<(std::time::SystemTime, u64)> = None;
     let mut lyric = LyricWorker::new();
     let mut track = Track::default();
-    let mut last_lyric_shown = String::new();
+    let mut last_lyric_rows: Vec<LyricRow> = Vec::new();
+    let mut last_mpris_players: Option<String> = None;
+    let mut fetch_opts = FetchOpts {
+        local_folder: cfg.lyrics_folder.clone(),
+        provider_order: cfg.provider_order.clone(),
+        prefer_word_synced: cfg.prefer_word_synced,
+        album: String::new(),
+        lyprio_url: cfg.lyprio_url.clone(),
+        lyprio_key: cfg.lyprio_key.clone(),
+        video_id: String::new(),
+    };
+    let mut last_video_src: (String, String) = (String::new(), String::new());
     let mut last_loading_shown = String::new();
     let mut last_provider_shown = String::new();
     let mut search_buf: Option<String> = None;
@@ -1091,8 +1102,8 @@ fn main() {
                 }
             }
 
-            let ends = match rnd.grad_idx.clone() {
-                Some((lo, hi)) => crate::state::LiveEnds::Idx(lo, hi),
+            let ends = match rnd.grad_idx.as_ref() {
+                Some((lo, hi)) => crate::state::LiveEnds::Idx(lo.as_str(), hi.as_str()),
                 _ => {
                     let lo_u = rnd.grad_lo;
                     let hi_u = rnd.grad_hi;
@@ -1149,13 +1160,16 @@ fn main() {
         }
         let need_lyrics = rnd.mode == RenderMode::Lyrics;
         let need_cover = colors_mode(&cfg.colors) == 2;
-        let allow: Vec<String> = cfg
-            .mpris_players
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        track_worker.set_allow(allow);
+        if last_mpris_players.as_deref() != Some(cfg.mpris_players.as_str()) {
+            last_mpris_players = Some(cfg.mpris_players.clone());
+            let allow: Vec<String> = cfg
+                .mpris_players
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            track_worker.set_allow(allow);
+        }
         track_worker.set_want_pos(need_lyrics);
         if need_lyrics || need_cover {
             while let Some(t) = track_worker.poll() {
@@ -1165,20 +1179,36 @@ fn main() {
                 track = t;
             }
             if need_lyrics {
-                lyric.update(
-                    &track,
-                    &FetchOpts {
-                        local_folder: cfg.lyrics_folder.clone(),
-                        provider_order: cfg.provider_order.clone(),
-                        prefer_word_synced: cfg.prefer_word_synced,
-                        album: track.album.clone(),
-                        lyprio_url: cfg.lyprio_url.clone(),
-                        lyprio_key: cfg.lyprio_key.clone(),
-                        video_id: crate::lyrics::video_id_from(&track.art_url)
-                            .or_else(|| crate::lyrics::video_id_from(&track.url))
-                            .unwrap_or_default(),
-                    },
-                );
+                if fetch_opts.local_folder != cfg.lyrics_folder {
+                    fetch_opts.local_folder.clear();
+                    fetch_opts.local_folder.push_str(&cfg.lyrics_folder);
+                }
+                if fetch_opts.provider_order != cfg.provider_order {
+                    fetch_opts.provider_order.clone_from(&cfg.provider_order);
+                }
+                fetch_opts.prefer_word_synced = cfg.prefer_word_synced;
+                if fetch_opts.album != track.album {
+                    fetch_opts.album.clear();
+                    fetch_opts.album.push_str(&track.album);
+                }
+                if fetch_opts.lyprio_url != cfg.lyprio_url {
+                    fetch_opts.lyprio_url.clear();
+                    fetch_opts.lyprio_url.push_str(&cfg.lyprio_url);
+                }
+                if fetch_opts.lyprio_key != cfg.lyprio_key {
+                    fetch_opts.lyprio_key.clear();
+                    fetch_opts.lyprio_key.push_str(&cfg.lyprio_key);
+                }
+                if last_video_src.0 != track.art_url || last_video_src.1 != track.url {
+                    last_video_src.0.clear();
+                    last_video_src.0.push_str(&track.art_url);
+                    last_video_src.1.clear();
+                    last_video_src.1.push_str(&track.url);
+                    fetch_opts.video_id = crate::lyrics::video_id_from(&track.art_url)
+                        .or_else(|| crate::lyrics::video_id_from(&track.url))
+                        .unwrap_or_default();
+                }
+                lyric.update(&track, &fetch_opts);
             }
         }
         if need_cover {
@@ -1250,18 +1280,8 @@ fn main() {
         }
         if rnd.mode == RenderMode::Lyrics {
             let rows = lyric.display_rows(&track, cfg.text_style == "normal");
-            let shown: String = rows
-                .iter()
-                .map(|r| {
-                    format!(
-                        "{}|{}|{}|{}|{}|{:?}",
-                        r.text, r.current, r.lit, r.hot_start, r.hot_end, r.cells
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if shown != last_lyric_shown {
-                last_lyric_shown = shown;
+            if rows != last_lyric_rows {
+                last_lyric_rows = rows.clone();
                 force_draw = true;
             }
             let focus_offsets: Vec<usize> = rows

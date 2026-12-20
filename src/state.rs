@@ -2,9 +2,9 @@ use std::time::{Duration, Instant};
 
 const WRITE_EVERY: Duration = Duration::from_millis(50);
 
-pub enum LiveEnds {
+pub enum LiveEnds<'a> {
     Rgb((u8, u8, u8), (u8, u8, u8)),
-    Idx(String, String),
+    Idx(&'a str, &'a str),
 }
 
 pub struct StateWriter {
@@ -38,7 +38,7 @@ impl StateWriter {
         }
     }
 
-    pub fn update(&mut self, energy: f64, bass: f64, left: f64, right: f64, ends: &LiveEnds, sens: f64, grad_amt: u32) {
+    pub fn update(&mut self, energy: f64, bass: f64, left: f64, right: f64, ends: &LiveEnds<'_>, sens: f64, grad_amt: u32) {
         let now = Instant::now();
         let dt = self
             .last_tick
@@ -49,13 +49,13 @@ impl StateWriter {
         let e = energy.clamp(0.0, 1.0);
         let beat = self.tracker.step(e, bass.clamp(0.0, 1.0), dt);
 
+        if self.last_write.is_some_and(|t| now.duration_since(t) < WRITE_EVERY) {
+            return;
+        }
         let path = match &self.path {
             Some(p) => p.clone(),
             None => return,
         };
-        if self.last_write.is_some_and(|t| now.duration_since(t) < WRITE_EVERY) {
-            return;
-        }
         self.last_write = Some(now);
 
         if !self.dir_ready {
@@ -96,8 +96,8 @@ impl StateWriter {
                     .unwrap_or((255, 255, 255));
                 (
                     format!("#{:02x}{:02x}{:02x}", r, g, b),
-                    lo.clone(),
-                    hi.clone(),
+                    lo.to_string(),
+                    hi.to_string(),
                 )
             }
         };
@@ -766,7 +766,7 @@ mod tests {
         let mut w = StateWriter::new();
         w.path = Some(path.clone());
         w.dir_ready = true;
-        let ends = LiveEnds::Idx("34".to_string(), "36".to_string());
+        let ends = LiveEnds::Idx("34", "36");
         w.update(0.2, 0.2, 0.2, 0.2, &ends, 100.0, 100);
         std::thread::sleep(std::time::Duration::from_millis(60));
         w.update(0.8, 0.8, 0.8, 0.8, &ends, 100.0, 100);

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -2207,7 +2208,7 @@ fn fetch_search_plain(artist: &str, title: &str, duration: f64) -> Option<Vec<Ly
     best_plain(&hits, artist, title, duration)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct LyricRow {
     pub text: String,
     pub current: bool,
@@ -2256,6 +2257,12 @@ fn word_ranges(line: &LyricLine) -> Vec<(usize, usize)> {
     out
 }
 
+struct CachedLineAnim {
+    idx: usize,
+    style: AnimStyle,
+    plan: crate::lyric_anim::LineAnim,
+}
+
 pub struct LyricWorker {
     key: String,
     cache_key: String,
@@ -2274,6 +2281,15 @@ pub struct LyricWorker {
     frozen: Option<f64>,
     word_sync: bool,
     anim_style: AnimStyle,
+    anim_cache: RefCell<Option<CachedLineAnim>>,
+    meta_present: bool,
+    meta_artist: String,
+    meta_title: String,
+    meta_url: String,
+    meta_manual: Option<(String, String)>,
+    meta_order: Vec<String>,
+    meta_word: bool,
+    meta_opt_url: String,
     provider: String,
 }
 
@@ -2298,6 +2314,15 @@ impl LyricWorker {
             frozen: None,
             word_sync: false,
             anim_style: AnimStyle::Apple,
+            anim_cache: RefCell::new(None),
+            meta_present: false,
+            meta_artist: String::new(),
+            meta_title: String::new(),
+            meta_url: String::new(),
+            meta_manual: None,
+            meta_order: Vec::new(),
+            meta_word: false,
+            meta_opt_url: String::new(),
             provider: String::new(),
         }
     }
@@ -2307,7 +2332,10 @@ impl LyricWorker {
     }
 
     pub(crate) fn set_anim_style(&mut self, style: AnimStyle) {
-        self.anim_style = style;
+        if self.anim_style != style {
+            self.anim_style = style;
+            self.anim_cache.borrow_mut().take();
+        }
     }
 
     pub fn set_follow(&mut self, on: bool, pos: f64) {
@@ -2329,7 +2357,7 @@ impl LyricWorker {
             return;
         }
         self.manual = Some((a, t));
-        self.lines.clear();
+        self.lines.clear(); self.anim_cache.borrow_mut().take();
         self.provider.clear();
         self.rx = None;
         self.status = None;
@@ -2338,7 +2366,7 @@ impl LyricWorker {
     }
 
     pub fn force_reload(&mut self) {
-        self.lines.clear();
+        self.lines.clear(); self.anim_cache.borrow_mut().take();
         self.provider.clear();
         self.rx = None;
         self.status = None;
@@ -2378,7 +2406,7 @@ impl LyricWorker {
     pub fn reset(&mut self) {
         self.key.clear();
         self.cache_key.clear();
-        self.lines.clear();
+        self.lines.clear(); self.anim_cache.borrow_mut().take();
         self.provider.clear();
         self.rx = None;
         self.status = None;
@@ -2469,7 +2497,7 @@ impl LyricWorker {
                                 let cached = parse_cached_lrc(&text);
                                 if !cached.is_empty() {
                                     self.provider = parse_cached_provider(&text);
-                                    self.lines = cached;
+                                    self.lines = cached; self.anim_cache.borrow_mut().take();
                                     let _ = std::fs::remove_file(dead_path(&path));
                                     restored = true;
                                 }
@@ -2478,17 +2506,40 @@ impl LyricWorker {
                         if !restored {
                             self.dead.insert(self.cache_key.clone());
                             self.provider.clear();
-                            self.lines = lines;
+                            self.lines = lines; self.anim_cache.borrow_mut().take();
                         }
                     } else {
                         self.provider = provider;
-                        self.lines = lines;
+                        self.lines = lines; self.anim_cache.borrow_mut().take();
                     }
                 } else if lines.is_empty() {
                     self.dead.insert(k);
                 }
             }
         }
+        let meta_same = self.meta_present == track.present
+            && self.meta_artist == track.artist
+            && self.meta_title == track.title
+            && self.meta_url == track.url
+            && self.meta_manual == self.manual
+            && self.meta_order == opts.provider_order
+            && self.meta_word == opts.prefer_word_synced
+            && self.meta_opt_url == opts.lyprio_url;
+        if meta_same && (!self.lines.is_empty() || self.rx.is_some()) {
+            return;
+        }
+        self.meta_present = track.present;
+        self.meta_artist.clear();
+        self.meta_artist.push_str(&track.artist);
+        self.meta_title.clear();
+        self.meta_title.push_str(&track.title);
+        self.meta_url.clear();
+        self.meta_url.push_str(&track.url);
+        self.meta_manual.clone_from(&self.manual);
+        self.meta_order.clone_from(&opts.provider_order);
+        self.meta_word = opts.prefer_word_synced;
+        self.meta_opt_url.clear();
+        self.meta_opt_url.push_str(&opts.lyprio_url);
         let tkey = track.key();
         if !tkey.is_empty() && !self.last_track.is_empty() && tkey != self.last_track {
             self.last_track = tkey.clone();
@@ -2516,7 +2567,7 @@ impl LyricWorker {
             let changed_provider = !self.cache_key.is_empty() && cache_key != self.cache_key;
             self.key = key.clone();
             self.cache_key = cache_key;
-            self.lines.clear();
+            self.lines.clear(); self.anim_cache.borrow_mut().take();
             self.provider.clear();
             self.rx = None;
             self.status = None;
@@ -2541,7 +2592,7 @@ impl LyricWorker {
                 let provider = parse_cached_provider(&text);
                 if !lines.is_empty() && !provider.is_empty() {
                     self.provider = provider;
-                    self.lines = lines;
+                    self.lines = lines; self.anim_cache.borrow_mut().take();
                     self.status = None;
                     return;
                 }
@@ -2716,7 +2767,20 @@ impl LyricWorker {
                 hot = Some(i);
             }
         }
-        let cells = crate::lyric_anim::line_cells_style(line, pos, self.anim_style);
+        let cells = {
+            let mut cache = self.anim_cache.borrow_mut();
+            let reuse = cache
+                .as_ref()
+                .is_some_and(|c| c.idx == idx && c.style == self.anim_style);
+            if !reuse {
+                *cache = Some(CachedLineAnim {
+                    idx,
+                    style: self.anim_style,
+                    plan: crate::lyric_anim::prepare_line(line, self.anim_style),
+                });
+            }
+            cache.as_ref().unwrap().plan.cells(pos)
+        };
         match hot {
             Some(k) => {
                 let (start, end) = ranges.get(k).copied().unwrap_or((len, len));
@@ -3022,6 +3086,15 @@ mod worker_tests {
             frozen: None,
             word_sync: true,
             anim_style: AnimStyle::Apple,
+            anim_cache: RefCell::new(None),
+            meta_present: false,
+            meta_artist: String::new(),
+            meta_title: String::new(),
+            meta_url: String::new(),
+            meta_manual: None,
+            meta_order: Vec::new(),
+            meta_word: false,
+            meta_opt_url: String::new(),
             provider: String::new(),
         }
     }
