@@ -21,45 +21,7 @@ pub enum RenderMode {
 enum BigGlyph {
     Block([u8; 7]),
     Uni(&'static unifont::Glyph),
-    Scaled([u16; 16], usize),
     Blank,
-}
-
-fn is_small_kana(c: char) -> bool {
-    let cp = c as u32;
-    matches!(
-        cp,
-        0x3041
-            | 0x3043
-            | 0x3045
-            | 0x3047
-            | 0x3049
-            | 0x3063
-            | 0x3083
-            | 0x3085
-            | 0x3087
-            | 0x308E
-            | 0x3095
-            | 0x3096
-            | 0x309D
-            | 0x309E
-            | 0x30A1
-            | 0x30A3
-            | 0x30A5
-            | 0x30A7
-            | 0x30A9
-            | 0x30C3
-            | 0x30E3
-            | 0x30E5
-            | 0x30E7
-            | 0x30EE
-            | 0x30F5
-            | 0x30F6
-            | 0x30FD
-            | 0x30FE
-            | 0x31F0..=0x31FF
-            | 0xFF67..=0xFF6F
-    )
 }
 
 struct LyricTransition {
@@ -927,60 +889,6 @@ impl Renderer {
         })
     }
 
-    fn normalize_glyph(gl: &unifont::Glyph) -> Option<[u16; 16]> {
-        let sw = gl.get_width();
-        if sw == 0 || sw > 16 {
-            return None;
-        }
-        let mut min_x = sw;
-        let mut max_x = 0usize;
-        let mut min_y = 16usize;
-        let mut max_y = 0usize;
-        let mut any = false;
-        for y in 0..16 {
-            for x in 0..sw {
-                if gl.get_pixel(x, y) {
-                    any = true;
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
-                }
-            }
-        }
-        if !any {
-            return None;
-        }
-        let iw = max_x - min_x + 1;
-        let ih = max_y - min_y + 1;
-        let max_w = sw.saturating_sub(2).max(1);
-        let max_h = 14usize;
-        let scale = (max_w as f32 / iw as f32).min(max_h as f32 / ih as f32);
-        let tw = ((iw as f32 * scale).round() as usize).clamp(1, max_w);
-        let th = ((ih as f32 * scale).round() as usize).clamp(1, max_h);
-        let ox = (sw - tw) / 2;
-        let oy = (16 - th) / 2;
-        let mut rows = [0u16; 16];
-        for ty in 0..th {
-            let sy0 = min_y + ty * ih / th;
-            let sy1 = (min_y + (ty + 1) * ih / th).max(sy0 + 1).min(max_y + 1);
-            for tx in 0..tw {
-                let sx0 = min_x + tx * iw / tw;
-                let sx1 = (min_x + (tx + 1) * iw / tw).max(sx0 + 1).min(max_x + 1);
-                let mut on = false;
-                for yy in sy0..sy1 {
-                    for xx in sx0..sx1 {
-                        on |= gl.get_pixel(xx, yy);
-                    }
-                }
-                if on {
-                    rows[oy + ty] |= 0x8000u16 >> (ox + tx);
-                }
-            }
-        }
-        Some(rows)
-    }
-
     fn resolve_glyph(c: char) -> (BigGlyph, usize, usize) {
         let g = Self::block_glyph(c);
         if c == ' ' || g.iter().any(|&r| r != 0) {
@@ -990,15 +898,7 @@ impl Renderer {
             return (BigGlyph::Block(Self::block_glyph(b)), 5, 7);
         }
         match unifont::get_glyph(c) {
-            Some(gl) => {
-                let w = (gl.get_width() / 2).max(1);
-                if is_small_kana(c) {
-                    if let Some(rows) = Self::normalize_glyph(gl) {
-                        return (BigGlyph::Scaled(rows, gl.get_width()), w, 8);
-                    }
-                }
-                (BigGlyph::Uni(gl), w, 8)
-            }
+            Some(gl) => (BigGlyph::Uni(gl), gl.get_width(), 16),
             None => (BigGlyph::Blank, 5, 7),
         }
     }
@@ -1018,9 +918,6 @@ impl Renderer {
                 (rows[y - oy] >> (4 - x)) & 1 == 1
             }
             BigGlyph::Uni(gl) => gl.get_pixel(x, y),
-            BigGlyph::Scaled(rows, sw) => {
-                y < 16 && x < *sw && (rows[y] & (0x8000u16 >> x)) != 0
-            }
             BigGlyph::Blank => false,
         }
     }
@@ -1053,26 +950,6 @@ impl Renderer {
                 for yy in y0..y1 {
                     for xx in x0..x1 {
                         on |= gl.get_pixel(xx, yy);
-                    }
-                }
-                on
-            }
-            BigGlyph::Scaled(rows, sw) => {
-                let out_w = w * s;
-                let out_h = lh * sy;
-                if x >= out_w || y >= out_h {
-                    return false;
-                }
-                let src_w = *sw;
-                let src_h = 16usize;
-                let x0 = x * src_w / out_w;
-                let x1 = ((x + 1) * src_w / out_w).max(x0 + 1).min(src_w);
-                let y0 = y * src_h / out_h;
-                let y1 = ((y + 1) * src_h / out_h).max(y0 + 1).min(src_h);
-                let mut on = false;
-                for yy in y0..y1 {
-                    for xx in x0..x1 {
-                        on |= (rows[yy] & (0x8000u16 >> xx)) != 0;
                     }
                 }
                 on
@@ -3145,8 +3022,8 @@ mod tests {
         assert_eq!(Renderer::glyph_wh('A'), (5, 7));
         assert_eq!(Renderer::glyph_wh(' '), (5, 7));
         assert_eq!(Renderer::glyph_wh('é'), (5, 7));
-        assert_eq!(Renderer::glyph_wh('中'), (8, 8));
-        assert_eq!(Renderer::glyph_wh('あ'), (8, 8));
+        assert_eq!(Renderer::glyph_wh('中'), (16, 16));
+        assert_eq!(Renderer::glyph_wh('あ'), (16, 16));
         assert_eq!(Renderer::glyph_wh('Ä'), (5, 7));
         assert_eq!(Renderer::glyph_wh('\u{10FFFF}'), (5, 7));
     }
@@ -3165,7 +3042,7 @@ mod tests {
     fn mixed_line_picks_fitting_scale() {
         let text: Vec<char> = "A中".chars().collect();
         let (s, lines) = Renderer::layout_text(&text, 80, 24, 1, 0, 1);
-        assert_eq!(s, 3);
+        assert_eq!(s, 1);
         assert_eq!(lines, vec![vec![0, 1]]);
     }
 

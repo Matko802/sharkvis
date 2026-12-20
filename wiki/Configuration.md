@@ -157,10 +157,9 @@ The Audio section only appears in modes that visualize audio (`bars`,
 jefetch.
 
 Anything outside the built-in Latin set renders through embedded GNU
-Unifont bitmaps (CJK, Hangul, kana, Cyrillic, Greek, …). Accented
-Latin folds to its base letter (`é` → `E`). Small kana are expanded to
-the full glyph cell so they share the same size and smooth word
-animation as surrounding kana.
+Unifont bitmaps (CJK, Hangul, kana, Cyrillic, Greek, …) at their native
+16×16 cell without downscaling in big mode. Accented Latin folds to its
+base letter (`é` → `E`).
 
 While lyrics load, lyrics mode shows an 8-box cycling ring, the current
 loading status (which provider or fallback step is being tried) and a
