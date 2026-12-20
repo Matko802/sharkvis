@@ -128,7 +128,7 @@ impl Default for Config {
                 .collect(),
             lyric_offset_ms: 0,
             lyrics_folder: String::new(),
-            prefer_word_synced: false,
+            prefer_word_synced: true,
             lyrics_anim: "apple".to_string(),
             lyprio_url: String::new(),
             lyprio_key: String::new(),
@@ -894,7 +894,11 @@ mod tests {
         assert_eq!(c.text_style, "normal");
         assert_eq!(c.provider_order[0].as_str(), "betterlyrics");
         assert_eq!(c.provider_order[1].as_str(), "lrclib");
-        assert_eq!(c.provider_order[2].as_str(), "youtube");
+        assert_eq!(c.provider_order[2].as_str(), "lyprio");
+        assert_eq!(
+            c.provider_order.last().map(String::as_str),
+            Some("youtube")
+        );
         assert_eq!(c.provider_order.len(), crate::lyrics::ALL_PROVIDERS.len());
         assert_eq!(c.lyric_offset_ms, -250);
         assert_eq!(c.chars, b"ab");
@@ -933,7 +937,11 @@ mod tests {
         let mut c = Config::default();
         assert!(config_load(&mut c, path.to_str().unwrap()));
         assert_eq!(c.provider_order[0].as_str(), "lyprio");
-        assert_eq!(c.provider_order[1].as_str(), "youtube");
+        assert_eq!(c.provider_order[1].as_str(), "betterlyrics");
+        assert_eq!(
+            c.provider_order.last().map(String::as_str),
+            Some("youtube")
+        );
         assert_eq!(c.lyprio_url, "https://x");
         assert_eq!(c.lyprio_key, "k");
         let ps = path.to_string_lossy().into_owned();
@@ -982,7 +990,11 @@ mod tests {
         assert_eq!(c3.scroll_anim, "instant");
         assert_eq!(c2.provider_order[0].as_str(), "simpmusic");
         assert_eq!(c2.provider_order[1].as_str(), "lyprio");
-        assert_eq!(c2.provider_order[2].as_str(), "youtube");
+        assert_eq!(c2.provider_order[2].as_str(), "betterlyrics");
+        assert_eq!(
+            c2.provider_order.last().map(String::as_str),
+            Some("youtube")
+        );
         assert_eq!(c2.provider_order.len(), crate::lyrics::ALL_PROVIDERS.len());
         assert!(c2.prefer_word_synced);
         assert_eq!(c2.lyrics_anim, "braccato");

@@ -47,9 +47,10 @@ panel save automatically when you close it.
     "lyrics": {
         "folder": "~/Music",
         "lyrics_anim": "apple",
+        "prefer_word_synced": true,
         "provider_order": [
-            "youtube", "lyprio", "lrcred", "lrclib", "betterlyrics", "unison",
-            "kugou", "paxsenix", "limusic", "simpmusic", "musixmatch"
+            "lyprio", "betterlyrics", "lrcred", "unison", "lrclib", "kugou",
+            "paxsenix", "limusic", "simpmusic", "musixmatch", "youtube"
         ]
     },
     "mpris": {
@@ -133,7 +134,7 @@ gradient from `gradient_low` (left) to `gradient_high` (right).
 |-----|-------|
 | `chars` | Glyph ramp, low to high, shared by every mode: bar symbols, wave and oscilloscope trace cells, big lyric fill, and loading indicators (tools like jefetch mimic these with `chars=sharkvis`) |
 | `text_align` | `"left"` or `"center"` |
-| `text_size` | `1`–`5` scales the letters, `0` means auto fit. An explicit size keeps its scale and crops to a window that follows the current line when taller than the screen |
+| `text_size` | `1`–`5` scales the letters, `0` means auto fit. An explicit size keeps its scale and slides the visible window with the currently sung word when taller or wider than the screen |
 | `text_style` | `"big ahh"` block letters (default), `"normal"` plain small terminal text with a 50-line window around the current line and surrounding lines forced grey |
 
 `scroll_anim` controls how lyric lines scroll: `left` (default) slides
@@ -157,7 +158,9 @@ jefetch.
 
 Anything outside the built-in Latin set renders through embedded GNU
 Unifont bitmaps (CJK, Hangul, kana, Cyrillic, Greek, …). Accented
-Latin folds to its base letter (`é` → `E`).
+Latin folds to its base letter (`é` → `E`). Small kana are expanded to
+the full glyph cell so they share the same size and smooth word
+animation as surrounding kana.
 
 While lyrics load, lyrics mode shows an 8-box cycling ring, the current
 loading status (which provider or fallback step is being tried) and a
@@ -183,15 +186,28 @@ letters without per-letter glow, lift, or bounce. Empty placeholder and
 
 Local `.lrc` files under `folder` win first (fuzzy matched on artist
 plus title). Then configured providers are tried in the `provider_order`
-from settings and the first usable result wins, including YouTube
-subtitles/lyrics via `yt-dlp` (from the player URL when available, else
-a duration-guarded search), alongside
+from settings, including YouTube subtitles/lyrics via `yt-dlp` (from the
+player URL when available, else a duration-guarded search), alongside
 [lrclib.net](https://lrclib.net),
 [Musixmatch](https://www.musixmatch.com), and the rest of the Metrolist
-provider set. Word sync controls word-level animation when the selected
-provider supplies word timings and does not override provider order.
-LRCLIB's Lyricsfile YAML word timings are used when available, falling
-back to line-synced LRC and then plain lyrics.
+provider set. Automatic fetching follows Metrolist: `lyprio`, `lrcred`,
+and `lrclib` are tried first, the remaining configured providers follow
+in order, and `youtube` is always last. Usable results are compared with
+Metrolist's `prefersLyrics` rules: with word sync enabled (the default),
+word-synced beats line-synced beats unsynced; otherwise synced beats
+unsynced, then configured provider order breaks ties. Fetching stops once
+the preferred timing (`word-synced` with word sync on, else
+`line-synced`) is found. YouTube is always kept last in `provider_order`
+and cannot be reordered in settings.
+
+LRCLIB search uses the raw title, optional artist, optional album, and
+integer-second track duration; candidates are filtered for title,
+variants, artist, duration, and non-instrumental lyrics, then ranked like
+Metrolist. A valid `lyricsfile` is read only when `hasWordSync` is true;
+invalid or empty Lyricsfile data falls through to that candidate's
+line-synced LRC and then plain lyrics. In `AUTO` mode `lrcred` and
+`lrclib` make a single attempt; the stripped-title, album-less retry is
+used only outside that single-attempt path.
 
 Lyrics mode shows the winning provider in the bottom-right corner.
 The label and the provider rows in the settings panel use each provider's
@@ -208,7 +224,8 @@ forces a fresh check.
 |-----|-------|
 | `folder` | Where your local `.lrc` files live |
 | `lyrics_anim` | Word-synced animation style: `apple` (default), `braccato`, `expressive`, `simple`, or `none` |
-| `provider_order` | Ordered list of lyric providers. The default matches Metrolist. In settings, expand the `lyrics order` row with Enter or a click to show provider rows, reorder them with ←/→, then collapse the row again with Enter, a click, or ← |
+| `prefer_word_synced` | Prefer word-synced results during automatic selection and word-level animation (default `true`) |
+| `provider_order` | Ordered list of lyric providers. Default: `lyprio`, `betterlyrics`, `lrcred`, `unison`, `lrclib`, `kugou`, `paxsenix`, `limusic`, `simpmusic`, `musixmatch`, `youtube`. Missing providers are appended in that canonical order and `youtube` is always forced last. In settings, expand the `lyrics order` row with Enter or a click to show provider rows, reorder them with ←/→, then collapse the row again with Enter, a click, or ← |
 | `offset_ms` | Nudge sync, `-10000`–`10000` |
 | `players` | Whitelist MPRIS players, first playing match wins (`playerctld` preferred). Empty means any |
 

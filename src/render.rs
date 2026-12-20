@@ -21,7 +21,45 @@ pub enum RenderMode {
 enum BigGlyph {
     Block([u8; 7]),
     Uni(&'static unifont::Glyph),
+    Scaled([u16; 16], usize),
     Blank,
+}
+
+fn is_small_kana(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x3041
+            | 0x3043
+            | 0x3045
+            | 0x3047
+            | 0x3049
+            | 0x3063
+            | 0x3083
+            | 0x3085
+            | 0x3087
+            | 0x308E
+            | 0x3095
+            | 0x3096
+            | 0x309D
+            | 0x309E
+            | 0x30A1
+            | 0x30A3
+            | 0x30A5
+            | 0x30A7
+            | 0x30A9
+            | 0x30C3
+            | 0x30E3
+            | 0x30E5
+            | 0x30E7
+            | 0x30EE
+            | 0x30F5
+            | 0x30F6
+            | 0x30FD
+            | 0x30FE
+            | 0x31F0..=0x31FF
+            | 0xFF67..=0xFF6F
+    )
 }
 
 struct LyricTransition {
@@ -618,6 +656,14 @@ impl Renderer {
     }
 
     pub fn set_anim_cells(&mut self, entries: &[(String, bool, Vec<AnimCell>)]) {
+        self.set_anim_cells_with_focus(entries, None);
+    }
+
+    pub fn set_anim_cells_with_focus(
+        &mut self,
+        entries: &[(String, bool, Vec<AnimCell>)],
+        focus_offsets: Option<&[usize]>,
+    ) {
         let mut text = Vec::new();
         let mut dim = Vec::new();
         let mut cells = Vec::new();
@@ -632,7 +678,12 @@ impl Renderer {
             }
             let cur = *cur || !any_current;
             if cur && !found {
-                focus = text.len();
+                let stored = s.chars().take(512).count();
+                let off = focus_offsets
+                    .and_then(|v| v.get(i).copied())
+                    .unwrap_or(0)
+                    .min(stored.saturating_sub(1));
+                focus = text.len() + off;
                 found = true;
             }
             for (ci, c) in s.chars().take(512).enumerate() {
@@ -876,6 +927,60 @@ impl Renderer {
         })
     }
 
+    fn normalize_glyph(gl: &unifont::Glyph) -> Option<[u16; 16]> {
+        let sw = gl.get_width();
+        if sw == 0 || sw > 16 {
+            return None;
+        }
+        let mut min_x = sw;
+        let mut max_x = 0usize;
+        let mut min_y = 16usize;
+        let mut max_y = 0usize;
+        let mut any = false;
+        for y in 0..16 {
+            for x in 0..sw {
+                if gl.get_pixel(x, y) {
+                    any = true;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if !any {
+            return None;
+        }
+        let iw = max_x - min_x + 1;
+        let ih = max_y - min_y + 1;
+        let max_w = sw.saturating_sub(2).max(1);
+        let max_h = 14usize;
+        let scale = (max_w as f32 / iw as f32).min(max_h as f32 / ih as f32);
+        let tw = ((iw as f32 * scale).round() as usize).clamp(1, max_w);
+        let th = ((ih as f32 * scale).round() as usize).clamp(1, max_h);
+        let ox = (sw - tw) / 2;
+        let oy = (16 - th) / 2;
+        let mut rows = [0u16; 16];
+        for ty in 0..th {
+            let sy0 = min_y + ty * ih / th;
+            let sy1 = (min_y + (ty + 1) * ih / th).max(sy0 + 1).min(max_y + 1);
+            for tx in 0..tw {
+                let sx0 = min_x + tx * iw / tw;
+                let sx1 = (min_x + (tx + 1) * iw / tw).max(sx0 + 1).min(max_x + 1);
+                let mut on = false;
+                for yy in sy0..sy1 {
+                    for xx in sx0..sx1 {
+                        on |= gl.get_pixel(xx, yy);
+                    }
+                }
+                if on {
+                    rows[oy + ty] |= 0x8000u16 >> (ox + tx);
+                }
+            }
+        }
+        Some(rows)
+    }
+
     fn resolve_glyph(c: char) -> (BigGlyph, usize, usize) {
         let g = Self::block_glyph(c);
         if c == ' ' || g.iter().any(|&r| r != 0) {
@@ -887,6 +992,11 @@ impl Renderer {
         match unifont::get_glyph(c) {
             Some(gl) => {
                 let w = (gl.get_width() / 2).max(1);
+                if is_small_kana(c) {
+                    if let Some(rows) = Self::normalize_glyph(gl) {
+                        return (BigGlyph::Scaled(rows, gl.get_width()), w, 8);
+                    }
+                }
                 (BigGlyph::Uni(gl), w, 8)
             }
             None => (BigGlyph::Blank, 5, 7),
@@ -908,6 +1018,9 @@ impl Renderer {
                 (rows[y - oy] >> (4 - x)) & 1 == 1
             }
             BigGlyph::Uni(gl) => gl.get_pixel(x, y),
+            BigGlyph::Scaled(rows, sw) => {
+                y < 16 && x < *sw && (rows[y] & (0x8000u16 >> x)) != 0
+            }
             BigGlyph::Blank => false,
         }
     }
@@ -940,6 +1053,26 @@ impl Renderer {
                 for yy in y0..y1 {
                     for xx in x0..x1 {
                         on |= gl.get_pixel(xx, yy);
+                    }
+                }
+                on
+            }
+            BigGlyph::Scaled(rows, sw) => {
+                let out_w = w * s;
+                let out_h = lh * sy;
+                if x >= out_w || y >= out_h {
+                    return false;
+                }
+                let src_w = *sw;
+                let src_h = 16usize;
+                let x0 = x * src_w / out_w;
+                let x1 = ((x + 1) * src_w / out_w).max(x0 + 1).min(src_w);
+                let y0 = y * src_h / out_h;
+                let y1 = ((y + 1) * src_h / out_h).max(y0 + 1).min(src_h);
+                let mut on = false;
+                for yy in y0..y1 {
+                    for xx in x0..x1 {
+                        on |= (rows[yy] & (0x8000u16 >> xx)) != 0;
                     }
                 }
                 on
@@ -1650,7 +1783,20 @@ impl Renderer {
                     boosts.get(ci).copied().unwrap_or(0.0)
                 };
                 let em_h = (*h as f32) * sy as f32;
-                let (dx, dy) = cell_motion(cell, em_h, box_w as f32);
+                let (mut dx, mut dy) = cell_motion(cell, em_h, box_w as f32);
+                if x_shift == 0 && y_shift == 0 {
+                    let gw = (*w * s) as i32;
+                    let left = x_start as i32 - x0;
+                    let right = x_end as i32 - x0 - gw;
+                    if left <= right {
+                        dx = dx.clamp(left, right);
+                    }
+                    let top_room = -(y0 as i32);
+                    let bottom_room = rows as i32 - y0 as i32 - (lh * sy) as i32;
+                    if top_room <= bottom_room {
+                        dy = dy.clamp(top_room, bottom_room);
+                    }
+                }
                 for gr in 0..lh {
                     for pr in 0..sy {
                         let base_y = y0 as i32 + (gr * sy + pr) as i32 + y_shift;

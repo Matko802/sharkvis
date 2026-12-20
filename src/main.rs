@@ -1171,6 +1171,7 @@ fn main() {
                         local_folder: cfg.lyrics_folder.clone(),
                         provider_order: cfg.provider_order.clone(),
                         prefer_word_synced: cfg.prefer_word_synced,
+                        album: track.album.clone(),
                         lyprio_url: cfg.lyprio_url.clone(),
                         lyprio_key: cfg.lyprio_key.clone(),
                         video_id: crate::lyrics::video_id_from(&track.art_url)
@@ -1263,11 +1264,21 @@ fn main() {
                 last_lyric_shown = shown;
                 force_draw = true;
             }
+            let focus_offsets: Vec<usize> = rows
+                .iter()
+                .map(|r| {
+                    if r.current && r.hot_start != usize::MAX {
+                        r.hot_start
+                    } else {
+                        0
+                    }
+                })
+                .collect();
             let rich: Vec<(String, bool, Vec<crate::lyric_anim::AnimCell>)> = rows
                 .iter()
                 .map(|r| (r.text.clone(), r.current, r.cells.clone()))
                 .collect();
-            rnd.set_anim_cells(&rich);
+            rnd.set_anim_cells_with_focus(&rich, Some(&focus_offsets));
         }
 
         let mut need_draw = force_draw || in_settings;

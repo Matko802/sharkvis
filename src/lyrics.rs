@@ -20,18 +20,33 @@ pub struct LyricLine {
     pub words: Vec<LyricWord>,
 }
 
-pub(crate) fn line_has_word_timing(line: &LyricLine) -> bool {
-    if line.words.is_empty() {
+fn line_words_are_line_timed(line: &LyricLine) -> bool {
+    let Some(end) = line.end else {
         return false;
-    }
-    if line.words.len() == 1 {
-        return (line.words[0].t - line.t).abs() > 0.001;
+    };
+    !line.words.is_empty()
+        && line
+            .words
+            .iter()
+            .all(|w| (w.t - line.t).abs() < 0.001 && (w.end - end).abs() < 0.001)
+}
+
+fn line_has_real_word_timing(line: &LyricLine) -> bool {
+    !line_words_are_line_timed(line)
+        && line
+            .words
+            .iter()
+            .any(|w| w.end > w.t + 0.001)
+}
+
+pub(crate) fn line_has_word_timing(line: &LyricLine) -> bool {
+    if line.words.is_empty() || line_words_are_line_timed(line) {
+        return false;
     }
     let first = line.words[0].t;
     line.words
         .iter()
-        .skip(1)
-        .any(|w| (w.t - first).abs() > 0.001)
+        .any(|w| (w.t - first).abs() > 0.001 || w.end > w.t + 0.001)
 }
 
 pub(crate) fn url_encode(s: &str) -> String {
@@ -1321,7 +1336,7 @@ fn parse_cached_provider(text: &str) -> String {
 }
 
 const CACHE_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
-const CACHE_REVISION: &str = "v3";
+const CACHE_REVISION: &str = "v4";
 
 fn prune_lyrics_cache(dir: &std::path::Path, max_bytes: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1715,6 +1730,7 @@ pub struct FetchOpts {
     pub local_folder: String,
     pub provider_order: Vec<String>,
     pub prefer_word_synced: bool,
+    pub album: String,
     pub lyprio_url: String,
     pub lyprio_key: String,
     pub video_id: String,
@@ -1770,17 +1786,17 @@ fn stage_label(name: &str) -> &str {
 }
 
 pub(crate) const ALL_PROVIDERS: [&str; 11] = [
-    "youtube",
     "lyprio",
-    "lrcred",
-    "lrclib",
     "betterlyrics",
+    "lrcred",
     "unison",
+    "lrclib",
     "kugou",
     "paxsenix",
     "limusic",
     "simpmusic",
     "musixmatch",
+    "youtube",
 ];
 
 pub(crate) fn normalize_provider(name: &str) -> Option<&'static str> {
@@ -1795,39 +1811,95 @@ pub(crate) fn normalize_provider_order(names: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for name in names {
         if let Some(provider) = normalize_provider(name) {
-            if !out.iter().any(|existing| existing.as_str() == provider) {
+            if provider != "youtube" && !out.iter().any(|existing| existing.as_str() == provider) {
                 out.push(provider.to_string());
             }
         }
     }
     for provider in ALL_PROVIDERS {
-        if !out.iter().any(|existing| existing.as_str() == provider) {
+        if provider != "youtube" && !out.iter().any(|existing| existing.as_str() == provider) {
             out.push(provider.to_string());
         }
     }
+    out.push("youtube".to_string());
     out
 }
 
 pub(crate) fn provider_names(order: &[String]) -> Vec<&'static str> {
     let raw: Vec<&str> = order.iter().map(|name| name.as_str()).collect();
-    normalize_provider_order(&raw)
-        .iter()
-        .filter_map(|name| normalize_provider(name))
-        .collect()
+    let normalized = normalize_provider_order(&raw);
+    let mut out: Vec<&'static str> = Vec::new();
+    for name in ["lyprio", "lrcred", "lrclib"] {
+        if normalized.iter().any(|provider| provider.as_str() == name) {
+            out.push(name);
+        }
+    }
+    for name in &normalized {
+        if let Some(provider) = normalize_provider(name) {
+            if !out.contains(&provider) {
+                out.push(provider);
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn timing_kind(lines: &[LyricLine]) -> u8 {
-    if lines.iter().any(line_has_word_timing) {
-        2
-    } else if lines.iter().any(|l| l.t > 0.0) {
+    if lines.iter().any(line_has_real_word_timing) {
+        return 2;
+    }
+    let meaningful: Vec<&LyricLine> = lines
+        .iter()
+        .filter(|line| !line.text.trim().is_empty() || !line.words.is_empty())
+        .collect();
+    let has_line_timing = match meaningful.as_slice() {
+        [] => false,
+        [line] => line.t > 0.0 || line.end.unwrap_or(0.0) > 0.0,
+        [first, rest @ ..] => rest.iter().any(|line| line.t != first.t),
+    };
+    if has_line_timing {
         1
     } else {
         0
     }
 }
 
-pub(crate) fn usable_lines(lines: &[LyricLine], duration: f64) -> bool {
-    lines.iter().any(|l| !l.text.trim().is_empty()) && quality_bonus(lines, duration) > -10000
+fn placeholder_lyric(text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    let Some(rest) = text
+        .strip_prefix("test ")
+        .or_else(|| text.strip_prefix("sample "))
+        .or_else(|| text.strip_prefix("placeholder "))
+    else {
+        return false;
+    };
+    let Some(mut rest) = rest
+        .strip_prefix("lyrics")
+        .or_else(|| rest.strip_prefix("lyric"))
+        .or_else(|| rest.strip_prefix("line"))
+    else {
+        return false;
+    };
+    if let Some(after_space) = rest.strip_prefix(' ') {
+        let digits = after_space
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        if digits == 0 {
+            return false;
+        }
+        rest = &after_space[digits..];
+    }
+    matches!(rest, "" | "." | "!")
+}
+
+pub(crate) fn usable_lines(lines: &[LyricLine], _duration: f64) -> bool {
+    let texts: Vec<&str> = lines
+        .iter()
+        .map(|line| line.text.trim())
+        .filter(|text| !text.is_empty())
+        .collect();
+    !texts.is_empty() && !texts.iter().all(|text| placeholder_lyric(text))
 }
 
 fn quality_bonus(lines: &[LyricLine], duration: f64) -> i64 {
@@ -1960,6 +2032,25 @@ fn fetch_youtube(
     lines_outcome(None, contacted)
 }
 
+fn prefers_candidate(
+    candidate_timing: u8,
+    candidate_priority: usize,
+    current_timing: u8,
+    current_priority: usize,
+    prefer_word_synced: bool,
+) -> bool {
+    if prefer_word_synced && candidate_timing != current_timing {
+        return candidate_timing > current_timing;
+    }
+    if (candidate_timing == 0) != (current_timing == 0) {
+        return candidate_timing != 0;
+    }
+    if candidate_priority != current_priority {
+        return candidate_priority < current_priority;
+    }
+    candidate_timing > current_timing
+}
+
 fn fetch_auto(
     artist: &str,
     title: &str,
@@ -1971,59 +2062,54 @@ fn fetch_auto(
     prog: &mut Progress,
 ) -> (Vec<LyricLine>, bool, String) {
     let mut contacted = false;
-    let jobs: Vec<(&'static str, FetchJob)> = provider_names(&opts.provider_order)
-        .into_iter()
-        .map(|name| {
-            let artist = artist.to_string();
-            let title = title.to_string();
-            let opts = opts.clone();
-            let job: FetchJob = if name == "youtube" {
-                let url = url.to_string();
-                let art_url = art_url.to_string();
-                let cache_path = cache_path.to_string();
-                Box::new(move || {
-                    fetch_youtube(&artist, &title, duration, &url, &art_url, &cache_path)
-                })
-            } else {
-                Box::new(move || {
-                    crate::providers::fetch_provider(name, &artist, &title, duration, &opts)
-                })
-            };
-            (name, job)
-        })
-        .collect();
-    let labels: Vec<&'static str> = jobs.iter().map(|(label, _)| *label).collect();
-    let count = jobs.len();
-    if count == 0 {
-        return (Vec::new(), false, String::new());
-    }
-    let rx = spawn_fetch_jobs(jobs);
-    let mut pending: Vec<Option<crate::providers::ProviderOutcome>> =
-        (0..count).map(|_| None).collect();
-    let mut connected = true;
-    let mut next = 0usize;
-    while next < count {
-        while pending[next].is_none() && connected {
-            match rx.recv() {
-                Ok((idx, out)) => pending[idx] = Some(out),
-                Err(_) => connected = false,
-            }
-        }
-        let Some(out) = pending[next].take() else {
-            next += 1;
-            continue;
+    let providers = provider_names(&opts.provider_order);
+    let preferred_timing = if opts.prefer_word_synced { 2 } else { 1 };
+    let mut best: Option<(Vec<LyricLine>, String, u8, usize)> = None;
+    for (priority, name) in providers.iter().copied().enumerate() {
+        prog.stage(stage_label(name));
+        let out = if name == "youtube" {
+            fetch_youtube(artist, title, duration, url, art_url, cache_path)
+        } else {
+            crate::providers::fetch_provider(
+                name,
+                artist,
+                title,
+                duration,
+                matches!(name, "lrcred" | "lrclib"),
+                opts,
+            )
         };
-        prog.stage(stage_label(labels[next]));
         prog.next();
         contacted |= out.contacted;
         if let Some(lines) = out.lines {
             if usable_lines(&lines, duration) {
-                return (lines, true, labels[next].to_string());
+                let timing = timing_kind(&lines);
+                let take = match &best {
+                    None => true,
+                    Some((_, _, current_timing, current_priority)) => prefers_candidate(
+                        timing,
+                        priority,
+                        *current_timing,
+                        *current_priority,
+                        opts.prefer_word_synced,
+                    ),
+                };
+                if take {
+                    best = Some((lines, name.to_string(), timing, priority));
+                }
             }
         }
-        next += 1;
+        if best
+            .as_ref()
+            .is_some_and(|(_, _, timing, _)| *timing >= preferred_timing)
+        {
+            break;
+        }
     }
-    (Vec::new(), contacted, String::new())
+    match best {
+        Some((lines, provider, _, _)) => (lines, true, provider),
+        None => (Vec::new(), contacted, String::new()),
+    }
 }
 
 fn valid_video_id(id: &str) -> Option<String> {
@@ -2947,6 +3033,7 @@ mod worker_tests {
             player: String::new(),
             artist: "a".to_string(),
             title: "b".to_string(),
+            album: String::new(),
             position: pos,
             duration: 30.0,
             art_url: String::new(),
@@ -3628,24 +3715,25 @@ mod port_tests {
         assert_eq!(
             default,
             [
-                "youtube",
                 "lyprio",
-                "lrcred",
-                "lrclib",
                 "betterlyrics",
+                "lrcred",
                 "unison",
+                "lrclib",
                 "kugou",
                 "paxsenix",
                 "limusic",
                 "simpmusic",
                 "musixmatch",
+                "youtube",
             ]
         );
         let reordered = super::normalize_provider_order(&["simpmusic", "lyrio", "lrclib"]);
         assert_eq!(
             &reordered[..4],
-            ["simpmusic", "lyprio", "lrclib", "youtube"]
+            ["simpmusic", "lyprio", "lrclib", "betterlyrics"]
         );
+        assert_eq!(reordered.last().map(String::as_str), Some("youtube"));
         assert_eq!(reordered.len(), super::ALL_PROVIDERS.len());
     }
 
@@ -3680,6 +3768,7 @@ mod port_tests {
             player: String::new(),
             artist: "a".to_string(),
             title: "b".to_string(),
+            album: String::new(),
             position: 10.0,
             duration: 30.0,
             art_url: String::new(),
@@ -3713,6 +3802,7 @@ mod port_tests {
             player: String::new(),
             artist: "a".to_string(),
             title: "b".to_string(),
+            album: String::new(),
             position: 15.0,
             duration: 30.0,
             art_url: String::new(),
@@ -3739,6 +3829,7 @@ mod port_tests {
             player: String::new(),
             artist: "other".to_string(),
             title: "song".to_string(),
+            album: String::new(),
             position: 0.0,
             duration: 0.0,
             art_url: String::new(),

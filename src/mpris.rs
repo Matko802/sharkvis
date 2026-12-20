@@ -17,6 +17,7 @@ pub struct Track {
     pub player: String,
     pub artist: String,
     pub title: String,
+    pub album: String,
     pub position: f64,
     pub duration: f64,
     pub url: String,
@@ -277,6 +278,9 @@ fn fill_meta(t: &mut Track, player: &str) {
     let title = field("xesam:title")
         .and_then(value_string)
         .unwrap_or_default();
+    let album = field("xesam:album")
+        .and_then(value_string)
+        .unwrap_or_default();
     let duration = field("mpris:length")
         .and_then(value_i64)
         .map(|us| us as f64 / 1_000_000.0)
@@ -289,6 +293,7 @@ fn fill_meta(t: &mut Track, player: &str) {
         .unwrap_or_default();
     t.artist = artist.trim().to_string();
     t.title = title.trim().to_string();
+    t.album = album.trim().to_string();
     t.duration = duration;
     t.url = url.trim().to_string();
     t.art_url = art_url.trim().to_string();

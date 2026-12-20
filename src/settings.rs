@@ -69,17 +69,17 @@ const LABELS: [&str; S_COUNT] = [
     "charset",
     "text size",
     "text style",
-    "youtube",
     "lyprio",
-    "lrcred",
-    "lrclib",
     "betterlyrics",
+    "lrcred",
     "unison",
+    "lrclib",
     "kugou",
     "paxsenix",
     "limusic",
     "simpmusic",
     "musixmatch",
+    "youtube",
     "offset ms",
     "colors",
     "align",
@@ -702,11 +702,20 @@ impl SettingsUi {
                 }
             }
             id if is_provider_id(id) => {
+                let Some(name) = provider_name(id) else {
+                    return;
+                };
+                if name == "youtube" {
+                    return;
+                }
                 let Some(pos) = provider_position(cfg, id) else {
                     return;
                 };
                 let target = pos as i64 + dir;
                 if target >= 0 && (target as usize) < cfg.provider_order.len() {
+                    if cfg.provider_order[target as usize] == "youtube" {
+                        return;
+                    }
                     cfg.provider_order.swap(pos, target as usize);
                     *changed |= CH_LAYOUT;
                 }
@@ -1857,17 +1866,25 @@ mod tests {
         cfg.mode = "lyrics".to_string();
         let mut changed = 0;
         let first = provider_id("lyprio").unwrap();
-        let second = provider_id("lrcred").unwrap();
+        let second = provider_id("betterlyrics").unwrap();
         SettingsUi::adjust(&mut cfg, first, 1, &mut changed);
-        assert_eq!(cfg.provider_order[0].as_str(), "youtube");
-        assert_eq!(cfg.provider_order[1].as_str(), "lrcred");
-        assert_eq!(cfg.provider_order[2].as_str(), "lyprio");
-        assert_eq!(format_value(&cfg, first), "#3");
-        SettingsUi::adjust(&mut cfg, second, 1, &mut changed);
-        assert_eq!(cfg.provider_order[0].as_str(), "youtube");
+        assert_eq!(cfg.provider_order[0].as_str(), "betterlyrics");
         assert_eq!(cfg.provider_order[1].as_str(), "lyprio");
+        assert_eq!(cfg.provider_order[2].as_str(), "lrcred");
+        assert_eq!(format_value(&cfg, first), "#2");
+        SettingsUi::adjust(&mut cfg, second, 1, &mut changed);
+        assert_eq!(cfg.provider_order[0].as_str(), "lyprio");
+        assert_eq!(cfg.provider_order[1].as_str(), "betterlyrics");
         SettingsUi::adjust(&mut cfg, first, -1, &mut changed);
         assert_eq!(cfg.provider_order[0].as_str(), "lyprio");
+        let youtube = provider_id("youtube").unwrap();
+        let before = cfg.provider_order.clone();
+        SettingsUi::adjust(&mut cfg, youtube, -1, &mut changed);
+        assert_eq!(cfg.provider_order, before);
+        let musixmatch = provider_id("musixmatch").unwrap();
+        let before = cfg.provider_order.clone();
+        SettingsUi::adjust(&mut cfg, musixmatch, 1, &mut changed);
+        assert_eq!(cfg.provider_order, before);
         assert!(!SettingsUi::visible_rows(&cfg).iter().any(|id| is_provider_id(*id)));
         let rows = SettingsUi::visible_rows_with(&cfg, true);
         let provider_rows: Vec<usize> = rows
@@ -1875,8 +1892,8 @@ mod tests {
             .filter(|id| is_provider_id(*id))
             .collect();
         assert_eq!(provider_rows[0], first);
-        assert_eq!(provider_rows[1], provider_id("youtube").unwrap());
-        assert_eq!(provider_rows[2], second);
+        assert_eq!(provider_rows[1], second);
+        assert_eq!(provider_rows.last().copied(), Some(youtube));
         assert_eq!(provider_rows.len(), crate::lyrics::ALL_PROVIDERS.len());
     }
 
@@ -1990,11 +2007,11 @@ mod tests {
     fn word_sync_toggles() {
         let mut cfg = Config::default();
         let mut changed = 0;
-        assert!(!cfg.prefer_word_synced);
-        SettingsUi::adjust(&mut cfg, S_WORD, 1, &mut changed);
         assert!(cfg.prefer_word_synced);
         SettingsUi::adjust(&mut cfg, S_WORD, 1, &mut changed);
         assert!(!cfg.prefer_word_synced);
+        SettingsUi::adjust(&mut cfg, S_WORD, 1, &mut changed);
+        assert!(cfg.prefer_word_synced);
         assert_ne!(changed & CH_LAYOUT, 0);
     }
 
