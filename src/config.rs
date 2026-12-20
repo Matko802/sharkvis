@@ -88,6 +88,7 @@ pub struct Config {
     pub lyric_offset_ms: i64,
     pub lyrics_folder: String,
     pub prefer_word_synced: bool,
+    pub lyrics_anim: String,
     pub lyprio_url: String,
     pub lyprio_key: String,
     pub mpris_players: String,
@@ -128,6 +129,7 @@ impl Default for Config {
             lyric_offset_ms: 0,
             lyrics_folder: String::new(),
             prefer_word_synced: false,
+            lyrics_anim: "apple".to_string(),
             lyprio_url: String::new(),
             lyprio_key: String::new(),
             mpris_players: String::new(),
@@ -515,6 +517,15 @@ pub fn config_load(cfg: &mut Config, path: &str) -> bool {
         if let Some(v) = lyrics.get("prefer_word_synced").and_then(|v| v.as_bool()) {
             cfg.prefer_word_synced = v;
         }
+        if let Some(s) = lyrics.get("lyrics_anim").and_then(|v| v.as_str()) {
+            let s = s.trim().to_ascii_lowercase();
+            if matches!(
+                s.as_str(),
+                "apple" | "braccato" | "expressive" | "simple" | "none"
+            ) {
+                cfg.lyrics_anim = s;
+            }
+        }
         if let Some(s) = lyrics
             .get("lyprio_url")
             .or_else(|| lyrics.get("lyrio_url"))
@@ -750,6 +761,10 @@ pub fn config_save(cfg: &Config, path: &str) -> bool {
         cfg.prefer_word_synced
     ));
     out.push_str(&format!(
+        "        \"lyrics_anim\": {},\n",
+        json_escape(&cfg.lyrics_anim)
+    ));
+    out.push_str(&format!(
         "        \"lyprio_url\": {},\n",
         json_escape(&cfg.lyprio_url)
     ));
@@ -848,7 +863,7 @@ mod tests {
                 "text_style": "small", "provider": "lrclib", "offset_ms": -250,
                 "chars": "ab"
             },
-            "lyrics": {"folder": "/tmp/x", "provider_order": ["betterlyrics", "lrclib"], "prefer_word_synced": true, "lyprio_url": "https://x", "lyprio_key": "k"},
+            "lyrics": {"folder": "/tmp/x", "provider_order": ["betterlyrics", "lrclib"], "prefer_word_synced": true, "lyrics_anim": "expressive", "lyprio_url": "https://x", "lyprio_key": "k"},
             "mpris": {"players": "a,b"}
         }"##;
         let path =
@@ -885,6 +900,7 @@ mod tests {
         assert_eq!(c.chars, b"ab");
         assert_eq!(c.lyrics_folder, "/tmp/x");
         assert!(c.prefer_word_synced);
+        assert_eq!(c.lyrics_anim, "expressive");
         assert_eq!(c.lyprio_url, "https://x");
         assert_eq!(c.lyprio_key, "k");
         assert_eq!(c.mpris_players, "a,b");
@@ -942,6 +958,7 @@ mod tests {
         c.scroll_anim = "top".to_string();
         c.provider_order = vec!["simpmusic".to_string(), "lyprio".to_string()];
         c.prefer_word_synced = true;
+        c.lyrics_anim = "braccato".to_string();
         c.lyprio_url = "https://x".to_string();
         c.lyprio_key = "k".to_string();
         c.chars = "x\"y\\z".as_bytes().to_vec();
@@ -968,6 +985,7 @@ mod tests {
         assert_eq!(c2.provider_order[2].as_str(), "lyprio");
         assert_eq!(c2.provider_order.len(), crate::lyrics::ALL_PROVIDERS.len());
         assert!(c2.prefer_word_synced);
+        assert_eq!(c2.lyrics_anim, "braccato");
         assert_eq!(c2.lyprio_url, "https://x");
         assert_eq!(c2.lyprio_key, "k");
         assert_eq!(c2.chars, "x\"y\\z".as_bytes());

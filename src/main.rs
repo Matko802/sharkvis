@@ -1206,6 +1206,7 @@ fn main() {
             force_draw = true;
         }
         lyric.set_offset_ms(cfg.lyric_offset_ms);
+        lyric.set_anim_style(crate::lyric_anim::AnimStyle::from_str(&cfg.lyrics_anim));
         rnd.text_left = cfg.text_align == "left";
         rnd.text_size = cfg.text_size.min(5) as usize;
         rnd.yscale = auto_yscale;

@@ -4,6 +4,27 @@ pub(crate) const STATE_LIT: u8 = 0;
 pub(crate) const STATE_UNLIT: u8 = 1;
 pub(crate) const STATE_TRANSITION: u8 = 2;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnimStyle {
+    Apple,
+    Braccato,
+    Expressive,
+    Simple,
+    None,
+}
+
+impl AnimStyle {
+    pub(crate) fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "braccato" => AnimStyle::Braccato,
+            "expressive" => AnimStyle::Expressive,
+            "simple" => AnimStyle::Simple,
+            "none" => AnimStyle::None,
+            _ => AnimStyle::Apple,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct AnimCell {
     pub state: u8,
@@ -1282,19 +1303,301 @@ fn active_envelope(progress: f32) -> f32 {
     }
 }
 
+fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let curve = |t: f32, a: f32, b: f32| -> f32 {
+        let u = 1.0 - t;
+        3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+    };
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    for _ in 0..18 {
+        let mid = (lo + hi) * 0.5;
+        if curve(mid, x1, x2) < x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    curve((lo + hi) * 0.5, y1, y2)
+}
+
+fn braccato_ease(x: f32) -> f32 {
+    cubic_bezier(0.25, 0.1, 0.25, 1.0, x)
+}
+
+fn braccato_ease_in_out(x: f32) -> f32 {
+    cubic_bezier(0.42, 0.0, 0.58, 1.0, x)
+}
+
+fn braccato_ease_out(x: f32) -> f32 {
+    cubic_bezier(0.0, 0.0, 0.58, 1.0, x)
+}
+
+fn braccato_coverage(e0: f32, f: f32) -> f32 {
+    let mut area = e0.clamp(0.0, 1.0);
+    let ramp_start = e0.max(0.0);
+    let ramp_end = (e0 + f).min(1.0);
+    if ramp_end > ramp_start && f > 0.0 {
+        let a0 = 1.0 - (ramp_start - e0) / f;
+        let a1 = 1.0 - (ramp_end - e0) / f;
+        area += (ramp_end - ramp_start) * (a0 + a1) / 2.0;
+    }
+    area.clamp(0.0, 1.0)
+}
+
+fn expressive_cells(
+    main: &[char],
+    reconstructed: &[ReconstructedWord],
+    pos_ms: i64,
+) -> Vec<AnimCell> {
+    let n = main.len();
+    let mut cells = vec![AnimCell::with_state(STATE_UNLIT); n];
+    for word in reconstructed {
+        let start = word.start_index.min(n);
+        let end = word.end_index.min(n);
+        if start >= end {
+            continue;
+        }
+        let w_start = word.word_start_ms;
+        let w_end = word.word_end_ms.max(w_start + 100);
+        let duration = (w_end - w_start).max(100) as f32;
+        let progress = ((pos_ms - w_start) as f32 / duration).clamp(0.0, 1.0);
+        let is_sung = pos_ms > w_end;
+        let is_active = pos_ms >= w_start && pos_ms <= w_end;
+        let factor = if is_sung {
+            1.0
+        } else if is_active {
+            progress
+        } else {
+            0.0
+        };
+        let fade_factor =
+            (factor * 5.0).clamp(0.0, 1.0) * ((1.0 - factor) * 8.0).clamp(0.0, 1.0);
+        let impact_factor = expressive_impact_base(word) * fade_factor;
+        let word_glow = if !is_sung && factor > 0.001 && impact_factor > 0.01 {
+            (impact_factor * 0.6).clamp(0.0, 0.6)
+        } else {
+            0.0
+        };
+        let wobble = expressive_wobble(w_start, pos_ms);
+        let count = end - start;
+        for ci in start..end {
+            let char_lp = expressive_glyph_progress(progress, ci - start, count);
+            let (state, band) = if is_sung || char_lp >= 0.99 {
+                (STATE_LIT, 0.0)
+            } else if char_lp <= 0.001 {
+                (STATE_UNLIT, 0.0)
+            } else {
+                (
+                    STATE_TRANSITION,
+                    (1.0 - (2.0 * char_lp - 1.0).abs()).clamp(0.0, 1.0),
+                )
+            };
+            let nudge = if !is_sung && factor > 0.0 {
+                (0.038
+                    * (char_lp * std::f32::consts::PI).sin()
+                    * (-3.0 * char_lp).exp())
+                .max(0.0)
+            } else {
+                0.0
+            };
+            cells[ci] = AnimCell {
+                state,
+                grow: 0.0,
+                lift: 0.0,
+                pulse: 0.0,
+                glow: 0.0,
+                active: 0.0,
+                shift: 0.0,
+                band,
+                heavy: false,
+                wobble,
+                nudge,
+                word_glow,
+            };
+        }
+    }
+    cells
+}
+
+fn braccato_cells(
+    aligned: &[AlignedSyllable],
+    reconstructed: &[ReconstructedWord],
+    n: usize,
+    pos_ms: i64,
+) -> Vec<AnimCell> {
+    let mut cells = vec![AnimCell::with_state(STATE_UNLIT); n];
+
+    for word in reconstructed {
+        if word.word_len > 20 {
+            continue;
+        }
+        let eg = (pos_ms - word.word_start_ms) as f32;
+        if eg <= 0.0 {
+            continue;
+        }
+        let p = braccato_ease((eg / 1000.0).clamp(0.0, 1.0));
+        let tx_em = if p < 0.125 {
+            0.05 * (p / 0.125)
+        } else if p < 0.75 {
+            0.05 * (1.0 - braccato_ease_in_out((p - 0.125) / 0.625))
+        } else {
+            0.0
+        };
+        let shift = (tx_em / 0.05) * 1.2;
+        if shift <= 0.001 {
+            continue;
+        }
+        let start = word.start_index.min(n);
+        let end = word.end_index.min(n);
+        for ci in start..end {
+            cells[ci].shift = cells[ci].shift.max(shift);
+        }
+    }
+
+    for word in reconstructed {
+        let timed_dur = (word.word_end_ms - word.word_start_ms).max(0) as f32;
+        if timed_dur <= 1500.0 {
+            continue;
+        }
+        let glow_dur = (timed_dur * 1.2).max(1200.0);
+        let ef = (pos_ms - word.word_start_ms) as f32;
+        if ef < 0.0 || ef >= glow_dur {
+            continue;
+        }
+        let gp = braccato_ease(ef / glow_dur);
+        let glow = 0.5 * (1.0 - gp);
+        let start = word.start_index.min(n);
+        let end = word.end_index.min(n);
+        for ci in start..end {
+            cells[ci].word_glow = cells[ci].word_glow.max(glow);
+        }
+    }
+
+    for syl in aligned {
+        let a = syl.start_offset.min(n);
+        let b = syl.end_offset.min(n);
+        if a >= b {
+            continue;
+        }
+        let start_ms = (syl.start_time * 1000.0).round() as i64;
+        let end_ms = (syl.end_time * 1000.0).round() as i64;
+        let timed_dur = (end_ms - start_ms).max(0) as f32;
+        let anim_dur = if timed_dur > 0.0 {
+            timed_dur.max(100.0)
+        } else {
+            0.0
+        };
+        let swipe_dur = anim_dur * 1.6;
+        let lead = anim_dur * 0.1;
+        let letters = (b - a).max(1) as f32;
+        let edge_len = 0.1 * letters;
+        let is_long = timed_dur > 1500.0;
+        for ci in a..b {
+            let idx = (ci - a) as f32;
+            let e = (pos_ms - start_ms) as f32;
+            let begin = (swipe_dur * ((idx / letters + 0.1) / 1.6)).clamp(0.0, swipe_dur);
+            let finish =
+                (swipe_dur * (((idx + 1.0) / letters + 0.2) / 1.6)).clamp(0.0, swipe_dur);
+            let (state, band) = if swipe_dur <= 0.0 {
+                if pos_ms >= start_ms {
+                    (STATE_LIT, 0.0)
+                } else {
+                    (STATE_UNLIT, 0.0)
+                }
+            } else {
+                let tt = (e + lead).clamp(begin.min(finish), finish.max(begin));
+                let start_edge = -0.2 + 1.6 * tt / swipe_dur;
+                let e0 = start_edge * letters - idx;
+                let cov = braccato_coverage(e0, edge_len);
+                if cov <= 0.001 {
+                    (STATE_UNLIT, 0.0)
+                } else if cov >= 0.999 {
+                    (STATE_LIT, 0.0)
+                } else {
+                    (
+                        STATE_TRANSITION,
+                        (1.0 - (2.0 * cov - 1.0).abs()).clamp(0.0, 1.0),
+                    )
+                }
+            };
+            let (wave_delay, wave_dur) = if swipe_dur > 0.0 {
+                let window = (finish - begin).max(1.0);
+                let touched = begin - lead;
+                let lit = touched + window;
+                let rise = 360.0;
+                if lit - rise > touched {
+                    (touched, (lit - touched) / 0.4)
+                } else {
+                    (lit - rise, 900.0)
+                }
+            } else {
+                (timed_dur * idx / letters, 900.0)
+            };
+            let local = e - wave_delay;
+            let (lift, emph) = if local > 0.0 {
+                let p = local / wave_dur.max(1.0);
+                let peak_scale = if is_long { 1.11 } else { 1.0 };
+                if p >= 1.0 {
+                    (0.4, 0.0)
+                } else if p < 0.4 {
+                    let v = braccato_ease_in_out(p / 0.4);
+                    (v, (peak_scale - 1.0) * v / 0.11)
+                } else {
+                    let v = braccato_ease_out((p - 0.4) / 0.6);
+                    (0.4 + 0.6 * (1.0 - v), (peak_scale - 1.0) * (1.0 - v) / 0.11)
+                }
+            } else {
+                (0.0, 0.0)
+            };
+            cells[ci].state = state;
+            cells[ci].band = cells[ci].band.max(band);
+            cells[ci].lift = cells[ci].lift.max(lift);
+            cells[ci].pulse = cells[ci].pulse.max(emph.clamp(0.0, 1.0) * 0.6);
+        }
+    }
+    cells
+}
+
+#[cfg(test)]
 pub(crate) fn line_cells(line: &LyricLine, pos: f64) -> Vec<AnimCell> {
+    line_cells_style(line, pos, AnimStyle::Apple)
+}
+
+pub(crate) fn line_cells_style(line: &LyricLine, pos: f64, style: AnimStyle) -> Vec<AnimCell> {
     let main: Vec<char> = line.text.chars().collect();
     let n = main.len();
     if n == 0 {
         return Vec::new();
     }
+    if style == AnimStyle::None {
+        return vec![AnimCell::default(); n];
+    }
     let aligned = align_syllables(&line.words, &main);
     let reconstructed = reconstruct_words(&aligned, &main);
     let mut metas = build_initial_metas(&main);
     mark_heavy_metas(&mut metas, &aligned, &reconstructed, &main);
+    if style != AnimStyle::Apple {
+        for m in metas.iter_mut() {
+            m.is_heavy = false;
+        }
+    }
     let clusters = build_visual_clusters(&metas, &aligned);
-    let (start_x, end_x) = build_syllable_bounds(&aligned, n);
     let pos_ms = (pos * 1000.0).round() as i64;
+    if style == AnimStyle::Expressive {
+        return expressive_cells(&main, &reconstructed, pos_ms);
+    }
+    if style == AnimStyle::Braccato {
+        return braccato_cells(&aligned, &reconstructed, n, pos_ms);
+    }
+    let (start_x, end_x) = build_syllable_bounds(&aligned, n);
     let active_syl_idx = active_syllable_index(&aligned, pos_ms);
     let gradient_width = 1.0f32;
     let line_width = n as f32;
@@ -1323,62 +1626,15 @@ pub(crate) fn line_cells(line: &LyricLine, pos: f64) -> Vec<AnimCell> {
     let active_line_idx = if active_syl_idx >= 0 { 0 } else { -1 };
     let is_active_syl_last_of_line =
         active_syl_idx >= 0 && active_syl_idx == aligned.len() as i32 - 1;
-    let mut word_glows = vec![0.0f32; n];
-    let mut word_wobbles = vec![0.0f32; n];
-    let mut word_nudges = vec![0.0f32; n];
-    for word in &reconstructed {
-        let start = word.start_index.min(n);
-        let end = word.end_index.min(n);
-        if start >= end {
-            continue;
-        }
-        let w_start = word.word_start_ms;
-        let duration = (word.word_end_ms - w_start).max(100);
-        let w_end = w_start + duration;
-        let progress = ((pos_ms - w_start) as f32 / duration as f32).clamp(0.0, 1.0);
-        let is_sung = pos_ms > w_end;
-        let is_active = pos_ms >= w_start && pos_ms <= w_end;
-        let factor = if is_sung {
-            1.0
-        } else if is_active {
-            progress
-        } else {
-            0.0
-        };
-        let fade_factor =
-            (factor * 5.0).clamp(0.0, 1.0) * ((1.0 - factor) * 8.0).clamp(0.0, 1.0);
-        let impact_factor = expressive_impact_base(word) * fade_factor;
-        let glow = if !is_sung && factor > 0.001 && impact_factor > 0.01 {
-            (impact_factor * 0.6).clamp(0.0, 0.6)
-        } else {
-            0.0
-        };
-        let wobble = expressive_wobble(w_start, pos_ms);
-        let count = end - start;
-        for ci in start..end {
-            let char_lp = expressive_glyph_progress(progress, ci - start, count);
-            let nudge = if !is_sung && factor > 0.0 {
-                (0.038
-                    * (char_lp * std::f32::consts::PI).sin()
-                    * (-3.0 * char_lp).exp())
-                .max(0.0)
-            } else {
-                0.0
-            };
-            word_glows[ci] = glow;
-            word_wobbles[ci] = wobble;
-            word_nudges[ci] = nudge;
-        }
-    }
     let mut cells = vec![AnimCell::with_state(STATE_UNLIT); n];
     for c in &clusters {
-        let grow = if c.is_heavy {
+        let grow = if style == AnimStyle::Apple && c.is_heavy {
             grow_fraction(c, pos_ms)
         } else {
             0.0
         };
         let mut sample = EmphasisSample::default();
-        if c.is_heavy {
+        if style == AnimStyle::Apple && c.is_heavy {
             let table = build_emphasis_table(c);
             sample_emphasis(&table, grow, &mut sample);
         }
@@ -1390,7 +1646,8 @@ pub(crate) fn line_cells(line: &LyricLine, pos: f64) -> Vec<AnimCell> {
         } else {
             c.syllable_index
         };
-        let active = if !c.is_heavy
+        let active = if style == AnimStyle::Apple
+            && !c.is_heavy
             && active_syl_idx >= 0
             && c.syllable_index != -1
             && active_syl_idx >= c.syllable_index
@@ -1400,7 +1657,7 @@ pub(crate) fn line_cells(line: &LyricLine, pos: f64) -> Vec<AnimCell> {
         } else {
             0.0
         };
-        if c.is_heavy && grow > 0.0 && grow < 1.0 {
+        if style == AnimStyle::Apple && c.is_heavy && grow > 0.0 && grow < 1.0 {
             for ci in c.start..c.end.min(n) {
                 cells[ci] = AnimCell {
                     state: STATE_TRANSITION,
@@ -1462,26 +1719,22 @@ pub(crate) fn line_cells(line: &LyricLine, pos: f64) -> Vec<AnimCell> {
                     (state, band)
                 }
             };
+            let apple = style == AnimStyle::Apple;
             cells[ci] = AnimCell {
                 state,
-                grow,
-                lift: sample.lift,
-                pulse,
-                glow,
-                active,
-                shift,
+                grow: if apple { grow } else { 0.0 },
+                lift: if apple { sample.lift } else { 0.0 },
+                pulse: if apple { pulse } else { 0.0 },
+                glow: if apple { glow } else { 0.0 },
+                active: if apple { active } else { 0.0 },
+                shift: if apple { shift } else { 0.0 },
                 band,
-                heavy: c.is_heavy,
+                heavy: apple && c.is_heavy,
                 wobble: 0.0,
                 nudge: 0.0,
                 word_glow: 0.0,
             };
         }
-    }
-    for ci in 0..n {
-        cells[ci].word_glow = word_glows[ci];
-        cells[ci].wobble = word_wobbles[ci];
-        cells[ci].nudge = word_nudges[ci];
     }
     cells
 }
@@ -1700,5 +1953,99 @@ mod tests {
         assert_eq!(unlit.mode, WipeMode::Unlit);
         let none = compute_wipe(&c, false, 0.0, 9.0, 0.0, 3.0, -1, -1, 0.0, false, 0.0, 1.0);
         assert_eq!(none.mode, WipeMode::Unlit);
+    }
+
+    #[test]
+    fn anim_style_from_str_maps_metrolist_names() {
+        assert_eq!(AnimStyle::from_str("apple"), AnimStyle::Apple);
+        assert_eq!(AnimStyle::from_str("BRACCATO"), AnimStyle::Braccato);
+        assert_eq!(AnimStyle::from_str(" expressive "), AnimStyle::Expressive);
+        assert_eq!(AnimStyle::from_str("simple"), AnimStyle::Simple);
+        assert_eq!(AnimStyle::from_str("NONE"), AnimStyle::None);
+        assert_eq!(AnimStyle::from_str("unknown"), AnimStyle::Apple);
+    }
+
+    #[test]
+    fn none_style_returns_static_default_cells() {
+        let l = line("bold", vec![word(1.0, 3.0, "bold", false)]);
+        let cells = line_cells_style(&l, 1.5, AnimStyle::None);
+        assert_eq!(cells.len(), 4);
+        assert!(cells.iter().all(|c| *c == AnimCell::default()));
+    }
+
+    #[test]
+    fn simple_style_only_uses_wipe_band() {
+        let l = line(
+            "one two",
+            vec![
+                word(1.0, 1.5, "one", true),
+                word(2.0, 2.5, "two", false),
+            ],
+        );
+        let cells = line_cells_style(&l, 1.25, AnimStyle::Simple);
+        assert!(cells.iter().any(|c| c.band > 0.4));
+        assert!(cells.iter().all(|c| {
+            c.grow == 0.0
+                && c.lift == 0.0
+                && c.pulse == 0.0
+                && c.glow == 0.0
+                && c.active == 0.0
+                && c.shift == 0.0
+                && !c.heavy
+                && c.wobble == 0.0
+                && c.nudge == 0.0
+                && c.word_glow == 0.0
+        }));
+        let states = line_cells_style(&l, 1.7, AnimStyle::Simple);
+        assert_eq!(&states[0..3].iter().map(|c| c.state).collect::<Vec<_>>()[..], &[STATE_LIT, STATE_LIT, STATE_LIT]);
+        assert_eq!(states[4].state, STATE_UNLIT);
+    }
+
+    #[test]
+    fn expressive_style_uses_glyph_wipe_wobble_glow_and_nudge() {
+        let l = line("bold", vec![word(1.0, 3.0, "bold", false)]);
+        let cells = line_cells_style(&l, 1.4, AnimStyle::Expressive);
+        assert_eq!(cells.len(), 4);
+        assert!(cells.iter().any(|c| c.wobble > 0.0));
+        assert!(cells.iter().all(|c| c.word_glow > 0.0));
+        assert!(cells.iter().any(|c| c.state == STATE_TRANSITION));
+        assert!(cells.iter().any(|c| c.band > 0.0));
+        assert!(cells.iter().any(|c| c.nudge > 0.0));
+        assert!(cells.iter().all(|c| {
+            c.grow == 0.0
+                && c.lift == 0.0
+                && c.pulse == 0.0
+                && c.glow == 0.0
+                && c.active == 0.0
+                && c.shift == 0.0
+                && !c.heavy
+        }));
+        let done = line_cells_style(&l, 10.0, AnimStyle::Expressive);
+        assert!(done.iter().all(|c| c.state == STATE_LIT));
+        assert!(done.iter().all(|c| c.wobble == 0.0 && c.nudge == 0.0 && c.word_glow == 0.0));
+    }
+
+    #[test]
+    fn braccato_style_uses_swipe_shift_wave_lift_and_long_word_glow() {
+        let l = line(
+            "hello world",
+            vec![
+                word(1.0, 1.5, "hel", false),
+                word(1.5, 2.0, "lo", true),
+                word(2.0, 3.0, "world", false),
+            ],
+        );
+        let cells = line_cells_style(&l, 1.1, AnimStyle::Braccato);
+        assert_eq!(cells.len(), 11);
+        assert!(cells.iter().any(|c| c.state == STATE_TRANSITION));
+        assert!(cells.iter().any(|c| c.band > 0.0));
+        assert!(cells.iter().any(|c| c.shift > 0.0));
+        assert!(cells.iter().any(|c| c.lift > 0.0));
+        assert!(cells.iter().all(|c| c.grow == 0.0 && c.word_glow == 0.0 && c.nudge == 0.0));
+
+        let long = line("hello world", vec![word(1.0, 3.0, "hello", true), word(3.0, 4.0, "world", false)]);
+        let glowing = line_cells_style(&long, 1.5, AnimStyle::Braccato);
+        assert!(glowing.iter().any(|c| c.word_glow > 0.0));
+        assert!(glowing[0..5].iter().all(|c| c.word_glow > 0.0));
     }
 }

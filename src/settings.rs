@@ -43,10 +43,11 @@ const S_WAVESM: usize = S_OFFSET + 3;
 const S_WORD: usize = S_OFFSET + 4;
 const S_COUNT: usize = S_OFFSET + 5;
 const S_SCROLL_ANIM: usize = S_COUNT;
-const S_LYRICS_ORDER: usize = S_COUNT + 1;
-const S_RESET: usize = S_COUNT + 2;
+const S_LYRICS_ANIM: usize = S_COUNT + 1;
+const S_LYRICS_ORDER: usize = S_COUNT + 2;
+const S_RESET: usize = S_COUNT + 3;
 const CONFIRM_TIMEOUT_MS: i64 = 5000;
-const LABEL_W: usize = 13;
+const LABEL_W: usize = 18;
 const MAX_CHARSET_CHARS: usize = 64;
 
 const LABELS: [&str; S_COUNT] = [
@@ -661,6 +662,18 @@ impl SettingsUi {
                     *changed |= CH_LAYOUT;
                 }
             }
+            S_LYRICS_ANIM => {
+                const STYLES: [&str; 5] = ["apple", "braccato", "expressive", "simple", "none"];
+                let idx = STYLES
+                    .iter()
+                    .position(|s| *s == cfg.lyrics_anim)
+                    .unwrap_or(0) as i64;
+                let next = STYLES[(idx + dir).rem_euclid(STYLES.len() as i64) as usize];
+                if cfg.lyrics_anim != next {
+                    cfg.lyrics_anim = next.to_string();
+                    *changed |= CH_LAYOUT;
+                }
+            }
             S_RATE => {
                 let mut idx = 0;
                 for i in 0..RATES.len() {
@@ -782,6 +795,7 @@ impl SettingsUi {
                     S_TEXTSIZE,
                     S_STYLE,
                     S_ALIGN,
+                    S_LYRICS_ANIM,
                     S_SCROLL_ANIM,
                     S_LYRICS_ORDER,
                 ]);
@@ -1343,6 +1357,8 @@ impl SettingsUi {
                         "lyrics order".to_string()
                     } else if id == S_SCROLL_ANIM {
                         "scroll animation".to_string()
+                    } else if id == S_LYRICS_ANIM {
+                        "lyrics animation".to_string()
                     } else if let Some(provider) = provider_name(id) {
                         crate::render::provider_label(provider)
                     } else {
@@ -1466,6 +1482,13 @@ fn format_value(cfg: &Config, id: usize) -> String {
         }
         S_MODE => cfg.mode.clone(),
         S_SCROLL_ANIM => cfg.scroll_anim.clone(),
+        S_LYRICS_ANIM => {
+            let mut chars = cfg.lyrics_anim.chars();
+            match chars.next() {
+                Some(c) => c.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        }
         S_NOISE => format!("{:.2}", cfg.noise_reduction),
         S_WAVESM => format!("{:.2}", cfg.wave_smoothing),
         S_SENS => format!("{:.0}", cfg.sensitivity),
@@ -1630,6 +1653,7 @@ mod tests {
         assert!(lyr.contains(&S_TEXTSIZE) && lyr.contains(&S_OFFSET));
         assert!(lyr.contains(&S_LYRICS_ORDER));
         assert!(lyr.contains(&S_SCROLL_ANIM));
+        assert!(lyr.contains(&S_LYRICS_ANIM));
         for index in 0..crate::lyrics::ALL_PROVIDERS.len() {
             assert!(!lyr.contains(&(S_PROVIDER_BASE + index)));
         }
@@ -1939,6 +1963,30 @@ mod tests {
     }
 
     #[test]
+    fn lyrics_anim_cycles_metrolist_styles() {
+        let mut cfg = Config::default();
+        let mut changed = 0;
+        assert_eq!(format_value(&cfg, S_LYRICS_ANIM), "Apple");
+        SettingsUi::adjust(&mut cfg, S_LYRICS_ANIM, 1, &mut changed);
+        assert_eq!(cfg.lyrics_anim, "braccato");
+        assert_eq!(format_value(&cfg, S_LYRICS_ANIM), "Braccato");
+        assert_ne!(changed & CH_LAYOUT, 0);
+        SettingsUi::adjust(&mut cfg, S_LYRICS_ANIM, 1, &mut changed);
+        assert_eq!(cfg.lyrics_anim, "expressive");
+        assert_eq!(format_value(&cfg, S_LYRICS_ANIM), "Expressive");
+        SettingsUi::adjust(&mut cfg, S_LYRICS_ANIM, 1, &mut changed);
+        assert_eq!(cfg.lyrics_anim, "simple");
+        assert_eq!(format_value(&cfg, S_LYRICS_ANIM), "Simple");
+        SettingsUi::adjust(&mut cfg, S_LYRICS_ANIM, 1, &mut changed);
+        assert_eq!(cfg.lyrics_anim, "none");
+        assert_eq!(format_value(&cfg, S_LYRICS_ANIM), "None");
+        SettingsUi::adjust(&mut cfg, S_LYRICS_ANIM, 1, &mut changed);
+        assert_eq!(cfg.lyrics_anim, "apple");
+        SettingsUi::adjust(&mut cfg, S_LYRICS_ANIM, -1, &mut changed);
+        assert_eq!(cfg.lyrics_anim, "none");
+    }
+
+    #[test]
     fn word_sync_toggles() {
         let mut cfg = Config::default();
         let mut changed = 0;
@@ -1969,6 +2017,20 @@ mod tests {
             }
         }
         assert!(found_selected);
+    }
+
+    #[test]
+    fn scroll_animation_label_is_not_truncated() {
+        let mut cfg = Config::default();
+        cfg.mode = "lyrics".to_string();
+        let mut ui = SettingsUi::default();
+        let buf = render(&mut ui, &cfg, 44, 40);
+        assert!(buffer_text(&buf).contains("scroll animation"));
+        assert!(buffer_text(&buf).contains("lyrics animation"));
+        let narrow = render(&mut ui, &cfg, 28, 40);
+        let narrow_text = buffer_text(&narrow);
+        assert!(narrow_text.contains("scroll animation"));
+        assert!(narrow_text.contains("lyrics animation"));
     }
 
     #[test]

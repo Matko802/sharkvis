@@ -501,13 +501,6 @@ impl Renderer {
         self.transition = None;
     }
 
-    pub fn set_text_instant(&mut self, instant: bool) {
-        self.text_instant = instant;
-        if instant {
-            self.transition = None;
-        }
-    }
-
     pub fn set_scroll_anim(&mut self, mode: &str) {
         self.text_instant = mode == "instant";
         self.text_slide_left = mode == "left";
@@ -1586,12 +1579,21 @@ impl Renderer {
         let full = self.render_glyph(8).to_string();
         let boosts = anim_boosts(cells, text);
         let any_motion = cells.iter().any(|c| {
-            c.lift > 0.02 || c.pulse > 0.02 || c.active > 0.02 || c.shift.abs() > 0.02
+            c.lift > 0.02
+                || c.pulse > 0.02
+                || c.active > 0.02
+                || c.shift.abs() > 0.02
+                || c.wobble > 0.01
+                || c.nudge > 0.001
         });
         let max_cell = cells
             .iter()
             .map(|c| {
-                0.05 * c.lift.max(0.0) + 0.035 * c.pulse.max(0.0) + 0.05 * c.active.max(0.0)
+                0.05 * c.lift.max(0.0)
+                    + 0.035 * c.pulse.max(0.0)
+                    + 0.05 * c.active.max(0.0)
+                    + 0.02 * c.wobble.max(0.0)
+                    + c.nudge.max(0.0)
             })
             .fold(0.0f32, f32::max);
         let mut max_h = 7usize;
@@ -2863,7 +2865,7 @@ mod tests {
         r.text_size = 0;
         r.grad_lo = 0;
         r.grad_hi = 0;
-        r.set_text_instant(true);
+        r.set_scroll_anim("instant");
         r.set_anim_cells(&[("A".to_string(), true, vec![AnimCell::default()])]);
         let mut first = blank(&r);
         r.draw_text(0, 80, &mut first);
@@ -2875,7 +2877,7 @@ mod tests {
         reference.text_size = 0;
         reference.grad_lo = 0;
         reference.grad_hi = 0;
-        reference.set_text_instant(true);
+        reference.set_scroll_anim("instant");
         reference.set_anim_cells(&[("B".to_string(), true, vec![AnimCell::default()])]);
         let mut expected = blank(&reference);
         reference.draw_text(0, 80, &mut expected);

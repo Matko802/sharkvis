@@ -46,6 +46,7 @@ panel save automatically when you close it.
     },
     "lyrics": {
         "folder": "~/Music",
+        "lyrics_anim": "apple",
         "provider_order": [
             "youtube", "lyprio", "lrcred", "lrclib", "betterlyrics", "unison",
             "kugou", "paxsenix", "limusic", "simpmusic", "musixmatch"
@@ -167,7 +168,13 @@ With `"big ahh"` text, when the displayed lyric line changes, the
 previous line slides out while the new line slides in with smoothstep
 easing over 320 ms: `scroll_anim: "left"` scrolls horizontally left,
 `"top"` scrolls vertically upward, and `"instant"` switches lines
-without that animation. `"normal"` text switches
+without that animation. `lyrics_anim` controls the word-synced lyric
+animation style, matching Metrolist: `apple` (default heavy-word lift,
+pulse, and glow with wipe), `braccato` (syllable swipe, wave lift,
+wobble shift, and long-word glow), `expressive` (per-glyph wipe, wobble,
+nudge, and glow), `simple` (wipe only), and `none` (no word animation).
+It only applies to lines with word-level timing and can be cycled in
+settings with the `lyrics animation` row. `"normal"` text switches
 lines instantly, keeps the current line centered, and dims unsung
 letters without per-letter glow, lift, or bounce. Empty placeholder and
 `No Lyrics` rows do not animate.
@@ -196,6 +203,7 @@ forces a fresh check.
 | Key | Notes |
 |-----|-------|
 | `folder` | Where your local `.lrc` files live |
+| `lyrics_anim` | Word-synced animation style: `apple` (default), `braccato`, `expressive`, `simple`, or `none` |
 | `provider_order` | Ordered list of lyric providers. The default matches Metrolist. In settings, expand the `lyrics order` row with Enter or a click to show provider rows, reorder them with ←/→, then collapse the row again with Enter, a click, or ← |
 | `offset_ms` | Nudge sync, `-10000`–`10000` |
 | `players` | Whitelist MPRIS players, first playing match wins (`playerctld` preferred). Empty means any |

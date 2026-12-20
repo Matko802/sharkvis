@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::lyric_anim::AnimStyle;
 use crate::mpris::{cmd_out, Track};
 
 #[derive(Clone, Default, PartialEq)]
@@ -2256,6 +2257,7 @@ pub struct LyricWorker {
     follow: bool,
     frozen: Option<f64>,
     word_sync: bool,
+    anim_style: AnimStyle,
     provider: String,
 }
 
@@ -2279,12 +2281,17 @@ impl LyricWorker {
             follow: true,
             frozen: None,
             word_sync: false,
+            anim_style: AnimStyle::Apple,
             provider: String::new(),
         }
     }
 
     pub fn set_offset_ms(&mut self, ms: i64) {
         self.offset_ms = ms.clamp(-10000, 10000);
+    }
+
+    pub(crate) fn set_anim_style(&mut self, style: AnimStyle) {
+        self.anim_style = style;
     }
 
     pub fn set_follow(&mut self, on: bool, pos: f64) {
@@ -2693,7 +2700,7 @@ impl LyricWorker {
                 hot = Some(i);
             }
         }
-        let cells = crate::lyric_anim::line_cells(line, pos);
+        let cells = crate::lyric_anim::line_cells_style(line, pos, self.anim_style);
         match hot {
             Some(k) => {
                 let (start, end) = ranges.get(k).copied().unwrap_or((len, len));
@@ -2998,6 +3005,7 @@ mod worker_tests {
             follow: true,
             frozen: None,
             word_sync: true,
+            anim_style: AnimStyle::Apple,
             provider: String::new(),
         }
     }
@@ -3187,6 +3195,32 @@ mod worker_tests {
                 .all(|c| *c == crate::lyric_anim::AnimCell::default()),
             "word sync disabled must not carry expressive animation"
         );
+    }
+
+    #[test]
+    fn worker_applies_selected_animation_style() {
+        let mut w = worker_with(vec![LyricLine {
+            t: 10.0,
+            end: None,
+            text: "one two three".to_string(),
+            words: vec![
+                super::LyricWord { t: 10.5, end: 11.0, text: "one".to_string(), trailing_space: true },
+                super::LyricWord { t: 11.0, end: 12.0, text: "two".to_string(), trailing_space: true },
+                super::LyricWord { t: 12.0, end: 13.0, text: "three".to_string(), trailing_space: false },
+            ],
+        }]);
+        w.update_pos(11.2);
+        w.set_anim_style(AnimStyle::None);
+        let rows = w.display_rows(&track_at(11.2), false);
+        assert!(
+            rows[0]
+                .cells
+                .iter()
+                .all(|c| *c == crate::lyric_anim::AnimCell::default())
+        );
+        w.set_anim_style(AnimStyle::Expressive);
+        let rows = w.display_rows(&track_at(11.2), false);
+        assert!(rows[0].cells.iter().any(|c| c.wobble > 0.0));
     }
 
     #[test]
