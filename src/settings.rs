@@ -42,7 +42,7 @@ const S_ALIGN: usize = S_OFFSET + 2;
 const S_WAVESM: usize = S_OFFSET + 3;
 const S_WORD: usize = S_OFFSET + 4;
 const S_COUNT: usize = S_OFFSET + 5;
-const S_SETTINGS_ANIM: usize = S_COUNT;
+const S_SCROLL_ANIM: usize = S_COUNT;
 const S_LYRICS_ORDER: usize = S_COUNT + 1;
 const S_RESET: usize = S_COUNT + 2;
 const CONFIRM_TIMEOUT_MS: i64 = 5000;
@@ -649,15 +649,15 @@ impl SettingsUi {
                     *changed |= CH_LAYOUT;
                 }
             }
-            S_SETTINGS_ANIM => {
+            S_SCROLL_ANIM => {
                 const ANIMS: [&str; 3] = ["left", "top", "instant"];
                 let idx = ANIMS
                     .iter()
-                    .position(|a| *a == cfg.settings_anim)
+                    .position(|a| *a == cfg.scroll_anim)
                     .unwrap_or(0) as i64;
                 let next = ANIMS[(idx + dir).rem_euclid(ANIMS.len() as i64) as usize];
-                if cfg.settings_anim != next {
-                    cfg.settings_anim = next.to_string();
+                if cfg.scroll_anim != next {
+                    cfg.scroll_anim = next.to_string();
                     *changed |= CH_LAYOUT;
                 }
             }
@@ -755,7 +755,7 @@ impl SettingsUi {
     }
 
     fn sections_with(cfg: &Config, lyrics_order_open: bool) -> Vec<(&'static str, Vec<usize>)> {
-        let mut visualizer = vec![S_MODE, S_FPS, S_SETTINGS_ANIM];
+        let mut visualizer = vec![S_MODE, S_FPS];
         if cfg.mode == "wave" {
             visualizer.push(S_WAVESM);
         }
@@ -778,7 +778,13 @@ impl SettingsUi {
             }
             "lyrics" | "text" => {
                 audio.clear();
-                lyrics.extend_from_slice(&[S_TEXTSIZE, S_STYLE, S_ALIGN, S_LYRICS_ORDER]);
+                lyrics.extend_from_slice(&[
+                    S_TEXTSIZE,
+                    S_STYLE,
+                    S_ALIGN,
+                    S_SCROLL_ANIM,
+                    S_LYRICS_ORDER,
+                ]);
                 if lyrics_order_open {
                     for provider in &cfg.provider_order {
                         if let Some(id) = provider_id(provider) {
@@ -1335,8 +1341,8 @@ impl SettingsUi {
                         "reset all".to_string()
                     } else if id == S_LYRICS_ORDER {
                         "lyrics order".to_string()
-                    } else if id == S_SETTINGS_ANIM {
-                        "panel anim".to_string()
+                    } else if id == S_SCROLL_ANIM {
+                        "scroll animation".to_string()
                     } else if let Some(provider) = provider_name(id) {
                         crate::render::provider_label(provider)
                     } else {
@@ -1459,7 +1465,7 @@ fn format_value(cfg: &Config, id: usize) -> String {
             }
         }
         S_MODE => cfg.mode.clone(),
-        S_SETTINGS_ANIM => cfg.settings_anim.clone(),
+        S_SCROLL_ANIM => cfg.scroll_anim.clone(),
         S_NOISE => format!("{:.2}", cfg.noise_reduction),
         S_WAVESM => format!("{:.2}", cfg.wave_smoothing),
         S_SENS => format!("{:.0}", cfg.sensitivity),
@@ -1615,6 +1621,7 @@ mod tests {
         assert!(!wave.contains(&S_BARS) && !wave.contains(&S_TEXTSIZE) && !wave.contains(&S_SENS));
         assert!(wave.contains(&S_MODE) && wave.contains(&S_FPS) && wave.contains(&S_RATE));
         assert!(wave.contains(&S_WAVESM) && !wave.contains(&S_ALIGN));
+        assert!(!wave.contains(&S_SCROLL_ANIM));
         let scope = rows_for("oscilloscope");
         assert!(scope.contains(&S_CHARSET) && scope.contains(&S_RATE));
         assert!(!scope.contains(&S_BARS) && !scope.contains(&S_TEXTSIZE));
@@ -1622,6 +1629,7 @@ mod tests {
         assert!(lyr.contains(&S_CHARSET));
         assert!(lyr.contains(&S_TEXTSIZE) && lyr.contains(&S_OFFSET));
         assert!(lyr.contains(&S_LYRICS_ORDER));
+        assert!(lyr.contains(&S_SCROLL_ANIM));
         for index in 0..crate::lyrics::ALL_PROVIDERS.len() {
             assert!(!lyr.contains(&(S_PROVIDER_BASE + index)));
         }
@@ -1909,25 +1917,25 @@ mod tests {
     }
 
     #[test]
-    fn settings_anim_cycles_left_top_and_instant() {
+    fn scroll_anim_cycles_left_top_and_instant() {
         let mut cfg = Config::default();
         let mut changed = 0;
-        assert_eq!(format_value(&cfg, S_SETTINGS_ANIM), "left");
-        SettingsUi::adjust(&mut cfg, S_SETTINGS_ANIM, 1, &mut changed);
-        assert_eq!(cfg.settings_anim, "top");
-        assert_eq!(format_value(&cfg, S_SETTINGS_ANIM), "top");
+        assert_eq!(format_value(&cfg, S_SCROLL_ANIM), "left");
+        SettingsUi::adjust(&mut cfg, S_SCROLL_ANIM, 1, &mut changed);
+        assert_eq!(cfg.scroll_anim, "top");
+        assert_eq!(format_value(&cfg, S_SCROLL_ANIM), "top");
         assert_ne!(changed & CH_LAYOUT, 0);
-        SettingsUi::adjust(&mut cfg, S_SETTINGS_ANIM, 1, &mut changed);
-        assert_eq!(cfg.settings_anim, "instant");
-        assert_eq!(format_value(&cfg, S_SETTINGS_ANIM), "instant");
-        SettingsUi::adjust(&mut cfg, S_SETTINGS_ANIM, 1, &mut changed);
-        assert_eq!(cfg.settings_anim, "left");
-        SettingsUi::adjust(&mut cfg, S_SETTINGS_ANIM, -1, &mut changed);
-        assert_eq!(cfg.settings_anim, "instant");
-        SettingsUi::adjust(&mut cfg, S_SETTINGS_ANIM, -1, &mut changed);
-        assert_eq!(cfg.settings_anim, "top");
-        SettingsUi::adjust(&mut cfg, S_SETTINGS_ANIM, -1, &mut changed);
-        assert_eq!(cfg.settings_anim, "left");
+        SettingsUi::adjust(&mut cfg, S_SCROLL_ANIM, 1, &mut changed);
+        assert_eq!(cfg.scroll_anim, "instant");
+        assert_eq!(format_value(&cfg, S_SCROLL_ANIM), "instant");
+        SettingsUi::adjust(&mut cfg, S_SCROLL_ANIM, 1, &mut changed);
+        assert_eq!(cfg.scroll_anim, "left");
+        SettingsUi::adjust(&mut cfg, S_SCROLL_ANIM, -1, &mut changed);
+        assert_eq!(cfg.scroll_anim, "instant");
+        SettingsUi::adjust(&mut cfg, S_SCROLL_ANIM, -1, &mut changed);
+        assert_eq!(cfg.scroll_anim, "top");
+        SettingsUi::adjust(&mut cfg, S_SCROLL_ANIM, -1, &mut changed);
+        assert_eq!(cfg.scroll_anim, "left");
     }
 
     #[test]

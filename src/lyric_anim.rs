@@ -15,6 +15,9 @@ pub(crate) struct AnimCell {
     pub shift: f32,
     pub band: f32,
     pub heavy: bool,
+    pub wobble: f32,
+    pub nudge: f32,
+    pub word_glow: f32,
 }
 
 impl Default for AnimCell {
@@ -29,6 +32,9 @@ impl Default for AnimCell {
             shift: 0.0,
             band: 0.0,
             heavy: false,
+            wobble: 0.0,
+            nudge: 0.0,
+            word_glow: 0.0,
         }
     }
 }
@@ -1147,6 +1153,32 @@ fn grow_fraction(c: &VisualCluster, pos_ms: i64) -> f32 {
     (elapsed as f32 / span_ms).clamp(0.0, 1.0)
 }
 
+fn expressive_impact_base(word: &ReconstructedWord) -> f32 {
+    let duration_ms = (word.word_end_ms - word.word_start_ms).max(0) as f32;
+    let word_len = word.word_len.max(1) as f32;
+    let impact_ratio = duration_ms / word_len;
+    (((impact_ratio - 100.0) / 250.0).clamp(0.0, 1.0) * 0.6
+        + ((duration_ms - 300.0) / 1500.0).clamp(0.0, 1.0) * 0.4)
+        .clamp(0.0, 1.0)
+}
+
+fn expressive_wobble(start_ms: i64, pos_ms: i64) -> f32 {
+    let elapsed = (pos_ms - start_ms) as f32;
+    if !(0.0..=750.0).contains(&elapsed) {
+        0.0
+    } else if elapsed < 125.0 {
+        elapsed / 125.0
+    } else {
+        (1.0 - (elapsed - 125.0) / 625.0).max(0.0)
+    }
+}
+
+fn expressive_glyph_progress(factor: f32, char_index: usize, char_count: usize) -> f32 {
+    let count = char_count.max(1) as f32;
+    let index = char_index as f32;
+    ((factor - index / count) * count).clamp(0.0, 1.0)
+}
+
 fn compute_wipe(
     c: &VisualCluster,
     is_rtl_line: bool,
@@ -1291,6 +1323,53 @@ pub(crate) fn line_cells(line: &LyricLine, pos: f64) -> Vec<AnimCell> {
     let active_line_idx = if active_syl_idx >= 0 { 0 } else { -1 };
     let is_active_syl_last_of_line =
         active_syl_idx >= 0 && active_syl_idx == aligned.len() as i32 - 1;
+    let mut word_glows = vec![0.0f32; n];
+    let mut word_wobbles = vec![0.0f32; n];
+    let mut word_nudges = vec![0.0f32; n];
+    for word in &reconstructed {
+        let start = word.start_index.min(n);
+        let end = word.end_index.min(n);
+        if start >= end {
+            continue;
+        }
+        let w_start = word.word_start_ms;
+        let duration = (word.word_end_ms - w_start).max(100);
+        let w_end = w_start + duration;
+        let progress = ((pos_ms - w_start) as f32 / duration as f32).clamp(0.0, 1.0);
+        let is_sung = pos_ms > w_end;
+        let is_active = pos_ms >= w_start && pos_ms <= w_end;
+        let factor = if is_sung {
+            1.0
+        } else if is_active {
+            progress
+        } else {
+            0.0
+        };
+        let fade_factor =
+            (factor * 5.0).clamp(0.0, 1.0) * ((1.0 - factor) * 8.0).clamp(0.0, 1.0);
+        let impact_factor = expressive_impact_base(word) * fade_factor;
+        let glow = if !is_sung && factor > 0.001 && impact_factor > 0.01 {
+            (impact_factor * 0.6).clamp(0.0, 0.6)
+        } else {
+            0.0
+        };
+        let wobble = expressive_wobble(w_start, pos_ms);
+        let count = end - start;
+        for ci in start..end {
+            let char_lp = expressive_glyph_progress(progress, ci - start, count);
+            let nudge = if !is_sung && factor > 0.0 {
+                (0.038
+                    * (char_lp * std::f32::consts::PI).sin()
+                    * (-3.0 * char_lp).exp())
+                .max(0.0)
+            } else {
+                0.0
+            };
+            word_glows[ci] = glow;
+            word_wobbles[ci] = wobble;
+            word_nudges[ci] = nudge;
+        }
+    }
     let mut cells = vec![AnimCell::with_state(STATE_UNLIT); n];
     for c in &clusters {
         let grow = if c.is_heavy {
@@ -1333,6 +1412,9 @@ pub(crate) fn line_cells(line: &LyricLine, pos: f64) -> Vec<AnimCell> {
                     shift,
                     band: 0.0,
                     heavy: true,
+                    wobble: 0.0,
+                    nudge: 0.0,
+                    word_glow: 0.0,
                 };
             }
             continue;
@@ -1390,8 +1472,16 @@ pub(crate) fn line_cells(line: &LyricLine, pos: f64) -> Vec<AnimCell> {
                 shift,
                 band,
                 heavy: c.is_heavy,
+                wobble: 0.0,
+                nudge: 0.0,
+                word_glow: 0.0,
             };
         }
+    }
+    for ci in 0..n {
+        cells[ci].word_glow = word_glows[ci];
+        cells[ci].wobble = word_wobbles[ci];
+        cells[ci].nudge = word_nudges[ci];
     }
     cells
 }

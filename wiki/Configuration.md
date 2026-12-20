@@ -37,7 +37,7 @@ panel save automatically when you close it.
     },
     "visualizer": {
         "mode": "lyrics",
-        "settings_anim": "left",
+        "scroll_anim": "left",
         "text_align": "center",
         "text_size": 1,
         "text_style": "big ahh",
@@ -135,10 +135,11 @@ gradient from `gradient_low` (left) to `gradient_high` (right).
 | `text_size` | `1`–`5` scales the letters, `0` means auto fit. An explicit size keeps its scale and crops to a window that follows the current line when taller than the screen |
 | `text_style` | `"big ahh"` block letters (default), `"normal"` plain small terminal text with a 50-line window around the current line and surrounding lines forced grey |
 
-`settings_anim` chooses whether the settings panel slides open from the
-`left` (default) or from the `top`, or `instant` to skip the panel animation
-and switch lyric lines without the slide transition. Switch it in settings
-with the `panel anim` row.
+`scroll_anim` controls how lyric lines scroll: `left` (default) slides
+horizontally, `top` slides vertically upward, and `instant` switches lines
+without the slide transition. It only affects lyrics; the settings panel
+always slides open and closed from the left. Switch it in settings with
+the `scroll animation` row.
 
 In settings, the `charset` row appears under Layout in every mode and
 cycles built-in presets (`blocks`, `half`, `shades`, `braille`,
@@ -147,7 +148,8 @@ cycles built-in presets (`blocks`, `half`, `shades`, `braille`,
 the built-in charset editor: type to insert symbols, use ←/→/Home/End and
 Backspace/Delete to edit (up to 64 characters), then Enter to save or
 Esc to cancel. Saving an empty charset restores the default blocks.
-The settings panel slides open and closed with a short eased animation.
+The settings panel always slides open and closed from the left with a
+short eased animation.
 The Audio section only appears in modes that visualize audio (`bars`,
 `wave`, `oscilloscope`), though audio keeps running in lyrics mode for
 jefetch.
@@ -163,7 +165,7 @@ dimmed `No Lyrics` line instead.
 
 With `"big ahh"` text, when the displayed lyric line changes, the
 previous line slides out while the new line slides in with smoothstep
-easing over 320 ms: `settings_anim: "left"` scrolls horizontally left,
+easing over 320 ms: `scroll_anim: "left"` scrolls horizontally left,
 `"top"` scrolls vertically upward, and `"instant"` switches lines
 without that animation. `"normal"` text switches
 lines instantly, keeps the current line centered, and dims unsung

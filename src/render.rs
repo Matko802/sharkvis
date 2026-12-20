@@ -114,13 +114,21 @@ fn cell_boost(cell: AnimCell) -> f32 {
     (cell.glow.max(0.0) * 1.7
         + cell.band.max(0.0) * 0.75
         + pulse * 0.35
-        + cell.active.max(0.0) * 0.18)
+        + cell.active.max(0.0) * 0.18
+        + cell.word_glow.max(0.0) * 1.1
+        + cell.wobble.max(0.0) * 0.08
+        + cell.nudge.max(0.0) * 5.0)
         .clamp(0.0, 0.88)
 }
 
 fn cell_motion(cell: AnimCell, em_h: f32, box_w: f32) -> (i32, i32) {
-    let dy = -(((0.05 * cell.lift + 0.035 * cell.pulse + 0.05 * cell.active) * em_h).round()
-        as i32);
+    let dy = -(((0.05 * cell.lift
+        + 0.035 * cell.pulse
+        + 0.05 * cell.active
+        + 0.02 * cell.wobble
+        + cell.nudge)
+        * em_h)
+        .round() as i32);
     let dx = (cell.shift * 0.08 * box_w).round() as i32;
     (dx, dy)
 }
@@ -148,7 +156,11 @@ fn anim_boosts(cells: &[AnimCell], text: &[char]) -> Vec<f32> {
             continue;
         }
         if let Some(cell) = cells.get(i) {
-            if cell.state != STATE_UNLIT {
+            if cell.state != STATE_UNLIT
+                || cell.word_glow > 0.0
+                || cell.wobble > 0.0
+                || cell.nudge > 0.0
+            {
                 own[i] = cell_boost(*cell);
             }
         }
@@ -496,7 +508,7 @@ impl Renderer {
         }
     }
 
-    pub fn set_text_anim(&mut self, mode: &str) {
+    pub fn set_scroll_anim(&mut self, mode: &str) {
         self.text_instant = mode == "instant";
         self.text_slide_left = mode == "left";
         if self.text_instant {
@@ -1626,7 +1638,11 @@ impl Renderer {
                 let box_w = if k + 1 < line.len() { (w + 1) * s } else { w * s };
                 let cell = cells.get(ci).copied().unwrap_or_default();
                 let modifier = cell_modifier(cell);
-                let boost = if cell.state == STATE_UNLIT {
+                let boost = if cell.state == STATE_UNLIT
+                    && cell.word_glow <= 0.0
+                    && cell.wobble <= 0.0
+                    && cell.nudge <= 0.0
+                {
                     0.0
                 } else {
                     boosts.get(ci).copied().unwrap_or(0.0)
