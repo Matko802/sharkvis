@@ -41,7 +41,7 @@ use crate::dsp::Dsp;
 use crate::lyrics::{FetchOpts, LyricWorker};
 use crate::mpris::{Track, TrackWorker};
 use crate::render::{RenderMode, Renderer, RendererWidget};
-use crate::settings::{SettingsUi, SettingsWidget, CH_AUDIO, CH_DSP, CH_LAYOUT};
+use crate::settings::{SettingsUi, SettingsWidget, CH_AUDIO, CH_DSP};
 use crate::term::term_cell_aspect;
 
 const VIS_EPS: f64 = 0.001;
