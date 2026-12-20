@@ -1802,11 +1802,7 @@ pub(crate) fn normalize_provider_order(names: &[&str]) -> Vec<String> {
     }
     for provider in ALL_PROVIDERS {
         if !out.iter().any(|existing| existing.as_str() == provider) {
-            if provider == "youtube" {
-                out.insert(0, provider.to_string());
-            } else {
-                out.push(provider.to_string());
-            }
+            out.push(provider.to_string());
         }
     }
     out
@@ -3712,7 +3708,10 @@ mod port_tests {
             ]
         );
         let reordered = super::normalize_provider_order(&["simpmusic", "lyrio", "lrclib"]);
-        assert_eq!(&reordered[..4], ["youtube", "simpmusic", "lyprio", "lrclib"]);
+        assert_eq!(
+            &reordered[..4],
+            ["simpmusic", "lyprio", "lrclib", "youtube"]
+        );
         assert_eq!(reordered.len(), super::ALL_PROVIDERS.len());
     }
 

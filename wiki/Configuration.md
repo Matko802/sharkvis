@@ -182,9 +182,9 @@ letters without per-letter glow, lift, or bounce. Empty placeholder and
 ## Lyrics
 
 Local `.lrc` files under `folder` win first (fuzzy matched on artist
-plus title). Then the provider chain starts with YouTube
-subtitles/lyrics via `yt-dlp` (from the player URL when available, else
-a duration-guarded search), followed by the configured providers such as
+plus title). Then configured providers are tried in the `provider_order`
+from settings, including YouTube subtitles/lyrics via `yt-dlp` (from the
+player URL when available, else a duration-guarded search), alongside
 [lrclib.net](https://lrclib.net),
 [Musixmatch](https://www.musixmatch.com), and the rest of the Metrolist
 provider set.
