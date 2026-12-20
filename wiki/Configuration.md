@@ -123,9 +123,10 @@ live in the panel with `g`. (`text` still works in old configs as an
 alias for `lyrics`.)
 
 `lyrics` renders the current lyric line in big block letters at a
-fixed brightness — it is not audio-visualized, so lyrics mode does not
-capture audio, run the DSP, or publish live audio levels. Each line runs
-its own gradient from `gradient_low` (left) to `gradient_high` (right).
+fixed brightness — it is not audio-visualized, but the audio pipeline
+still captures audio, runs the DSP, and publishes live audio levels so
+jefetch keeps reacting while lyrics are shown. Each line runs its own
+gradient from `gradient_low` (left) to `gradient_high` (right).
 
 | Key | Notes |
 |-----|-------|
@@ -147,8 +148,9 @@ the built-in charset editor: type to insert symbols, use ←/→/Home/End and
 Backspace/Delete to edit (up to 64 characters), then Enter to save or
 Esc to cancel. Saving an empty charset restores the default blocks.
 The settings panel slides open and closed with a short eased animation.
-The Audio section only appears in modes that use it (`bars`, `wave`,
-`oscilloscope`).
+The Audio section only appears in modes that visualize audio (`bars`,
+`wave`, `oscilloscope`), though audio keeps running in lyrics mode for
+jefetch.
 
 Anything outside the built-in Latin set renders through embedded GNU
 Unifont bitmaps (CJK, Hangul, kana, Cyrillic, Greek, …). Accented
