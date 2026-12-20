@@ -26,6 +26,13 @@ pub const CHARSET_PRESETS: &[(&str, &str)] = &[
     ("shades", "░▒▓█"),
     ("braille", "⣀⣄⣤⣦⣶⣷⣿"),
     ("ascii", " .:-=+*#"),
+    ("quarters", "▁▃▅▇█"),
+    ("braille-dots", "⠁⠃⠇⠏⠟⠿⡿⣿"),
+    ("ticks", "▏▎▍▌▋▊▉█"),
+    ("circles", "○◔◐◕●"),
+    ("squares", "▫▪■"),
+    ("ascii-dense", " .:-=+*#%@"),
+    ("stars", "·⁺✧✦★"),
 ];
 
 pub fn charset_preset_index(chars: &[u8]) -> Option<usize> {

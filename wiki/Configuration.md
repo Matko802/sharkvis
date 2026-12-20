@@ -135,9 +135,12 @@ its own gradient from `gradient_low` (left) to `gradient_high` (right).
 
 In settings, the `charset` row appears under Layout in every mode and
 cycles built-in presets (`blocks`, `half`, `shades`, `braille`,
-`ascii`) with ←/→. Press Enter to edit custom symbols in `$VISUAL`,
-then `$EDITOR`, falling back to `vi` when neither is set. The Audio
-section only appears in modes that use it (`bars`, `wave`,
+`ascii`, `quarters`, `braille-dots`, `ticks`, `circles`, `squares`,
+`ascii-dense`, `stars`) with ←/→. Press Enter (or click its right side) to open
+the built-in charset editor: type to insert symbols, use ←/→/Home/End and
+Backspace/Delete to edit (up to 64 characters), then Enter to save or
+Esc to cancel. Saving an empty charset restores the default blocks.
+The Audio section only appears in modes that use it (`bars`, `wave`,
 `oscilloscope`).
 
 Anything outside the built-in Latin set renders through embedded GNU

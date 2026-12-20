@@ -16,7 +16,6 @@ use crate::config::{
 pub const CH_LAYOUT: u32 = 1 << 0;
 pub const CH_DSP: u32 = 1 << 1;
 pub const CH_AUDIO: u32 = 1 << 2;
-pub const CH_EDITOR: u32 = 1 << 3;
 
 const S_MODE: usize = 0;
 const S_BARS: usize = 1;
@@ -46,6 +45,7 @@ const S_COUNT: usize = S_OFFSET + 5;
 const S_RESET: usize = S_COUNT;
 const CONFIRM_TIMEOUT_MS: i64 = 5000;
 const LABEL_W: usize = 13;
+const MAX_CHARSET_CHARS: usize = 64;
 
 const LABELS: [&str; S_COUNT] = [
     "type",
@@ -146,6 +146,10 @@ pub struct SettingsUi {
     scroll: usize,
     last_table: Rect,
     last_hit: Vec<Option<usize>>,
+    editing_charset: bool,
+    charset_buf: Vec<char>,
+    charset_cursor: usize,
+    charset_scroll: usize,
 }
 
 impl Default for SettingsUi {
@@ -157,6 +161,10 @@ impl Default for SettingsUi {
             scroll: 0,
             last_table: Rect::new(0, 0, 0, 0),
             last_hit: Vec::new(),
+            editing_charset: false,
+            charset_buf: Vec::new(),
+            charset_cursor: 0,
+            charset_scroll: 0,
         }
     }
 }
@@ -817,8 +825,90 @@ impl SettingsUi {
         self.confirm_reset = false;
     }
 
+    pub fn editing_charset(&self) -> bool {
+        self.editing_charset
+    }
+
+    fn open_charset_editor(&mut self, cfg: &Config) {
+        self.charset_buf = String::from_utf8_lossy(&cfg.chars)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_CHARSET_CHARS)
+            .collect();
+        self.charset_cursor = self.charset_buf.len();
+        self.charset_scroll = 0;
+        self.editing_charset = true;
+        self.confirm_reset = false;
+    }
+
+    fn close_charset_editor(&mut self) {
+        self.editing_charset = false;
+        self.charset_buf.clear();
+        self.charset_cursor = 0;
+        self.charset_scroll = 0;
+    }
+
+    fn commit_charset_editor(&mut self, cfg: &mut Config, changed: &mut u32) {
+        let next = if self.charset_buf.is_empty() {
+            crate::config::DEFAULT_CHARS.to_vec()
+        } else {
+            self.charset_buf
+                .iter()
+                .copied()
+                .collect::<String>()
+                .into_bytes()
+        };
+        if next != cfg.chars {
+            cfg.chars = next;
+            *changed |= CH_LAYOUT;
+        }
+        self.close_charset_editor();
+    }
+
+    fn key_charset_editor(&mut self, cfg: &mut Config, key: KeyEvent, changed: &mut u32) {
+        match key.code {
+            KeyCode::Esc => self.close_charset_editor(),
+            KeyCode::Enter => self.commit_charset_editor(cfg, changed),
+            KeyCode::Backspace => {
+                if self.charset_cursor > 0 {
+                    self.charset_cursor -= 1;
+                    self.charset_buf.remove(self.charset_cursor);
+                }
+            }
+            KeyCode::Delete => {
+                if self.charset_cursor < self.charset_buf.len() {
+                    self.charset_buf.remove(self.charset_cursor);
+                }
+            }
+            KeyCode::Left => {
+                self.charset_cursor = self.charset_cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                self.charset_cursor = (self.charset_cursor + 1).min(self.charset_buf.len());
+            }
+            KeyCode::Home => self.charset_cursor = 0,
+            KeyCode::End => self.charset_cursor = self.charset_buf.len(),
+            KeyCode::Char('c') | KeyCode::Char('C')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.close_charset_editor();
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if !c.is_control() && self.charset_buf.len() < MAX_CHARSET_CHARS {
+                    self.charset_buf.insert(self.charset_cursor, c);
+                    self.charset_cursor += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn key(&mut self, cfg: &mut Config, key: KeyEvent, changed: &mut u32) {
         if key.kind == KeyEventKind::Release {
+            return;
+        }
+        if self.editing_charset {
+            self.key_charset_editor(cfg, key, changed);
             return;
         }
         self.expire_confirm();
@@ -862,7 +952,7 @@ impl SettingsUi {
             }
             KeyCode::Enter => {
                 if self.sel == S_CHARSET {
-                    *changed |= CH_EDITOR;
+                    self.open_charset_editor(cfg);
                 } else if self.sel == S_RESET {
                     self.handle_reset(cfg, changed);
                     self.clamp_sel(cfg);
@@ -889,6 +979,9 @@ impl SettingsUi {
     }
 
     pub fn click(&mut self, cfg: &mut Config, x: u32, y: u32, changed: &mut u32) {
+        if self.editing_charset {
+            return;
+        }
         self.expire_confirm();
         let t = self.last_table;
         if t.width == 0 || t.height == 0 {
@@ -911,7 +1004,7 @@ impl SettingsUi {
         self.confirm_reset = false;
         if x >= tx + tw / 2 {
             if id == S_CHARSET {
-                *changed |= CH_EDITOR;
+                self.open_charset_editor(cfg);
             } else {
                 Self::adjust(cfg, id, 1, changed);
             }
@@ -919,6 +1012,125 @@ impl SettingsUi {
             Self::adjust(cfg, id, -1, changed);
         }
         self.clamp_sel(cfg);
+    }
+
+    fn render_charset_editor(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        theme: SettingsTheme,
+        hi_accent: Color,
+    ) {
+        let title = vec![
+            Span::styled(
+                "◆ ",
+                Style::default().fg(hi_accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "sharkvis ",
+                Style::default().fg(hi_accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("charset editor ", Style::default().fg(theme.at(0.35))),
+            Span::styled(
+                format!("· {}/{} ", self.charset_buf.len(), MAX_CHARSET_CHARS),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ];
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Plain)
+            .border_style(Style::default().fg(theme.at(0.0)))
+            .title(Line::from(title))
+            .title_bottom(
+                Line::from(Span::styled(
+                    " enter save · esc cancel ",
+                    Style::default().fg(Color::DarkGray),
+                ))
+                .right_aligned(),
+            );
+        let inner = block.inner(area);
+        block.render(area, buf);
+        paint_border_gradient(area, buf, theme);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+
+        let avail = inner.width.saturating_sub(2) as usize;
+        if avail > 0 {
+            if self.charset_cursor < self.charset_scroll {
+                self.charset_scroll = self.charset_cursor;
+            }
+            if self.charset_cursor >= self.charset_scroll + avail {
+                self.charset_scroll = self.charset_cursor + 1 - avail;
+            }
+        }
+        let contrast = contrast_on(hi_accent);
+        let mut spans = vec![Span::styled(
+            "▸ ",
+            Style::default().fg(hi_accent).add_modifier(Modifier::BOLD),
+        )];
+        if avail > 0 {
+            let end = (self.charset_scroll + avail)
+                .min(self.charset_buf.len().max(self.charset_cursor + 1));
+            for idx in self.charset_scroll..end {
+                if idx < self.charset_buf.len() {
+                    let c = self.charset_buf[idx];
+                    if idx == self.charset_cursor {
+                        spans.push(Span::styled(
+                            c.to_string(),
+                            Style::default()
+                                .fg(contrast)
+                                .bg(hi_accent)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    } else {
+                        spans.push(Span::styled(c.to_string(), Style::default().fg(Color::White)));
+                    }
+                } else if idx == self.charset_cursor {
+                    spans.push(Span::styled(
+                        " ",
+                        Style::default().fg(contrast).bg(hi_accent),
+                    ));
+                }
+            }
+        }
+        let input_area = Rect::new(inner.x, inner.y, inner.width, 1);
+        Paragraph::new(Line::from(spans))
+            .style(Style::default().bg(Color::Reset))
+            .render(input_area, buf);
+
+        if inner.height >= 2 {
+            let preview_area = Rect::new(inner.x, inner.y + 1, inner.width, 1);
+            let label = " preview ";
+            let mut spans = vec![Span::styled(label, Style::default().fg(Color::DarkGray))];
+            let avail_p = (inner.width as usize).saturating_sub(label.chars().count());
+            let mut used = 0usize;
+            let n = self.charset_buf.len();
+            for (i, &c) in self.charset_buf.iter().enumerate() {
+                if used + 2 > avail_p {
+                    break;
+                }
+                let t = if n <= 1 {
+                    0.0
+                } else {
+                    i as f64 / (n - 1) as f64
+                };
+                spans.push(Span::styled(c.to_string(), Style::default().fg(theme.at(t))));
+                spans.push(Span::raw(" "));
+                used += 2;
+            }
+            if self.charset_buf.is_empty() && avail_p > 0 {
+                spans.push(Span::styled(
+                    "(default blocks)",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            Paragraph::new(Line::from(spans))
+                .style(Style::default().bg(Color::Reset))
+                .render(preview_area, buf);
+        }
+        self.last_table = Rect::new(0, 0, 0, 0);
+        self.last_hit.clear();
     }
 
     fn render_panel(
@@ -938,6 +1150,10 @@ impl SettingsUi {
         Clear.render(area, buf);
         let theme = SettingsTheme::new(accent_lo, accent_hi, cfg);
         let hi_accent = theme.high();
+        if self.editing_charset {
+            self.render_charset_editor(area, buf, theme, hi_accent);
+            return;
+        }
         let mut title = vec![
             Span::styled(
                 "◆ ",
@@ -1431,7 +1647,27 @@ mod tests {
         ui.sel = S_CHARSET;
         changed = 0;
         ui.key(&mut cfg, key(KeyCode::Enter), &mut changed);
-        assert_ne!(changed & CH_EDITOR, 0);
+        assert!(ui.editing_charset());
+        assert_eq!(changed, 0);
+        ui.key(&mut cfg, key(KeyCode::Backspace), &mut changed);
+        ui.key(&mut cfg, key(KeyCode::Char('x')), &mut changed);
+        ui.key(&mut cfg, key(KeyCode::Left), &mut changed);
+        ui.key(&mut cfg, key(KeyCode::Char('y')), &mut changed);
+        assert_eq!(changed, 0);
+        ui.key(&mut cfg, key(KeyCode::Enter), &mut changed);
+        assert!(!ui.editing_charset());
+        assert_eq!(cfg.chars, "▁▂▃▄▅▆▇yx".as_bytes());
+        assert_ne!(changed & CH_LAYOUT, 0);
+        assert_eq!(format_value(&cfg, S_CHARSET), "▁▂▃▄▅▆▇yx");
+        ui.sel = S_CHARSET;
+        changed = 0;
+        ui.key(&mut cfg, key(KeyCode::Enter), &mut changed);
+        assert!(ui.editing_charset());
+        ui.key(&mut cfg, key(KeyCode::Char('!')), &mut changed);
+        ui.key(&mut cfg, key(KeyCode::Esc), &mut changed);
+        assert!(!ui.editing_charset());
+        assert_eq!(cfg.chars, "▁▂▃▄▅▆▇yx".as_bytes());
+        assert_eq!(changed, 0);
         cfg.chars = b"xyz".to_vec();
         assert_eq!(format_value(&cfg, S_CHARSET), "xyz");
         SettingsUi::adjust(&mut cfg, S_CHARSET, 1, &mut changed);
@@ -1444,6 +1680,29 @@ mod tests {
                 .as_bytes()
                 .to_vec()
         );
+    }
+
+    #[test]
+    fn charset_editor_renders_and_empty_save_uses_defaults() {
+        let mut cfg = Config::default();
+        cfg.mode = "bars".to_string();
+        cfg.chars = b"xyz".to_vec();
+        let mut ui = SettingsUi::default();
+        ui.sel = S_CHARSET;
+        let mut changed = 0;
+        ui.key(&mut cfg, key(KeyCode::Enter), &mut changed);
+        let buf = render(&mut ui, &cfg, 44, 30);
+        let text = buffer_text(&buf);
+        assert!(text.contains("charset editor"));
+        assert!(text.contains("preview"));
+        assert!(text.contains("xyz"));
+        ui.key(&mut cfg, key(KeyCode::Home), &mut changed);
+        ui.key(&mut cfg, key(KeyCode::Delete), &mut changed);
+        ui.key(&mut cfg, key(KeyCode::Delete), &mut changed);
+        ui.key(&mut cfg, key(KeyCode::Delete), &mut changed);
+        ui.key(&mut cfg, key(KeyCode::Enter), &mut changed);
+        assert_eq!(cfg.chars, crate::config::DEFAULT_CHARS.to_vec());
+        assert_ne!(changed & CH_LAYOUT, 0);
     }
 
     #[test]
