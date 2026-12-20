@@ -403,7 +403,6 @@ fn apply_settings(
     cols: u32,
     chmask: u32,
     audio_reinit: bool,
-    x_off: usize,
     cover: Option<((u8, u8, u8), (u8, u8, u8))>,
 ) {
     let new_bars = bar_count_for(cols, cfg);
@@ -450,7 +449,6 @@ fn apply_settings(
     rnd.set_glyphs(Some(&cfg.chars));
     rnd.set_wave(cfg.sample_rate);
     rnd.set_text_instant(cfg.settings_anim == "instant");
-    rnd.set_offset(x_off);
     rnd.clear();
 
     if chmask != 0 {
@@ -741,7 +739,6 @@ fn main() {
 
     let mut gate_open = false;
     let mut settings_anim = 0.0f64;
-    let mut settings_offset = 0usize;
     let mut settings_anim_at = Instant::now();
     let mut last_settings_mode = cfg.settings_anim.clone();
 
@@ -832,7 +829,7 @@ fn main() {
                 apply_settings(
                     &mut dsp, &mut rnd, &mut audio, &mut cfg, &mut bars,
                     &mut heights, &mut last_h, rows, cols, chmask, (chmask & CH_AUDIO) != 0,
-                    settings_offset, cover_colors,
+                    cover_colors,
                 );
                 chmask = 0;
                 force_draw = true;
@@ -851,7 +848,7 @@ fn main() {
                     apply_settings(
                         &mut dsp, &mut rnd, &mut audio, &mut cfg, &mut bars,
                         &mut heights, &mut last_h, rows, cols, chmask, (chmask & CH_AUDIO) != 0,
-                        settings_offset, cover_colors,
+                        cover_colors,
                     );
 
                     cfg_dirty = true;
@@ -985,12 +982,6 @@ fn main() {
             }
         }
         let animating = settings_anim != anim_target;
-        let new_offset = settings_anim_extent(panel_width_for(cols), settings_anim);
-        if new_offset != settings_offset {
-            settings_offset = new_offset;
-            rnd.set_offset(new_offset);
-            force_draw = true;
-        }
         if animating || settings_anim > 0.0 {
             force_draw = true;
         }

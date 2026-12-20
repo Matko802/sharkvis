@@ -439,10 +439,6 @@ impl Renderer {
         self.transition = None;
     }
 
-    pub fn set_offset(&mut self, x_off: usize) {
-        self.x_off = x_off;
-    }
-
     pub fn set_text_instant(&mut self, instant: bool) {
         self.text_instant = instant;
         if instant {
