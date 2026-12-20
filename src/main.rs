@@ -100,6 +100,17 @@ fn panel_width_for(cols: u32) -> usize {
     pw as usize
 }
 
+const SETTINGS_ANIM_SECS: f64 = 0.18;
+
+fn settings_ease(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn settings_anim_width(pw: usize, anim: f64) -> usize {
+    ((pw as f64) * settings_ease(anim)).round() as usize
+}
+
 fn bar_count_for(cols: u32, cfg: &Config) -> usize {
     let step = cfg.bar_width + cfg.bar_spacing;
     let avail = if step > 0 { (cols as usize) / step } else { cols as usize };
@@ -745,6 +756,9 @@ fn main() {
     let mut live = state::StateWriter::new();
 
     let mut gate_open = false;
+    let mut settings_anim = 0.0f64;
+    let mut settings_offset = 0usize;
+    let mut settings_anim_at = Instant::now();
 
     state::remove_stale_state();
 
@@ -832,8 +846,8 @@ fn main() {
                 let _ = execute!(std::io::stdout(), DisableMouseCapture);
                 apply_settings(
                     &mut dsp, &mut rnd, &mut audio, &mut audio_on, &mut cfg, &mut bars,
-                    &mut heights, &mut last_h, rows, cols, chmask, (chmask & CH_AUDIO) != 0, 0,
-                    cover_colors,
+                    &mut heights, &mut last_h, rows, cols, chmask, (chmask & CH_AUDIO) != 0,
+                    settings_offset, cover_colors,
                 );
                 chmask = 0;
                 force_draw = true;
@@ -852,7 +866,7 @@ fn main() {
                     apply_settings(
                         &mut dsp, &mut rnd, &mut audio, &mut audio_on, &mut cfg, &mut bars,
                         &mut heights, &mut last_h, rows, cols, chmask, (chmask & CH_AUDIO) != 0,
-                        panel_width_for(cols), cover_colors,
+                        settings_offset, cover_colors,
                     );
 
                     cfg_dirty = true;
@@ -868,7 +882,6 @@ fn main() {
                 in_settings = true;
                 chmask = 0;
                 let _ = execute!(std::io::stdout(), EnableMouseCapture);
-                rnd.set_offset(panel_width_for(cols));
                 force_draw = true;
             } else if is_k(&key, 'q') || is_ctrl_c(&key) {
                 break;
@@ -962,12 +975,30 @@ fn main() {
                 rnd.resize(rows as usize, cols as usize, bars);
                 auto_yscale = yscale_for(1);
                 rnd.yscale = auto_yscale;
-                if in_settings {
-                    rnd.set_offset(panel_width_for(cols));
-                }
                 let _ = terminal.clear();
                 force_draw = true;
             }
+        }
+
+        let anim_target = if in_settings { 1.0 } else { 0.0 };
+        let anim_now = Instant::now();
+        let anim_dt = anim_now.duration_since(settings_anim_at).as_secs_f64();
+        settings_anim_at = anim_now;
+        let anim_step = anim_dt / SETTINGS_ANIM_SECS;
+        if settings_anim < anim_target {
+            settings_anim = (settings_anim + anim_step).min(anim_target);
+        } else if settings_anim > anim_target {
+            settings_anim = (settings_anim - anim_step).max(anim_target);
+        }
+        let animating = settings_anim != anim_target;
+        let new_offset = settings_anim_width(panel_width_for(cols), settings_anim);
+        if new_offset != settings_offset {
+            settings_offset = new_offset;
+            rnd.set_offset(new_offset);
+            force_draw = true;
+        }
+        if animating || settings_anim > 0.0 {
+            force_draw = true;
         }
 
         let pcl = per_ch_left(bars, cfg.channels);
@@ -1310,14 +1341,33 @@ fn main() {
             let _ = terminal.draw(|frame| {
                 let area = frame.area();
                 frame.buffer_mut().reset();
-                if in_settings {
+                let panel_pw = panel_width_for(cols).min(area.width as usize) as u16;
+                let visible_pw =
+                    settings_anim_width(panel_pw as usize, settings_anim).min(panel_pw as usize)
+                        as u16;
+                if visible_pw > 0 {
                     let (lo, hi) = settings_accent(&rnd);
-                    let pw = panel_width_for(cols).min(area.width as usize) as u16;
-                    let panel = Rect::new(area.x, area.y, pw, area.height);
-                    frame.render_widget(
-                        SettingsWidget::new(&mut st, &cfg).with_accent(lo, hi),
-                        panel,
-                    );
+                    let panel = Rect::new(area.x, area.y, panel_pw, area.height);
+                    if visible_pw >= panel_pw {
+                        SettingsWidget::new(&mut st, &cfg)
+                            .with_accent(lo, hi)
+                            .render(panel, frame.buffer_mut());
+                    } else {
+                        let mut temp = Buffer::empty(panel);
+                        SettingsWidget::new(&mut st, &cfg)
+                            .with_accent(lo, hi)
+                            .render(panel, &mut temp);
+                        let buf = frame.buffer_mut();
+                        for py in panel.y..panel.y + panel.height {
+                            for px in panel.x..panel.x + visible_pw {
+                                if let (Some(src), Some(dst)) =
+                                    (temp.cell((px, py)), buf.cell_mut((px, py)))
+                                {
+                                    *dst = src.clone();
+                                }
+                            }
+                        }
+                    }
                 }
                 if cfg.channels > 1 {
                     frame.render_widget(

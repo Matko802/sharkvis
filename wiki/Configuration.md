@@ -140,6 +140,7 @@ cycles built-in presets (`blocks`, `half`, `shades`, `braille`,
 the built-in charset editor: type to insert symbols, use ←/→/Home/End and
 Backspace/Delete to edit (up to 64 characters), then Enter to save or
 Esc to cancel. Saving an empty charset restores the default blocks.
+The settings panel slides open and closed with a short eased animation.
 The Audio section only appears in modes that use it (`bars`, `wave`,
 `oscilloscope`).
 
@@ -176,7 +177,7 @@ refetch); `r` forces a fresh check.
 | Key | Notes |
 |-----|-------|
 | `folder` | Where your local `.lrc` files live |
-| `provider_order` | Ordered list of lyric providers. The default matches Metrolist; reorder them in settings with ←/→ on each provider row |
+| `provider_order` | Ordered list of lyric providers. The default matches Metrolist. In settings, expand the `lyrics order` row with Enter or a click to show provider rows, reorder them with ←/→, then collapse the row again with Enter, a click, or ← |
 | `offset_ms` | Nudge sync, `-10000`–`10000` |
 | `players` | Whitelist MPRIS players, first playing match wins (`playerctld` preferred). Empty means any |
 

@@ -42,7 +42,8 @@ const S_ALIGN: usize = S_OFFSET + 2;
 const S_WAVESM: usize = S_OFFSET + 3;
 const S_WORD: usize = S_OFFSET + 4;
 const S_COUNT: usize = S_OFFSET + 5;
-const S_RESET: usize = S_COUNT;
+const S_LYRICS_ORDER: usize = S_COUNT;
+const S_RESET: usize = S_COUNT + 1;
 const CONFIRM_TIMEOUT_MS: i64 = 5000;
 const LABEL_W: usize = 13;
 const MAX_CHARSET_CHARS: usize = 64;
@@ -147,6 +148,7 @@ pub struct SettingsUi {
     last_table: Rect,
     last_hit: Vec<Option<usize>>,
     editing_charset: bool,
+    lyrics_order_open: bool,
     charset_buf: Vec<char>,
     charset_cursor: usize,
     charset_scroll: usize,
@@ -162,6 +164,7 @@ impl Default for SettingsUi {
             last_table: Rect::new(0, 0, 0, 0),
             last_hit: Vec::new(),
             editing_charset: false,
+            lyrics_order_open: false,
             charset_buf: Vec::new(),
             charset_cursor: 0,
             charset_scroll: 0,
@@ -719,7 +722,7 @@ impl SettingsUi {
         *changed |= CH_LAYOUT | CH_DSP | CH_AUDIO;
     }
 
-    fn sections(cfg: &Config) -> Vec<(&'static str, Vec<usize>)> {
+    fn sections_with(cfg: &Config, lyrics_order_open: bool) -> Vec<(&'static str, Vec<usize>)> {
         let mut visualizer = vec![S_MODE, S_FPS];
         if cfg.mode == "wave" {
             visualizer.push(S_WAVESM);
@@ -743,18 +746,20 @@ impl SettingsUi {
             }
             "lyrics" | "text" => {
                 audio.clear();
-                lyrics.extend_from_slice(&[S_TEXTSIZE, S_STYLE, S_ALIGN]);
-                for provider in &cfg.provider_order {
-                    if let Some(id) = provider_id(provider) {
+                lyrics.extend_from_slice(&[S_TEXTSIZE, S_STYLE, S_ALIGN, S_LYRICS_ORDER]);
+                if lyrics_order_open {
+                    for provider in &cfg.provider_order {
+                        if let Some(id) = provider_id(provider) {
+                            if !lyrics.contains(&id) {
+                                lyrics.push(id);
+                            }
+                        }
+                    }
+                    for index in 0..crate::lyrics::ALL_PROVIDERS.len() {
+                        let id = S_PROVIDER_BASE + index;
                         if !lyrics.contains(&id) {
                             lyrics.push(id);
                         }
-                    }
-                }
-                for index in 0..crate::lyrics::ALL_PROVIDERS.len() {
-                    let id = S_PROVIDER_BASE + index;
-                    if !lyrics.contains(&id) {
-                        lyrics.push(id);
                     }
                 }
                 lyrics.extend_from_slice(&[S_WORD, S_OFFSET]);
@@ -776,17 +781,25 @@ impl SettingsUi {
         out
     }
 
+    fn sections(cfg: &Config) -> Vec<(&'static str, Vec<usize>)> {
+        Self::sections_with(cfg, false)
+    }
+
     pub fn visible_rows(cfg: &Config) -> Vec<usize> {
+        Self::visible_rows_with(cfg, false)
+    }
+
+    fn visible_rows_with(cfg: &Config, lyrics_order_open: bool) -> Vec<usize> {
         let mut rows = Vec::new();
-        for (_, ids) in Self::sections(cfg) {
+        for (_, ids) in Self::sections_with(cfg, lyrics_order_open) {
             rows.extend(ids);
         }
         rows
     }
 
-    fn entries(cfg: &Config) -> Vec<Entry> {
+    fn entries_with(cfg: &Config, lyrics_order_open: bool) -> Vec<Entry> {
         let mut entries = Vec::new();
-        for (title, ids) in Self::sections(cfg) {
+        for (title, ids) in Self::sections_with(cfg, lyrics_order_open) {
             if ids.is_empty() {
                 continue;
             }
@@ -800,21 +813,25 @@ impl SettingsUi {
         entries
     }
 
-    fn nav_ids(cfg: &Config) -> Vec<usize> {
-        let mut ids = Self::visible_rows(cfg);
+    fn nav_ids_with(cfg: &Config, lyrics_order_open: bool) -> Vec<usize> {
+        let mut ids = Self::visible_rows_with(cfg, lyrics_order_open);
         ids.push(S_RESET);
         ids
     }
 
+    fn nav_ids(&self, cfg: &Config) -> Vec<usize> {
+        Self::nav_ids_with(cfg, self.lyrics_order_open)
+    }
+
     fn clamp_sel(&mut self, cfg: &Config) {
-        let ids = Self::nav_ids(cfg);
+        let ids = self.nav_ids(cfg);
         if !ids.contains(&self.sel) {
             self.sel = S_MODE;
         }
     }
 
     fn move_sel(&mut self, cfg: &Config, delta: i64) {
-        let ids = Self::nav_ids(cfg);
+        let ids = self.nav_ids(cfg);
         if ids.is_empty() {
             return;
         }
@@ -918,14 +935,14 @@ impl SettingsUi {
             KeyCode::PageUp => self.move_sel(cfg, -6),
             KeyCode::PageDown => self.move_sel(cfg, 6),
             KeyCode::Home => {
-                let ids = Self::nav_ids(cfg);
+                let ids = self.nav_ids(cfg);
                 if let Some(&id) = ids.first() {
                     self.sel = id;
                 }
                 self.confirm_reset = false;
             }
             KeyCode::End => {
-                let ids = Self::nav_ids(cfg);
+                let ids = self.nav_ids(cfg);
                 if let Some(&id) = ids.last() {
                     self.sel = id;
                 }
@@ -934,6 +951,10 @@ impl SettingsUi {
             KeyCode::Left => {
                 if self.sel == S_RESET {
                     self.confirm_reset = false;
+                } else if self.sel == S_LYRICS_ORDER {
+                    self.confirm_reset = false;
+                    self.lyrics_order_open = false;
+                    self.clamp_sel(cfg);
                 } else {
                     self.confirm_reset = false;
                     Self::adjust(cfg, self.sel, -1, changed);
@@ -943,6 +964,10 @@ impl SettingsUi {
             KeyCode::Right => {
                 if self.sel == S_RESET {
                     self.handle_reset(cfg, changed);
+                    self.clamp_sel(cfg);
+                } else if self.sel == S_LYRICS_ORDER {
+                    self.confirm_reset = false;
+                    self.lyrics_order_open = true;
                     self.clamp_sel(cfg);
                 } else {
                     self.confirm_reset = false;
@@ -955,6 +980,10 @@ impl SettingsUi {
                     self.open_charset_editor(cfg);
                 } else if self.sel == S_RESET {
                     self.handle_reset(cfg, changed);
+                    self.clamp_sel(cfg);
+                } else if self.sel == S_LYRICS_ORDER {
+                    self.confirm_reset = false;
+                    self.lyrics_order_open = !self.lyrics_order_open;
                     self.clamp_sel(cfg);
                 } else {
                     self.confirm_reset = false;
@@ -998,6 +1027,12 @@ impl SettingsUi {
         self.sel = id;
         if id == S_RESET {
             self.handle_reset(cfg, changed);
+            self.clamp_sel(cfg);
+            return;
+        }
+        if id == S_LYRICS_ORDER {
+            self.confirm_reset = false;
+            self.lyrics_order_open = !self.lyrics_order_open;
             self.clamp_sel(cfg);
             return;
         }
@@ -1196,7 +1231,7 @@ impl SettingsUi {
             (inner, None)
         };
 
-        let entries = Self::entries(cfg);
+        let entries = Self::entries_with(cfg, self.lyrics_order_open);
         let vis = table_area.height as usize;
         let sel_line = entries
             .iter()
@@ -1264,6 +1299,8 @@ impl SettingsUi {
                     };
                     let label = if id == S_RESET {
                         "reset all"
+                    } else if id == S_LYRICS_ORDER {
+                        "lyrics order"
                     } else {
                         LABELS[id]
                     };
@@ -1277,7 +1314,14 @@ impl SettingsUi {
                         format!("{marker} {label}"),
                         label_style,
                     )));
-                    let value = value_line(cfg, id, selected, theme, contrast);
+                    let value = value_line(
+                        cfg,
+                        id,
+                        selected,
+                        theme,
+                        contrast,
+                        self.lyrics_order_open,
+                    );
                     if three {
                         let control =
                             Line::from(control_spans(cfg, id, gauge_w, theme, selected, contrast));
@@ -1317,10 +1361,16 @@ impl SettingsUi {
                         .add_modifier(Modifier::BOLD),
                 )
             } else {
-                let ids = Self::nav_ids(cfg);
+                let ids = self.nav_ids(cfg);
                 let pos = ids.iter().position(|&id| id == self.sel).unwrap_or(0);
                 let text = if is_provider_id(self.sel) {
                     format!(" {}/{} · ←→ reorder · enter", pos + 1, ids.len())
+                } else if self.sel == S_LYRICS_ORDER {
+                    if self.lyrics_order_open {
+                        " enter/click collapse".to_string()
+                    } else {
+                        " enter/click expand".to_string()
+                    }
                 } else {
                     match self.sel {
                         S_CHARSET => " ←→ preset · enter edit".to_string(),
@@ -1414,7 +1464,21 @@ fn value_line(
     selected: bool,
     theme: SettingsTheme,
     contrast: Color,
+    lyrics_order_open: bool,
 ) -> Line<'static> {
+    if id == S_LYRICS_ORDER {
+        let style = if selected {
+            Style::default().fg(contrast).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let text = if lyrics_order_open {
+            "▾ collapse"
+        } else {
+            "▸ expand"
+        };
+        return Line::from(Span::styled(text, style));
+    }
     if id == S_RESET {
         let style = if selected {
             Style::default().fg(contrast).add_modifier(Modifier::BOLD)
@@ -1514,13 +1578,20 @@ mod tests {
         let lyr = rows_for("lyrics");
         assert!(lyr.contains(&S_CHARSET));
         assert!(lyr.contains(&S_TEXTSIZE) && lyr.contains(&S_OFFSET));
+        assert!(lyr.contains(&S_LYRICS_ORDER));
         for index in 0..crate::lyrics::ALL_PROVIDERS.len() {
-            assert!(lyr.contains(&(S_PROVIDER_BASE + index)));
+            assert!(!lyr.contains(&(S_PROVIDER_BASE + index)));
         }
         assert!(lyr.contains(&S_ALIGN));
         assert!(lyr.contains(&S_WORD));
         assert!(!lyr.contains(&S_SENS) && !lyr.contains(&S_BARS));
         assert!(!lyr.contains(&S_RATE) && !lyr.contains(&S_CH));
+        let mut lyrics_cfg = Config::default();
+        lyrics_cfg.mode = "lyrics".to_string();
+        let expanded = SettingsUi::visible_rows_with(&lyrics_cfg, true);
+        for index in 0..crate::lyrics::ALL_PROVIDERS.len() {
+            assert!(expanded.contains(&(S_PROVIDER_BASE + index)));
+        }
 
         assert_eq!(rows_for("text"), lyr);
         let unknown = rows_for("ai");
@@ -1621,12 +1692,12 @@ mod tests {
         ui.sel = S_BARS;
         ui.clamp_sel(&cfg);
         assert_eq!(ui.sel, S_MODE);
-        let ids = SettingsUi::nav_ids(&cfg);
+        let ids = ui.nav_ids(&cfg);
         assert!(ids.contains(&S_RESET));
         assert!(!ids.contains(&S_BARS));
         ui.sel = S_MODE;
         ui.key(&mut cfg, key(KeyCode::Down), &mut 0);
-        assert!(SettingsUi::nav_ids(&cfg).contains(&ui.sel));
+        assert!(ui.nav_ids(&cfg).contains(&ui.sel));
     }
 
     #[test]
@@ -1720,7 +1791,8 @@ mod tests {
         assert_eq!(cfg.provider_order[0].as_str(), "lyprio");
         SettingsUi::adjust(&mut cfg, first, -1, &mut changed);
         assert_eq!(cfg.provider_order[0].as_str(), "lyprio");
-        let rows = SettingsUi::visible_rows(&cfg);
+        assert!(!SettingsUi::visible_rows(&cfg).iter().any(|id| is_provider_id(*id)));
+        let rows = SettingsUi::visible_rows_with(&cfg, true);
         let provider_rows: Vec<usize> = rows
             .into_iter()
             .filter(|id| is_provider_id(*id))
@@ -1728,6 +1800,42 @@ mod tests {
         assert_eq!(provider_rows[0], first);
         assert_eq!(provider_rows[1], second);
         assert_eq!(provider_rows.len(), crate::lyrics::ALL_PROVIDERS.len());
+    }
+
+    #[test]
+    fn lyrics_order_button_expands_and_collapses() {
+        let mut cfg = Config::default();
+        cfg.mode = "lyrics".to_string();
+        let mut ui = SettingsUi::default();
+        ui.sel = S_LYRICS_ORDER;
+        let mut changed = 0;
+        assert!(!ui.nav_ids(&cfg).iter().any(|id| is_provider_id(*id)));
+        assert!(ui.nav_ids(&cfg).contains(&S_LYRICS_ORDER));
+        let buf = render(&mut ui, &cfg, 44, 40);
+        let text = buffer_text(&buf);
+        assert!(text.contains("lyrics order"));
+        assert!(text.contains("expand"));
+        assert!(!ui.nav_ids(&cfg).iter().any(|id| is_provider_id(*id)));
+        ui.key(&mut cfg, key(KeyCode::Enter), &mut changed);
+        assert!(ui.lyrics_order_open);
+        assert_eq!(changed, 0);
+        let ids = ui.nav_ids(&cfg);
+        assert!(ids.contains(&provider_id("lyprio").unwrap()));
+        let buf = render(&mut ui, &cfg, 44, 40);
+        let idx = ui
+            .last_hit
+            .iter()
+            .position(|h| *h == Some(S_LYRICS_ORDER))
+            .expect("lyrics order row visible");
+        let t = ui.last_table;
+        ui.click(&mut cfg, 4, t.y as u32 + idx as u32, &mut changed);
+        assert!(!ui.lyrics_order_open);
+        assert_eq!(changed, 0);
+        assert!(buffer_text(&buf).contains("lyrics order"));
+        ui.key(&mut cfg, key(KeyCode::Right), &mut changed);
+        assert!(ui.lyrics_order_open);
+        ui.key(&mut cfg, key(KeyCode::Left), &mut changed);
+        assert!(!ui.lyrics_order_open);
     }
 
     #[test]
