@@ -587,6 +587,7 @@ impl Renderer {
             if text_changed
                 && self.mode == RenderMode::Lyrics
                 && self.lyric_seen
+                && !self.text_small
                 && scrollable_row(&self.text, self.focus)
                 && scrollable_row(&text, focus)
             {
@@ -608,7 +609,7 @@ impl Renderer {
     }
 
     pub fn lyrics_scrolling(&self) -> bool {
-        self.transition.is_some()
+        !self.text_small && self.transition.is_some()
     }
 
     pub fn set_wave(&mut self, sample_rate: u32) {
@@ -1292,45 +1293,13 @@ impl Renderer {
         }
         self.clear_region(buf, x_start, region_w);
         self.row_colors();
-        if let Some(mut tr) = self.transition.take() {
-            let elapsed = tr.started.elapsed().as_millis();
-            let (p, old_shift, new_shift) = lyric_scroll_shifts(rows, elapsed);
-            if p < 1.0 {
-                self.draw_small_text_content(
-                    x_start,
-                    region_w,
-                    buf,
-                    &tr.text,
-                    &tr.cells,
-                    tr.focus,
-                    old_shift,
-                );
-            }
-            let text = std::mem::take(&mut self.text);
-            let cells = std::mem::take(&mut self.text_cells);
-            let focus = self.focus;
-            self.draw_small_text_content(
-                x_start,
-                region_w,
-                buf,
-                &text,
-                &cells,
-                focus,
-                if p < 1.0 { new_shift } else { 0 },
-            );
-            self.text = text;
-            self.text_cells = cells;
-            if p < 1.0 {
-                self.transition = Some(tr);
-            }
-        } else {
-            let text = std::mem::take(&mut self.text);
-            let cells = std::mem::take(&mut self.text_cells);
-            let focus = self.focus;
-            self.draw_small_text_content(x_start, region_w, buf, &text, &cells, focus, 0);
-            self.text = text;
-            self.text_cells = cells;
-        }
+        self.transition = None;
+        let text = std::mem::take(&mut self.text);
+        let cells = std::mem::take(&mut self.text_cells);
+        let focus = self.focus;
+        self.draw_small_text_content(x_start, region_w, buf, &text, &cells, focus);
+        self.text = text;
+        self.text_cells = cells;
     }
 
     fn draw_small_text_content(
@@ -1341,14 +1310,12 @@ impl Renderer {
         text: &[char],
         anim_cells: &[AnimCell],
         focus: usize,
-        y_shift: i32,
     ) {
         let rows = self.rows;
         let cols = self.cols;
         if text.is_empty() {
             return;
         }
-        let boosts = anim_boosts(anim_cells, text);
         let mut paras: Vec<(usize, usize)> = Vec::new();
         let mut start = 0;
         for (i, c) in text.iter().enumerate() {
@@ -1383,46 +1350,31 @@ impl Renderer {
                 k = end;
             }
         }
-        if spans.len() > rows {
-            spans.truncate(rows);
-        }
         let x_end = (x_start + region_w).min(cols);
-        let em_h = rows as f32;
-        let box_w = em_h * 6.0 / 7.0;
         let cur_span = spans
             .iter()
-            .position(|&(s, e)| focus >= s && focus < e)
+            .position(|&(s, e)| focus >= s && (focus < e || (s == e && focus == s)))
             .unwrap_or(0);
-        let max_up = spans
-            .get(cur_span)
-            .map(|&(s, e)| {
-                (0..e.saturating_sub(s))
-                    .map(|off| {
-                        let cell = anim_cells.get(s + off).copied().unwrap_or_default();
-                        let (_, dy) = cell_motion(cell, em_h, box_w);
-                        (-dy).max(0) as usize
-                    })
-                    .max()
-                    .unwrap_or(0)
-            })
-            .unwrap_or(0);
-        let headroom = max_up.min(rows.saturating_sub(spans.len()));
-        let top = (rows.saturating_sub(spans.len()) / 2).saturating_sub(headroom);
-        let mut y = top;
+        let top = if spans.len() <= rows {
+            rows.saturating_sub(spans.len()) / 2
+        } else {
+            0
+        };
+        let first_idx = if spans.len() <= rows {
+            0isize
+        } else {
+            cur_span as isize - ((rows.saturating_sub(1)) / 2) as isize
+        };
+        let visible = spans.len().min(rows);
         let mut enc = [0u8; 4];
-        for (li, &(s, e)) in spans.iter().enumerate() {
-            if li == cur_span {
-                y += headroom;
-            }
-            let line = &text[s..e];
-            let base_y = y as i32 + y_shift;
-            y += 1;
-            if base_y < 0 {
+        for slot in 0..visible {
+            let idx = first_idx + slot as isize;
+            if idx < 0 || idx >= spans.len() as isize {
                 continue;
             }
-            if base_y >= rows as i32 {
-                break;
-            }
+            let y = top + slot;
+            let (s, e) = spans[idx as usize];
+            let line = &text[s..e];
             let cells: usize = line.iter().map(|&c| Self::cell_width(c)).sum();
             let x0 = if self.text_left {
                 x_start
@@ -1432,24 +1384,15 @@ impl Renderer {
             let mut cx = x0;
             for (off, c) in line.iter().enumerate() {
                 let w = Self::cell_width(*c);
-                let cell = anim_cells.get(s + off).copied().unwrap_or_default();
-                let (dx, dy) = cell_motion(cell, em_h, box_w);
-                let xd = cx as i32 + dx;
-                let yd = base_y + dy;
-                if xd >= x_start as i32
-                    && xd + w as i32 <= x_end as i32
-                    && yd >= 0
-                    && yd < rows as i32
-                {
+                if cx >= x_end {
+                    break;
+                }
+                if cx + w <= x_end {
+                    let cell = anim_cells.get(s + off).copied().unwrap_or_default();
                     let modifier = cell_modifier(cell);
-                    let boost = if cell.state == STATE_UNLIT {
-                        0.0
-                    } else {
-                        boosts.get(s + off).copied().unwrap_or(0.0)
-                    };
-                    let fg = highlight_color(self.row_col[base_y as usize], boost);
+                    let fg = self.row_col[y];
                     let sym = c.encode_utf8(&mut enc);
-                    put_cell(buf, xd as usize, yd as usize, sym, fg, modifier);
+                    put_cell(buf, cx, y, sym, fg, modifier);
                 }
                 cx += w;
             }
@@ -1463,7 +1406,7 @@ impl Renderer {
         }
         self.clear_region(buf, x_start, region_w);
         self.row_colors();
-        if let Some(mut tr) = self.transition.take() {
+        if let Some(tr) = self.transition.take() {
             let elapsed = tr.started.elapsed().as_millis();
             let (p, old_shift, new_shift) = lyric_scroll_shifts(rows, elapsed);
             if p < 1.0 {
@@ -2495,7 +2438,7 @@ mod tests {
     }
 
     #[test]
-    fn small_text_emphasises_animated_cells() {
+    fn small_text_ignores_cell_glow_and_motion() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.grad_lo = 0x000000;
         r.grad_hi = 0x000000;
@@ -2503,6 +2446,9 @@ mod tests {
             state: STATE_LIT,
             glow: 0.4,
             pulse: 0.5,
+            lift: 1.0,
+            active: 1.0,
+            shift: 1.0,
             ..AnimCell::default()
         };
         r.set_anim_cells(&[(
@@ -2515,26 +2461,15 @@ mod tests {
         r.draw_small_text(0, 80, &mut buf);
         let row = row_text(&buf, 11);
         let x0 = row.find("hit").expect("line must be visible");
-        let c = &buf[(x0 as u16, 11u16)];
-        assert_eq!(c.modifier, Modifier::empty());
-        match c.fg {
-            Color::Rgb(rr, gg, bb) => assert!(rr > 100 && gg > 100 && bb > 100),
-            other => panic!("expected bright rgb, got {:?}", other),
+        for i in 0..3usize {
+            let c = &buf[((x0 + i) as u16, 11u16)];
+            assert_eq!(c.modifier, Modifier::empty());
+            assert_eq!(c.fg, r.row_col[11], "small letters must not brighten");
         }
-        let near = &buf[((x0 + 1) as u16, 11u16)];
-        assert_eq!(near.modifier, Modifier::empty());
-        let far = &buf[((x0 + 2) as u16, 11u16)];
-        let level = |c: Color| match c {
-            Color::Rgb(r, _, _) => r,
-            other => panic!("expected rgb, got {:?}", other),
-        };
-        assert!(level(c.fg) > level(near.fg));
-        assert!(level(near.fg) > level(far.fg));
-        assert!(level(far.fg) > 0);
     }
 
     #[test]
-    fn small_text_keeps_unsung_letters_unboosted() {
+    fn small_text_keeps_letters_unboosted() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.grad_lo = 0;
         r.grad_hi = 0;
@@ -2559,7 +2494,7 @@ mod tests {
         let next = &buf[((x0 + 1) as u16, 11u16)];
         assert_eq!(next.fg, base, "unsung letter must not get brighter");
         assert_eq!(next.modifier, Modifier::DIM);
-        assert_ne!(buf[(x0 as u16, 11u16)].fg, base);
+        assert_eq!(buf[(x0 as u16, 11u16)].fg, base);
     }
 
     #[test]
@@ -2671,25 +2606,14 @@ mod tests {
     }
 
     #[test]
-    fn small_text_bounces_active_cells() {
+    fn small_text_ignores_active_cell_motion() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.grad_lo = 0;
         r.grad_hi = 0;
         r.set_text("A");
         r.text_small = true;
-        let first_row = |buf: &Buffer| -> usize {
-            for y in 0..24usize {
-                for x in 0..80usize {
-                    if buf[(x as u16, y as u16)].symbol() == "A" {
-                        return y;
-                    }
-                }
-            }
-            usize::MAX
-        };
         let mut still = blank(&r);
         r.draw_small_text(0, 80, &mut still);
-        let rest = first_row(&still);
         let lifted = AnimCell {
             state: STATE_LIT,
             active: 1.0,
@@ -2698,7 +2622,7 @@ mod tests {
         r.set_anim_cells(&[("A".to_string(), true, vec![lifted])]);
         let mut moving = blank(&r);
         r.draw_small_text(0, 80, &mut moving);
-        assert!(first_row(&moving) < rest, "active syllable must lift upward");
+        assert_eq!(still, moving, "small letters must not lift or bounce");
     }
 
     #[test]
@@ -2714,26 +2638,54 @@ mod tests {
             vec![AnimCell::default(); 9],
         )]);
         assert!(!r.lyrics_scrolling());
+        let mut old_buf = blank(&r);
+        r.draw_small_text(0, 80, &mut old_buf);
+        assert!((0..r.rows).any(|y| row_text(&old_buf, y).contains("old words")));
         r.set_anim_cells(&[(
             "new words".to_string(),
             true,
             vec![AnimCell::default(); 9],
         )]);
-        assert!(r.lyrics_scrolling());
-        let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        let rows: Vec<String> = (0..r.rows).map(|y| row_text(&buf, y)).collect();
-        assert!(rows.iter().any(|s| s.contains("old words")));
-        assert!(rows.iter().all(|s| !s.contains("new words")));
-        if let Some(tr) = r.transition.as_mut() {
-            tr.started = std::time::Instant::now() - std::time::Duration::from_millis(1000);
-        }
+        assert!(!r.lyrics_scrolling(), "normal style switches lines without slide animation");
         let mut buf = blank(&r);
         r.draw_small_text(0, 80, &mut buf);
         let rows: Vec<String> = (0..r.rows).map(|y| row_text(&buf, y)).collect();
         assert!(rows.iter().all(|s| !s.contains("old words")));
         assert!(rows.iter().any(|s| s.contains("new words")));
-        assert!(!r.lyrics_scrolling());
+    }
+
+    #[test]
+    fn small_text_windows_tall_context_around_current() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.mode = RenderMode::Lyrics;
+        r.text_small = true;
+        r.grad_lo = 0;
+        r.grad_hi = 0;
+        let entries = |cur: usize| -> Vec<(String, bool, Vec<AnimCell>)> {
+            (0..50)
+                .map(|i| {
+                    (
+                        format!("line {:02}", i),
+                        i == cur,
+                        vec![AnimCell::default(); 7],
+                    )
+                })
+                .collect()
+        };
+        r.set_anim_cells(&entries(25));
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        assert!(row_text(&buf, 11).contains("line 25"));
+        assert!(row_text(&buf, 10).contains("line 24"));
+        assert!(row_text(&buf, 12).contains("line 26"));
+        assert!(row_text(&buf, 0).contains("line 14"));
+        r.set_anim_cells(&entries(26));
+        let mut buf = blank(&r);
+        r.draw_small_text(0, 80, &mut buf);
+        assert!(row_text(&buf, 11).contains("line 26"));
+        assert!(row_text(&buf, 10).contains("line 25"));
+        assert!(row_text(&buf, 12).contains("line 27"));
+        assert!(row_text(&buf, 0).contains("line 15"));
     }
 
     #[test]
@@ -2771,7 +2723,7 @@ mod tests {
     fn lyric_scroll_ignores_empty_and_no_lyrics_rows() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.mode = RenderMode::Lyrics;
-        r.text_small = true;
+        r.text_small = false;
         r.set_anim_cells(&[("No Lyrics".to_string(), false, Vec::new())]);
         r.set_anim_cells(&[("old".to_string(), true, vec![AnimCell::default(); 3])]);
         assert!(!r.lyrics_scrolling());

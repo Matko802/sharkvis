@@ -130,7 +130,7 @@ gradient from `gradient_low` (left) to `gradient_high` (right).
 | `chars` | Bar symbols, low to high (tools like jefetch mimic these with `chars=sharkvis`) |
 | `text_align` | `"left"` or `"center"` |
 | `text_size` | `1`–`5` scales the letters, `0` means auto fit. An explicit size keeps its scale and crops to a window that follows the current line when taller than the screen |
-| `text_style` | `"big ahh"` block letters (default), `"normal"` plain small terminal text with previous/next lines forced grey |
+| `text_style` | `"big ahh"` block letters (default), `"normal"` plain small terminal text with a 50-line window around the current line and surrounding lines forced grey |
 
 In settings, the `charset` row cycles built-in presets
 (`blocks`, `half`, `shades`, `braille`, `ascii`) with ←/→. Press
@@ -146,10 +146,12 @@ loading status (which provider or fallback step is being tried) and a
 progress bar with the step count. Songs with no lyrics anywhere show a
 dimmed `No Lyrics` line instead.
 
-When the displayed lyric line changes, the previous line slides upward
-out of view while the new line slides in from below with smoothstep
-easing over 320 ms. This applies to both big and normal text styles;
-empty placeholder and `No Lyrics` rows do not animate.
+With `"big ahh"` text, when the displayed lyric line changes, the
+previous line slides upward out of view while the new line slides in
+from below with smoothstep easing over 320 ms. `"normal"` text switches
+lines instantly, keeps the current line centered, and dims unsung
+letters without per-letter glow, lift, or bounce. Empty placeholder and
+`No Lyrics` rows do not animate.
 
 ## Lyrics
 

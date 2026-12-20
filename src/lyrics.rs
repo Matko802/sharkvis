@@ -2518,36 +2518,40 @@ impl LyricWorker {
                 _ => vec![LyricRow::plain("", true)],
             };
         }
+        let nonempty: Vec<usize> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| !line.text.trim().is_empty())
+            .map(|(i, _)| i)
+            .collect();
         let mut out = Vec::new();
         match idx {
             Some(c) => {
                 if hidden {
                     out.push(LyricRow::plain("", true));
-                } else {
-                    let mut p = c;
-                    while p > 0 {
-                        p -= 1;
-                        if !self.lines[p].text.trim().is_empty() {
-                            out.push(self.row_at(p, pos, false));
-                            break;
-                        }
+                    if let Some(&next) = nonempty.iter().find(|&&i| i > c) {
+                        out.push(self.row_at(next, pos, false));
                     }
-                    out.push(self.row_at(c, pos, true));
-                }
-                for (i, line) in self.lines.iter().enumerate().skip(c + 1) {
-                    if !line.text.trim().is_empty() {
-                        out.push(self.row_at(i, pos, false));
-                        break;
+                } else {
+                    let cur_pos_in = nonempty.iter().position(|&i| i == c).unwrap_or(0);
+                    let total = nonempty.len();
+                    let limit = total.min(50);
+                    let half = limit / 2;
+                    let mut start = cur_pos_in.saturating_sub(half);
+                    if start + limit > total {
+                        start = total.saturating_sub(limit);
+                    }
+                    let end = (start + limit).min(total);
+                    for &i in &nonempty[start..end] {
+                        out.push(self.row_at(i, pos, i == c));
                     }
                 }
             }
             None => {
                 out.push(LyricRow::plain("", true));
-                for (i, line) in self.lines.iter().enumerate() {
-                    if !line.text.trim().is_empty() {
-                        out.push(self.row_at(i, pos, false));
-                        break;
-                    }
+                for &i in nonempty.iter().take(50) {
+                    out.push(self.row_at(i, pos, false));
                 }
             }
         }
@@ -3097,13 +3101,37 @@ mod worker_tests {
         w.update_pos(5.0);
         assert_eq!(
             w.display_context(&track_at(5.0)),
-            vec![(String::new(), true), ("first".to_string(), false)]
+            vec![
+                (String::new(), true),
+                ("first".to_string(), false),
+                ("second".to_string(), false),
+                ("third".to_string(), false),
+            ]
         );
         w.update_pos(45.0);
         assert_eq!(
             w.display_context(&track_at(45.0)),
             vec![("second".to_string(), false), ("third".to_string(), true)]
         );
+    }
+
+    #[test]
+    fn context_window_holds_fifty_lines_around_current() {
+        let lines: Vec<LyricLine> = (0..60)
+            .map(|i| LyricLine {
+                t: (i + 1) as f64,
+                end: None,
+                text: format!("l{}", i + 1),
+                words: Vec::new(),
+            })
+            .collect();
+        let mut w = worker_with(lines);
+        w.update_pos(30.5);
+        let rows = w.display_context(&track_at(30.5));
+        assert_eq!(rows.len(), 50);
+        assert_eq!(rows[0], ("l5".to_string(), false));
+        assert_eq!(rows[25], ("l30".to_string(), true));
+        assert_eq!(rows[49], ("l54".to_string(), false));
     }
 
     #[test]
