@@ -231,9 +231,187 @@ fn remote_art(url: &str) -> Option<PathBuf> {
     Some(file)
 }
 
+fn url_host(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    host.to_lowercase()
+}
+
+fn google_size_match(url: &str, eq: usize) -> Option<(usize, usize)> {
+    let bytes = url.as_bytes();
+    let mut pos = eq + 1;
+    if pos >= bytes.len() {
+        return None;
+    }
+    if bytes[pos] == b's' {
+        let digits_start = pos + 1;
+        let mut digits_end = digits_start;
+        while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+            digits_end += 1;
+        }
+        if digits_end == digits_start {
+            return None;
+        }
+        let end = url[digits_end..]
+            .find(['?', '#'])
+            .map(|offset| digits_end + offset)
+            .unwrap_or(url.len());
+        return Some((end, digits_end));
+    }
+    if bytes[pos] != b'w' {
+        return None;
+    }
+    pos += 1;
+    let digits_start = pos;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+    if pos == digits_start {
+        return None;
+    }
+    let mut last_candidate: Option<usize> = None;
+    while pos < bytes.len() && bytes[pos] == b'-' {
+        if pos + 2 < bytes.len() && bytes[pos + 1] == b'h' && bytes[pos + 2].is_ascii_digit() {
+            let mut end = pos + 3;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            last_candidate = Some(end);
+        }
+        if pos + 1 >= bytes.len() || matches!(bytes[pos + 1], b'-' | b'?' | b'#' | b'=') {
+            break;
+        }
+        let mut seg_end = pos + 2;
+        while seg_end < bytes.len() && !matches!(bytes[seg_end], b'-' | b'?' | b'#' | b'=') {
+            seg_end += 1;
+        }
+        pos = seg_end;
+    }
+    let suffix_start = last_candidate?;
+    let end = url[suffix_start..]
+        .find(['?', '#'])
+        .map(|offset| suffix_start + offset)
+        .unwrap_or(url.len());
+    Some((end, suffix_start))
+}
+
+fn google_artwork_size_suffix(url: &str) -> Option<(usize, usize, usize)> {
+    for (eq, _) in url.match_indices('=') {
+        if let Some((end, suffix_start)) = google_size_match(url, eq) {
+            return Some((eq, end, suffix_start));
+        }
+    }
+    None
+}
+
+fn rewrite_google_size(url: &str, start: usize, end: usize, suffix_start: usize) -> String {
+    let suffix = &url[suffix_start..end];
+    let size = if suffix.split('-').any(|part| part == "s") {
+        "w256-h256"
+    } else {
+        "s256"
+    };
+    let mut out = String::with_capacity(url.len() + 8);
+    out.push_str(&url[..start]);
+    out.push('=');
+    out.push_str(size);
+    out.push_str(suffix);
+    out.push_str(&url[end..]);
+    out
+}
+
+fn youtube_video_path(source: &str) -> Option<(usize, usize, usize, usize)> {
+    for (start, _) in source.match_indices('/') {
+        let prefix_len = if source[start..].starts_with("/vi/") {
+            4
+        } else if source[start..].starts_with("/vi_webp/") {
+            9
+        } else {
+            continue;
+        };
+        let id_start = start + prefix_len;
+        let Some(slash_rel) = source[id_start..].find('/') else {
+            continue;
+        };
+        let id_end = id_start + slash_rel;
+        if id_end == id_start {
+            continue;
+        }
+        let group1_end = id_end + 1;
+        let rest = &source[group1_end..];
+        let rendition_len = ["maxresdefault", "mqdefault", "hqdefault", "sddefault", "hq720"]
+            .iter()
+            .find(|name| rest.starts_with(**name))
+            .map(|name| name.len());
+        let Some(rendition_len) = rendition_len else {
+            continue;
+        };
+        let ext_start = group1_end + rendition_len;
+        let rest = &source[ext_start..];
+        let ext_len = if rest.starts_with(".jpg") {
+            4
+        } else if rest.starts_with(".webp") {
+            5
+        } else {
+            continue;
+        };
+        let end = ext_start + ext_len;
+        if end == source.len() || matches!(source.as_bytes()[end], b'?' | b'#') {
+            return Some((start, end, group1_end, ext_start));
+        }
+    }
+    None
+}
+
+fn sized_artwork_url_256(url: &str) -> String {
+    let host = url_host(url);
+    let is_google = host.ends_with(".googleusercontent.com") || host.ends_with(".ggpht.com");
+    let is_youtube = host == "i.ytimg.com" || host.ends_with(".ytimg.com");
+    if !is_google && !is_youtube {
+        return url.to_string();
+    }
+    let source_path = url.split(['#', '?']).next().unwrap_or("");
+    if is_youtube && youtube_video_path(source_path).is_some() {
+        let fragment = url.split_once('#').map(|(_, rest)| rest).unwrap_or("");
+        if fragment.is_empty() {
+            return source_path.to_string();
+        }
+        return format!("{}#{}", source_path, fragment);
+    }
+    if let Some((start, end, suffix_start)) = google_artwork_size_suffix(url) {
+        return rewrite_google_size(url, start, end, suffix_start);
+    }
+    if !is_google {
+        return url.to_string();
+    }
+    let index = url.find(['?', '#']).unwrap_or(url.len());
+    format!("{}=s256{}", &url[..index], &url[index..])
+}
+
+fn artwork_color_source_url(url: &str) -> String {
+    let source = sized_artwork_url_256(url);
+    let host = url_host(&source);
+    if host != "i.ytimg.com" && !host.ends_with(".ytimg.com") {
+        return source;
+    }
+    let path_end = source.find(['?', '#']).unwrap_or(source.len());
+    let path = &source[..path_end];
+    let Some((start, end, group1_end, ext_start)) = youtube_video_path(path) else {
+        return source;
+    };
+    let mut out = String::with_capacity(source.len() + 2);
+    out.push_str(&source[..start]);
+    out.push_str(&path[start..group1_end]);
+    out.push_str("mqdefault");
+    out.push_str(&path[ext_start..end]);
+    out.push_str(&source[end..]);
+    out
+}
+
 fn resolve_art(url: &str) -> Option<PathBuf> {
     if url.starts_with("http://") || url.starts_with("https://") {
-        remote_art(url)
+        remote_art(&artwork_color_source_url(url))
     } else {
         local_art(url)
     }
@@ -285,11 +463,9 @@ fn artwork_sample(img: &image::RgbaImage) -> image::RgbaImage {
         return img.clone();
     }
     for dy in 0..out_h {
-        let sy = (((f64::from(dy) + 0.5) * f64::from(h) / f64::from(out_h)).floor() as u32)
-            .min(h - 1);
+        let sy = (((u64::from(dy) * 2 + 1) * u64::from(h) - 1) / (2 * u64::from(out_h))) as u32;
         for dx in 0..out_w {
-            let sx = (((f64::from(dx) + 0.5) * f64::from(w) / f64::from(out_w)).floor() as u32)
-                .min(w - 1);
+            let sx = (((u64::from(dx) * 2 + 1) * u64::from(w) - 1) / (2 * u64::from(out_w))) as u32;
             out.put_pixel(dx, dy, *img.get_pixel(sx, sy));
         }
     }
@@ -455,6 +631,26 @@ mod tests {
     }
 
     #[test]
+    fn artwork_sampling_matches_skia_nearest() {
+        let mut img = image::RgbaImage::new(256, 256);
+        for y in 0..256 {
+            for x in 0..256 {
+                img.put_pixel(x, y, image::Rgba([x as u8, y as u8, 0, 255]));
+            }
+        }
+        let sampled = artwork_sample(&img);
+        assert_eq!(sampled.get_pixel(0, 0).0, [0, 0, 0, 255]);
+        assert_eq!(sampled.get_pixel(1, 0).0, [2, 0, 0, 255]);
+        assert_eq!(sampled.get_pixel(0, 1).0, [0, 2, 0, 255]);
+        let wide = image::RgbaImage::from_fn(300, 200, |x, y| {
+            image::Rgba([x as u8, y as u8, 0, 255])
+        });
+        let sampled = artwork_sample(&wide);
+        assert_eq!((sampled.width(), sampled.height()), (128, 85));
+        assert_eq!(sampled.get_pixel(0, 0).0, [1, 1, 0, 255]);
+    }
+
+    #[test]
     fn jpeg_decode_matches_libjpeg_turbo() {
         let img = solid(16, 16, (200, 80, 30));
         let mut bytes = Vec::new();
@@ -500,6 +696,42 @@ mod tests {
         assert_eq!(select_artwork_seed(&img), ARTWORK_FALLBACK_SEED);
         let got = metrolist_pair(&img);
         assert_eq!(got, ((0xd4, 0xd4, 0xd4), (0xff, 0xff, 0xff)));
+    }
+
+    #[test]
+    fn artwork_color_source_url_matches_metrolist() {
+        assert_eq!(
+            artwork_color_source_url("https://yt3.googleusercontent.com/X9Pkh9mzQ-wS7FhnzdrN9Ayuk6uPRZyyyvipVcZqCDDp1FzAxs5bK2PBpHnDM6VovBx1Jhl1Z_IeYLg=w544-h544-l90-rj"),
+            "https://yt3.googleusercontent.com/X9Pkh9mzQ-wS7FhnzdrN9Ayuk6uPRZyyyvipVcZqCDDp1FzAxs5bK2PBpHnDM6VovBx1Jhl1Z_IeYLg=s256-l90-rj"
+        );
+        assert_eq!(
+            artwork_color_source_url("https://yt3.googleusercontent.com/abc=s256-l90-rj"),
+            "https://yt3.googleusercontent.com/abc=s256-l90-rj"
+        );
+        assert_eq!(
+            artwork_color_source_url("https://yt3.googleusercontent.com/abc=w544-h544"),
+            "https://yt3.googleusercontent.com/abc=s256"
+        );
+        assert_eq!(
+            artwork_color_source_url("https://yt3.googleusercontent.com/abc=w544-h544-s-rj"),
+            "https://yt3.googleusercontent.com/abc=w256-h256-s-rj"
+        );
+        assert_eq!(
+            artwork_color_source_url("https://yt3.googleusercontent.com/abc?x=1#f"),
+            "https://yt3.googleusercontent.com/abc=s256?x=1#f"
+        );
+        assert_eq!(
+            artwork_color_source_url("https://i.ytimg.com/vi/abc/hqdefault.jpg?sqp=x"),
+            "https://i.ytimg.com/vi/abc/mqdefault.jpg"
+        );
+        assert_eq!(
+            artwork_color_source_url("https://i.ytimg.com/vi_webp/abc/maxresdefault.webp#f"),
+            "https://i.ytimg.com/vi_webp/abc/mqdefault.webp#f"
+        );
+        assert_eq!(
+            artwork_color_source_url("https://example.com/a=w544-h544-l90-rj"),
+            "https://example.com/a=w544-h544-l90-rj"
+        );
     }
 
     #[test]

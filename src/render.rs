@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier};
 use ratatui::widgets::Widget;
 
 use crate::config::DEFAULT_CHARS;
-use crate::lyric_anim::{AnimCell, STATE_LIT, STATE_TRANSITION, STATE_UNLIT};
+use crate::lyric_anim::{AnimCell, STATE_LIT, STATE_UNLIT};
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum RenderMode {
@@ -90,16 +90,7 @@ fn cell_modifier(cell: AnimCell) -> Modifier {
     if cell.state == STATE_UNLIT {
         return Modifier::DIM;
     }
-    let mut m = match cell.state {
-        STATE_LIT | STATE_TRANSITION => Modifier::BOLD,
-        _ => Modifier::empty(),
-    };
-    let pulse = cell.pulse.max(0.0);
-    let growing = cell.heavy && cell.grow > 0.0 && cell.grow < 1.0;
-    if growing || pulse > 0.12 || cell.active > 0.1 || cell.glow > 0.08 || cell.band > 0.15 {
-        m |= Modifier::BOLD;
-    }
-    m
+    Modifier::empty()
 }
 
 fn cell_boost(cell: AnimCell) -> f32 {
@@ -1872,6 +1863,8 @@ mod tests {
     use ratatui::layout::Rect;
     use ratatui::style::{Color, Modifier};
 
+    use crate::lyric_anim::STATE_TRANSITION;
+
     fn blank(r: &Renderer) -> Buffer {
         Buffer::empty(Rect::new(0, 0, r.cols as u16, r.rows as u16))
     }
@@ -2253,7 +2246,7 @@ mod tests {
             let c = &buf[(x as u16, 11u16)];
             if c.symbol() != " " {
                 assert_eq!(c.fg, r.row_col[11]);
-                assert_eq!(c.modifier, Modifier::BOLD, "current line keeps full style");
+                assert_eq!(c.modifier, Modifier::empty(), "current line keeps full style");
             }
         }
     }
@@ -2271,7 +2264,7 @@ mod tests {
         for i in 0..13usize {
             let c = &buf[((x0 + i) as u16, 11u16)];
             let want = if i < 7 {
-                Modifier::BOLD
+                Modifier::empty()
             } else {
                 Modifier::DIM
             };
@@ -2317,7 +2310,7 @@ mod tests {
             let want = if i == 0 {
                 Modifier::DIM
             } else {
-                Modifier::BOLD
+                Modifier::empty()
             };
             assert_eq!(c.modifier, want, "animation state at {}", i);
         }
@@ -2349,13 +2342,13 @@ mod tests {
         let row = row_text(&buf, 11);
         let x0 = row.find("hit").expect("line must be visible");
         let c = &buf[(x0 as u16, 11u16)];
-        assert!(c.modifier.contains(Modifier::BOLD));
+        assert_eq!(c.modifier, Modifier::empty());
         match c.fg {
             Color::Rgb(rr, gg, bb) => assert!(rr > 100 && gg > 100 && bb > 100),
             other => panic!("expected bright rgb, got {:?}", other),
         }
         let near = &buf[((x0 + 1) as u16, 11u16)];
-        assert_eq!(near.modifier, Modifier::BOLD);
+        assert_eq!(near.modifier, Modifier::empty());
         let far = &buf[((x0 + 2) as u16, 11u16)];
         let level = |c: Color| match c {
             Color::Rgb(r, _, _) => r,
@@ -2425,7 +2418,7 @@ mod tests {
         };
         let (ax, ay) = find("a");
         let (bx, by) = find("b");
-        assert_eq!(buf[(ax, ay)].modifier, Modifier::BOLD);
+        assert_eq!(buf[(ax, ay)].modifier, Modifier::empty());
         assert_eq!(buf[(bx, by)].modifier, Modifier::DIM);
         assert_eq!(buf[(bx, by)].fg, r.row_col[ay as usize]);
     }
@@ -2456,7 +2449,7 @@ mod tests {
         let x0 = row.find("plain line").expect("current line must be visible");
         for i in 0..len {
             let c = &buf[((x0 + i) as u16, cur as u16)];
-            assert_eq!(c.modifier, Modifier::BOLD);
+            assert_eq!(c.modifier, Modifier::empty());
             assert_eq!(c.fg, r.row_col[cur]);
         }
         for &y in [text_rows[0], text_rows[2]].iter() {
@@ -2535,7 +2528,7 @@ mod tests {
     }
 
     #[test]
-    fn big_text_bolds_sung_letters() {
+    fn big_text_keeps_sung_letters_normal_weight() {
         let mut r = Renderer::new(40, 80, 2, 1, 8);
         r.text_size = 3;
         let full = r.render_glyph(8).to_string();
@@ -2569,8 +2562,8 @@ mod tests {
                 lit.content
                     .iter()
                     .filter(|c| c.symbol() == full)
-                    .all(|c| c.modifier.contains(Modifier::BOLD)),
-                "sung letter {} must be bold",
+                    .all(|c| c.modifier == Modifier::empty()),
+                "sung letter {} must not be bold",
                 ch
             );
         }
@@ -2608,7 +2601,7 @@ mod tests {
             let c = &buf[(x as u16, 11u16)];
             if c.symbol() != " " {
                 assert_eq!(c.fg, Color::Cyan);
-                assert_eq!(c.modifier, Modifier::BOLD);
+                assert_eq!(c.modifier, Modifier::empty());
             }
         }
         assert!(
