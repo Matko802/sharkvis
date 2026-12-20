@@ -1320,6 +1320,7 @@ fn parse_cached_provider(text: &str) -> String {
 }
 
 const CACHE_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+const CACHE_REVISION: &str = "v2";
 
 fn prune_lyrics_cache(dir: &std::path::Path, max_bytes: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1370,6 +1371,8 @@ fn cache_path(key: &str) -> Option<String> {
         })
         .collect();
     name.truncate(120);
+    name.push('_');
+    name.push_str(CACHE_REVISION);
     Some(format!("{}/.cache/sharkvis/lyrics/{}.lrc", home.to_string_lossy(), name))
 }
 
@@ -2020,7 +2023,7 @@ fn fetch_auto(
     let mut contacted = false;
     let preferred = if opts.prefer_word_synced { 2 } else { 1 };
     let mut best: Option<(usize, Vec<LyricLine>, u8)> = None;
-    let mut jobs: Vec<(&'static str, FetchJob)> = provider_names(&opts.provider_order)
+    let jobs: Vec<(&'static str, FetchJob)> = provider_names(&opts.provider_order)
         .into_iter()
         .map(|name| {
             let artist = artist.to_string();
