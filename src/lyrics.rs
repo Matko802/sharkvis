@@ -1319,6 +1319,44 @@ fn parse_cached_provider(text: &str) -> String {
     String::new()
 }
 
+const CACHE_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn prune_lyrics_cache(dir: &std::path::Path, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, u64, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.ends_with(".lrc") && !name.ends_with(".v2.none") {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            Some((modified, meta.len(), entry.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    let target = max_bytes / 2;
+    for (_, len, path) in files {
+        if total <= target {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 fn cache_path(key: &str) -> Option<String> {
     let home = std::env::var_os("HOME")?;
     let mut name: String = key
@@ -1724,7 +1762,8 @@ fn stage_label(name: &str) -> &str {
     }
 }
 
-pub(crate) const ALL_PROVIDERS: [&str; 10] = [
+pub(crate) const ALL_PROVIDERS: [&str; 11] = [
+    "youtube",
     "lyprio",
     "lrcred",
     "lrclib",
@@ -1756,7 +1795,11 @@ pub(crate) fn normalize_provider_order(names: &[&str]) -> Vec<String> {
     }
     for provider in ALL_PROVIDERS {
         if !out.iter().any(|existing| existing.as_str() == provider) {
-            out.push(provider.to_string());
+            if provider == "youtube" {
+                out.insert(0, provider.to_string());
+            } else {
+                out.push(provider.to_string());
+            }
         }
     }
     out
@@ -1935,6 +1978,32 @@ fn run_ordered_parallel(
     None
 }
 
+fn fetch_youtube(
+    artist: &str,
+    title: &str,
+    duration: f64,
+    url: &str,
+    art_url: &str,
+    cache_path: &str,
+) -> crate::providers::ProviderOutcome {
+    let mut contacted = false;
+    if let Some(id) = video_id_from(art_url).or_else(|| video_id_from(url)) {
+        contacted = true;
+        let subs = fetch_subs(
+            &format!("https://www.youtube.com/watch?v={}", id),
+            cache_path,
+        );
+        if !subs.is_empty() {
+            return lines_outcome(Some(subs), true);
+        }
+    }
+    if !artist.trim().is_empty() && !title.trim().is_empty() {
+        let subs = fetch_search_subs(artist, title, duration, cache_path);
+        return lines_outcome(Some(subs), true);
+    }
+    lines_outcome(None, contacted)
+}
+
 fn fetch_auto(
     artist: &str,
     title: &str,
@@ -1948,48 +2017,27 @@ fn fetch_auto(
     let mut contacted = false;
     let preferred = if opts.prefer_word_synced { 2 } else { 1 };
     let mut best: Option<(usize, Vec<LyricLine>, u8)> = None;
-    let has_query = !artist.trim().is_empty() && !title.trim().is_empty();
     let mut jobs: Vec<(&'static str, FetchJob)> = provider_names(&opts.provider_order)
         .into_iter()
         .map(|name| {
             let artist = artist.to_string();
             let title = title.to_string();
             let opts = opts.clone();
-            let job: FetchJob = Box::new(move || {
-                crate::providers::fetch_provider(name, &artist, &title, duration, &opts)
-            });
+            let job: FetchJob = if name == "youtube" {
+                let url = url.to_string();
+                let art_url = art_url.to_string();
+                let cache_path = cache_path.to_string();
+                Box::new(move || {
+                    fetch_youtube(&artist, &title, duration, &url, &art_url, &cache_path)
+                })
+            } else {
+                Box::new(move || {
+                    crate::providers::fetch_provider(name, &artist, &title, duration, &opts)
+                })
+            };
             (name, job)
         })
         .collect();
-    if let Some(id) = video_id_from(art_url).or_else(|| video_id_from(url)) {
-        let cache_path = cache_path.to_string();
-        jobs.push((
-            "youtube",
-            Box::new(move || {
-                let subs = fetch_subs(
-                    &format!("https://www.youtube.com/watch?v={}", id),
-                    &cache_path,
-                );
-                lines_outcome(Some(subs), true)
-            }),
-        ));
-    }
-    let search_idx = if has_query {
-        let artist = artist.to_string();
-        let title = title.to_string();
-        let cache_path = cache_path.to_string();
-        let idx = jobs.len();
-        jobs.push((
-            "search",
-            Box::new(move || {
-                let subs = fetch_search_subs(&artist, &title, duration, &cache_path);
-                lines_outcome(Some(subs), true)
-            }),
-        ));
-        Some(idx)
-    } else {
-        None
-    };
     let labels: Vec<&'static str> = jobs.iter().map(|(label, _)| *label).collect();
     let count = jobs.len();
     if count == 0 {
@@ -2016,17 +2064,15 @@ fn fetch_auto(
         prog.stage(stage_label(labels[next]));
         prog.next();
         contacted |= out.contacted;
-        if search_idx != Some(next) || best.is_none() {
-            if let Some(lines) = out.lines {
-                consider_candidate(
-                    opts.prefer_word_synced,
-                    next,
-                    lines,
-                    out.plain,
-                    duration,
-                    &mut best,
-                );
-            }
+        if let Some(lines) = out.lines {
+            consider_candidate(
+                opts.prefer_word_synced,
+                next,
+                lines,
+                out.plain,
+                duration,
+                &mut best,
+            );
         }
         let ready = best.as_ref().is_some_and(|(best_idx, _, timing)| {
             *timing >= preferred && completed[..*best_idx].iter().all(|done| *done)
@@ -2100,10 +2146,7 @@ fn fetch_lyrics(
 ) -> (Vec<LyricLine>, bool, String) {
     let local = !opts.local_folder.trim().is_empty();
     let providers = provider_names(&opts.provider_order);
-    let has_query = !artist.trim().is_empty() && !title.trim().is_empty();
-    let extra = usize::from(video_id_from(art_url).or_else(|| video_id_from(url)).is_some())
-        + usize::from(has_query);
-    let total = usize::from(local) + providers.len().max(1) + extra;
+    let total = usize::from(local) + providers.len().max(1);
     let mut prog = Progress::new(report, total);
     if local {
         prog.stage(stage_label("local"));
@@ -2513,10 +2556,14 @@ impl LyricWorker {
             if !lines.is_empty() {
                 if let Some(parent) = std::path::Path::new(&path).parent() {
                     let _ = std::fs::create_dir_all(parent);
+                    let _ = std::fs::write(&path, serialize_cached_lrc(&lines, &provider));
+                    prune_lyrics_cache(parent, CACHE_LIMIT_BYTES);
                 }
-                let _ = std::fs::write(&path, serialize_cached_lrc(&lines, &provider));
             } else if contacted {
                 mark_dead(&dpath);
+                if let Some(parent) = std::path::Path::new(&path).parent() {
+                    prune_lyrics_cache(parent, CACHE_LIMIT_BYTES);
+                }
             }
             let _ = tx.send(FetchMsg::Done { key: ckey, lines, provider });
         });
@@ -2729,6 +2776,25 @@ mod tests {
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].text, "hello");
         assert!(parse_cached_provider(lrc).is_empty());
+    }
+
+    #[test]
+    fn cache_prune_drops_to_half_when_over_limit() {
+        let dir = std::env::temp_dir().join(format!("sharkvis-cache-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..4 {
+            std::fs::write(dir.join(format!("{i}.lrc")), [b'x'; 50]).unwrap();
+        }
+        super::prune_lyrics_cache(&dir, 100);
+        let remaining: u64 = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.metadata().ok())
+            .map(|meta| meta.len())
+            .sum();
+        assert!(remaining <= 50, "got {remaining}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3592,6 +3658,7 @@ mod port_tests {
         assert_eq!(
             default,
             [
+                "youtube",
                 "lyprio",
                 "lrcred",
                 "lrclib",
@@ -3605,7 +3672,7 @@ mod port_tests {
             ]
         );
         let reordered = super::normalize_provider_order(&["simpmusic", "lyrio", "lrclib"]);
-        assert_eq!(&reordered[..3], ["simpmusic", "lyprio", "lrclib"]);
+        assert_eq!(&reordered[..4], ["youtube", "simpmusic", "lyprio", "lrclib"]);
         assert_eq!(reordered.len(), super::ALL_PROVIDERS.len());
     }
 

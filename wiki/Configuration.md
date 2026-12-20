@@ -47,7 +47,7 @@ panel save automatically when you close it.
     "lyrics": {
         "folder": "~/Music",
         "provider_order": [
-            "lyprio", "lrcred", "lrclib", "betterlyrics", "unison",
+            "youtube", "lyprio", "lrcred", "lrclib", "betterlyrics", "unison",
             "kugou", "paxsenix", "limusic", "simpmusic", "musixmatch"
         ]
     },
@@ -173,20 +173,23 @@ letters without per-letter glow, lift, or bounce. Empty placeholder and
 ## Lyrics
 
 Local `.lrc` files under `folder` win first (fuzzy matched on artist
-plus title). Then the provider chain: [lrclib.net](https://lrclib.net)
-(exact, then duration-scored search),
-[Musixmatch](https://www.musixmatch.com) (anonymous token, no account
-needed — true word-level Richsync timing when available), then
-YouTube auto-captions via `yt-dlp` (from the player URL, else a
-duration-guarded search).
+plus title). Then the provider chain starts with YouTube
+subtitles/lyrics via `yt-dlp` (from the player URL when available, else
+a duration-guarded search), followed by the configured providers such as
+[lrclib.net](https://lrclib.net),
+[Musixmatch](https://www.musixmatch.com), and the rest of the Metrolist
+provider set.
 
 Lyrics mode shows the winning provider in the bottom-right corner.
-The label is grey by default and uses the provider's brand color when
-it has one (for example Musixmatch orange, KuGou blue, or YouTube red).
+The label and the provider rows in the settings panel use each provider's
+brand color; no provider falls back to grey.
 
 Results cache per track in `~/.cache/sharkvis/lyrics/` along with the
-winning provider. Tracks with no lyrics anywhere are remembered for 7
-days (no spinner, no refetch); `r` forces a fresh check.
+winning provider. The lyrics cache is capped at 1 GB; when it grows past
+the limit, the oldest entries are deleted until at most half the limit
+remains. Tracks with no
+lyrics anywhere are remembered for 7 days (no spinner, no refetch); `r`
+forces a fresh check.
 
 | Key | Notes |
 |-----|-------|

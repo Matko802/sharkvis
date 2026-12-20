@@ -207,7 +207,7 @@ fn lyric_scroll_shifts(span: usize, elapsed_ms: u128) -> (f32, i32, i32) {
     (p, old_shift, new_shift)
 }
 
-fn provider_label(provider: &str) -> String {
+pub(crate) fn provider_label(provider: &str) -> String {
     match provider {
         "lyprio" => "Lyprio".to_string(),
         "lrcred" => "LRC.RED".to_string(),
@@ -226,18 +226,30 @@ fn provider_label(provider: &str) -> String {
     }
 }
 
-fn provider_color(provider: &str) -> Color {
+fn provider_rgb(provider: &str) -> (u8, u8, u8) {
     match provider {
-        "musixmatch" => Color::Rgb(0xfc, 0x53, 0x2e),
-        "kugou" => Color::Rgb(0x00, 0x8a, 0xd4),
-        "simpmusic" => Color::Rgb(0x30, 0xc7, 0xf6),
-        "limusic" => Color::Rgb(0x78, 0xe8, 0x1b),
-        "lrcred" => Color::Rgb(0xc8, 0x10, 0x2e),
-        "lrclib" => Color::Rgb(0x31, 0x2e, 0x81),
-        "betterlyrics" => Color::Rgb(0xfa, 0xb4, 0x26),
-        "unison" => Color::Rgb(0xf2, 0x0c, 0x32),
-        "youtube" | "search" => Color::Rgb(0xff, 0x00, 0x00),
-        _ => Color::Rgb(0x80, 0x80, 0x80),
+        "lyprio" => (0x8b, 0x5c, 0xf6),
+        "musixmatch" => (0xfc, 0x53, 0x2e),
+        "kugou" => (0x00, 0x8a, 0xd4),
+        "simpmusic" => (0x30, 0xc7, 0xf6),
+        "limusic" => (0x78, 0xe8, 0x1b),
+        "lrcred" => (0xc8, 0x10, 0x2e),
+        "lrclib" => (0x31, 0x2e, 0x81),
+        "betterlyrics" => (0xfa, 0xb4, 0x26),
+        "unison" => (0xf2, 0x0c, 0x32),
+        "paxsenix" => (0xf4, 0x72, 0xb6),
+        "local" => (0x14, 0xb8, 0xa6),
+        "youtube" | "search" => (0xff, 0x00, 0x00),
+        _ => (0x60, 0xa5, 0xfa),
+    }
+}
+
+pub(crate) fn provider_color(provider: &str, color_256: bool) -> Color {
+    let (r, g, b) = provider_rgb(provider);
+    if color_256 {
+        Color::Indexed(crate::palette::cube_idx_nearest((r, g, b)))
+    } else {
+        Color::Rgb(r, g, b)
     }
 }
 
@@ -1355,7 +1367,7 @@ impl Renderer {
         let width: usize = label.chars().map(Self::cell_width).sum();
         let mut cx = x_end.saturating_sub(width).max(x_start);
         let y = self.rows - 1;
-        let color = provider_color(provider);
+        let color = provider_color(provider, self.color_256);
         let mut enc = [0u8; 4];
         for c in label.chars() {
             let w = Self::cell_width(c);
@@ -3092,18 +3104,46 @@ mod tests {
     }
 
     #[test]
-    fn provider_label_defaults_to_grey() {
+    fn provider_label_uses_brand_color_for_every_provider() {
+        let providers = crate::lyrics::ALL_PROVIDERS
+            .iter()
+            .copied()
+            .chain(["local", "search"]);
+        for provider in providers {
+            let color = provider_color(provider, false);
+            assert_ne!(color, Color::Rgb(0x80, 0x80, 0x80), "{provider}");
+            let mut r = Renderer::new(24, 80, 2, 1, 8);
+            r.mode = RenderMode::Lyrics;
+            r.text_size = 0;
+            r.lyric_provider = provider.to_string();
+            r.set_anim_cells(&[("A".to_string(), true, vec![AnimCell::default()])]);
+            let mut buf = blank(&r);
+            r.draw_lyrics_mode(0, 80, &mut buf);
+            let label = provider_label(provider);
+            let row = row_text(&buf, 23);
+            assert!(row.ends_with(label.as_str()), "{provider}: got {row:?}");
+            let x = 80 - label.len();
+            assert_eq!(buf[(x as u16, 23)].fg, color, "{provider}");
+        }
+    }
+
+    #[test]
+    fn provider_label_uses_indexed_color_in_256_mode() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.mode = RenderMode::Lyrics;
         r.text_size = 0;
-        r.lyric_provider = "lyprio".to_string();
+        r.color_256 = true;
+        r.lyric_provider = "musixmatch".to_string();
         r.set_anim_cells(&[("A".to_string(), true, vec![AnimCell::default()])]);
         let mut buf = blank(&r);
         r.draw_lyrics_mode(0, 80, &mut buf);
         let row = row_text(&buf, 23);
-        assert!(row.ends_with("Lyprio"), "got {row:?}");
-        let x = 80 - "Lyprio".len();
-        assert_eq!(buf[(x as u16, 23)].fg, Color::Rgb(0x80, 0x80, 0x80));
+        assert!(row.ends_with("Musixmatch"), "got {row:?}");
+        let x = 80 - "Musixmatch".len();
+        assert_eq!(
+            buf[(x as u16, 23)].fg,
+            provider_color("musixmatch", true)
+        );
     }
 
     #[test]

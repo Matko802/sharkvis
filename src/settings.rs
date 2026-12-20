@@ -68,6 +68,7 @@ const LABELS: [&str; S_COUNT] = [
     "charset",
     "text size",
     "text style",
+    "youtube",
     "lyprio",
     "lrcred",
     "lrclib",
@@ -102,6 +103,24 @@ fn provider_position(cfg: &Config, id: usize) -> Option<usize> {
     cfg.provider_order
         .iter()
         .position(|provider| provider.as_str() == *name)
+}
+
+fn provider_name(id: usize) -> Option<&'static str> {
+    if !is_provider_id(id) {
+        return None;
+    }
+    crate::lyrics::ALL_PROVIDERS
+        .get(id - S_PROVIDER_BASE)
+        .copied()
+}
+
+fn provider_style(provider: &str, selected: bool, color_256: bool) -> Style {
+    let style = Style::default().fg(crate::render::provider_color(provider, color_256));
+    if selected {
+        style.add_modifier(Modifier::BOLD)
+    } else {
+        style
+    }
 }
 
 const RATES: [u32; 9] = [
@@ -1313,16 +1332,20 @@ impl SettingsUi {
                         Style::default()
                     };
                     let label = if id == S_RESET {
-                        "reset all"
+                        "reset all".to_string()
                     } else if id == S_LYRICS_ORDER {
-                        "lyrics order"
+                        "lyrics order".to_string()
                     } else if id == S_SETTINGS_ANIM {
-                        "panel anim"
+                        "panel anim".to_string()
+                    } else if let Some(provider) = provider_name(id) {
+                        crate::render::provider_label(provider)
                     } else {
-                        LABELS[id]
+                        LABELS[id].to_string()
                     };
                     let marker = if selected { "▸" } else { " " };
-                    let label_style = if selected {
+                    let label_style = if let Some(provider) = provider_name(id) {
+                        provider_style(provider, selected, cfg.color_256)
+                    } else if selected {
                         Style::default().fg(contrast).add_modifier(Modifier::BOLD)
                     } else {
                         Style::default()
@@ -1506,7 +1529,9 @@ fn value_line(
         return Line::from(Span::styled("press →", style));
     }
     let text = format_value(cfg, id);
-    let base = if selected {
+    let base = if let Some(provider) = provider_name(id) {
+        provider_style(provider, selected, cfg.color_256)
+    } else if selected {
         Style::default().fg(contrast).add_modifier(Modifier::BOLD)
     } else {
         Style::default()
@@ -1802,11 +1827,13 @@ mod tests {
         let first = provider_id("lyprio").unwrap();
         let second = provider_id("lrcred").unwrap();
         SettingsUi::adjust(&mut cfg, first, 1, &mut changed);
-        assert_eq!(cfg.provider_order[0].as_str(), "lrcred");
-        assert_eq!(cfg.provider_order[1].as_str(), "lyprio");
-        assert_eq!(format_value(&cfg, first), "#2");
+        assert_eq!(cfg.provider_order[0].as_str(), "youtube");
+        assert_eq!(cfg.provider_order[1].as_str(), "lrcred");
+        assert_eq!(cfg.provider_order[2].as_str(), "lyprio");
+        assert_eq!(format_value(&cfg, first), "#3");
         SettingsUi::adjust(&mut cfg, second, 1, &mut changed);
-        assert_eq!(cfg.provider_order[0].as_str(), "lyprio");
+        assert_eq!(cfg.provider_order[0].as_str(), "youtube");
+        assert_eq!(cfg.provider_order[1].as_str(), "lyprio");
         SettingsUi::adjust(&mut cfg, first, -1, &mut changed);
         assert_eq!(cfg.provider_order[0].as_str(), "lyprio");
         assert!(!SettingsUi::visible_rows(&cfg).iter().any(|id| is_provider_id(*id)));
@@ -1816,8 +1843,33 @@ mod tests {
             .filter(|id| is_provider_id(*id))
             .collect();
         assert_eq!(provider_rows[0], first);
-        assert_eq!(provider_rows[1], second);
+        assert_eq!(provider_rows[1], provider_id("youtube").unwrap());
+        assert_eq!(provider_rows[2], second);
         assert_eq!(provider_rows.len(), crate::lyrics::ALL_PROVIDERS.len());
+    }
+
+    #[test]
+    fn provider_rows_use_brand_colors() {
+        let mut cfg = Config::default();
+        cfg.mode = "lyrics".to_string();
+        let mut ui = SettingsUi::default();
+        ui.lyrics_order_open = true;
+        ui.sel = provider_id("lyprio").unwrap();
+        let buf = render(&mut ui, &cfg, 44, 60);
+        let table = ui.last_table;
+        for (index, provider) in crate::lyrics::ALL_PROVIDERS.iter().copied().enumerate() {
+            let id = S_PROVIDER_BASE + index;
+            let row = ui
+                .last_hit
+                .iter()
+                .position(|hit| *hit == Some(id))
+                .unwrap_or_else(|| panic!("{provider} row visible"));
+            let x = table.x + 2;
+            let y = table.y + row as u16;
+            let expected = crate::render::provider_color(provider, cfg.color_256);
+            assert_ne!(expected, Color::Rgb(0x80, 0x80, 0x80), "{provider}");
+            assert_eq!(buf[(x, y)].fg, expected, "{provider}");
+        }
     }
 
     #[test]
