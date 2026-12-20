@@ -13,12 +13,47 @@
 
       sharkvis =
         { pkgs }:
+        let
+          depsSrc = pkgs.runCommand "source" { } ''
+            mkdir -p $out/src
+            cp ${./Cargo.toml} $out/Cargo.toml
+            cp ${./Cargo.lock} $out/Cargo.lock
+            printf 'fn main() {}\n' > $out/src/main.rs
+          '';
+          appSrc = pkgs.runCommand "source" { } ''
+            mkdir -p $out
+            cp ${./Cargo.toml} $out/Cargo.toml
+            cp ${./Cargo.lock} $out/Cargo.lock
+            cp -r ${./src} $out/src
+          '';
+          deps = pkgs.rustPlatform.buildRustPackage {
+            pname = "sharkvis-deps";
+            version = "3.0.1";
+            src = depsSrc;
+            cargoLock.lockFile = ./Cargo.lock;
+            nativeBuildInputs = [ pkgs.cmake pkgs.nasm ];
+            doCheck = false;
+            dontFixup = true;
+            installPhase = ''
+              mkdir -p $out
+              cp -r target/. $out/
+            '';
+          };
+        in
         pkgs.rustPlatform.buildRustPackage {
           pname = "sharkvis";
           version = "3.0.1";
-          src = pkgs.lib.cleanSource ./.;
+          src = appSrc;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [ pkgs.cmake pkgs.nasm ];
+          preBuild = ''
+            rm -rf target
+            cp -r ${deps}/target target
+            chmod -R u+w target
+            find target -path '*/.fingerprint/sharkvis-*' -exec rm -rf {} +
+            find target -path '*/release/deps/sharkvis-*' -exec rm -rf {} +
+            find target -path '*/release/sharkvis*' -exec rm -rf {} +
+          '';
           meta = {
             mainProgram = "sharkvis";
             description = "Terminal audio spectrum analyzer";

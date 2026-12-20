@@ -2926,6 +2926,7 @@ mod worker_tests {
             follow: true,
             frozen: None,
             word_sync: true,
+            provider: String::new(),
         }
     }
 

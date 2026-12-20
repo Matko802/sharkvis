@@ -19,6 +19,6 @@ turbojpeg = "1.6.0"
 
 [profile.release]
 opt-level = "s"
-lto = true
+lto = "thin"
 strip = true
 panic = "abort"
