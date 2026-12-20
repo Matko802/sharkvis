@@ -631,11 +631,12 @@ impl SettingsUi {
                 }
             }
             S_SETTINGS_ANIM => {
-                let next = if cfg.settings_anim == "left" {
-                    "top"
-                } else {
-                    "left"
-                };
+                const ANIMS: [&str; 3] = ["left", "top", "instant"];
+                let idx = ANIMS
+                    .iter()
+                    .position(|a| *a == cfg.settings_anim)
+                    .unwrap_or(0) as i64;
+                let next = ANIMS[(idx + dir).rem_euclid(ANIMS.len() as i64) as usize];
                 if cfg.settings_anim != next {
                     cfg.settings_anim = next.to_string();
                     *changed |= CH_LAYOUT;
@@ -1854,7 +1855,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_anim_toggles_left_and_top() {
+    fn settings_anim_cycles_left_top_and_instant() {
         let mut cfg = Config::default();
         let mut changed = 0;
         assert_eq!(format_value(&cfg, S_SETTINGS_ANIM), "left");
@@ -1862,6 +1863,15 @@ mod tests {
         assert_eq!(cfg.settings_anim, "top");
         assert_eq!(format_value(&cfg, S_SETTINGS_ANIM), "top");
         assert_ne!(changed & CH_LAYOUT, 0);
+        SettingsUi::adjust(&mut cfg, S_SETTINGS_ANIM, 1, &mut changed);
+        assert_eq!(cfg.settings_anim, "instant");
+        assert_eq!(format_value(&cfg, S_SETTINGS_ANIM), "instant");
+        SettingsUi::adjust(&mut cfg, S_SETTINGS_ANIM, 1, &mut changed);
+        assert_eq!(cfg.settings_anim, "left");
+        SettingsUi::adjust(&mut cfg, S_SETTINGS_ANIM, -1, &mut changed);
+        assert_eq!(cfg.settings_anim, "instant");
+        SettingsUi::adjust(&mut cfg, S_SETTINGS_ANIM, -1, &mut changed);
+        assert_eq!(cfg.settings_anim, "top");
         SettingsUi::adjust(&mut cfg, S_SETTINGS_ANIM, -1, &mut changed);
         assert_eq!(cfg.settings_anim, "left");
     }

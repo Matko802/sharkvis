@@ -76,6 +76,7 @@ pub struct Renderer {
     text_cells: Vec<AnimCell>,
     focus: usize,
     transition: Option<LyricTransition>,
+    text_instant: bool,
     lyric_seen: bool,
     pub text_left: bool,
     pub text_size: usize,
@@ -412,6 +413,7 @@ impl Renderer {
             text_cells: Vec::new(),
             focus: 0,
             transition: None,
+            text_instant: false,
             lyric_seen: false,
             text_left: false,
             text_size: 1,
@@ -439,6 +441,13 @@ impl Renderer {
 
     pub fn set_offset(&mut self, x_off: usize) {
         self.x_off = x_off;
+    }
+
+    pub fn set_text_instant(&mut self, instant: bool) {
+        self.text_instant = instant;
+        if instant {
+            self.transition = None;
+        }
     }
 
     pub fn set_mode(&mut self, m: RenderMode) {
@@ -588,6 +597,7 @@ impl Renderer {
                 && self.mode == RenderMode::Lyrics
                 && self.lyric_seen
                 && !self.text_small
+                && !self.text_instant
                 && scrollable_row(&self.text, self.focus)
                 && scrollable_row(&text, focus)
             {
@@ -609,7 +619,7 @@ impl Renderer {
     }
 
     pub fn lyrics_scrolling(&self) -> bool {
-        !self.text_small && self.transition.is_some()
+        !self.text_small && !self.text_instant && self.transition.is_some()
     }
 
     pub fn set_wave(&mut self, sample_rate: u32) {
@@ -2736,6 +2746,25 @@ mod tests {
         let mut expected = blank(&reference);
         reference.draw_text(0, 80, &mut expected);
         assert_eq!(done_buf, expected);
+    }
+
+    #[test]
+    fn instant_text_skips_lyric_scroll_animation() {
+        let mut r = Renderer::new(40, 80, 2, 1, 8);
+        r.mode = RenderMode::Lyrics;
+        r.text_size = 0;
+        r.grad_lo = 0;
+        r.grad_hi = 0;
+        r.set_text_instant(true);
+        r.set_anim_cells(&[("A".to_string(), true, vec![AnimCell::default()])]);
+        let mut first = blank(&r);
+        r.draw_text(0, 80, &mut first);
+        r.set_anim_cells(&[("B".to_string(), true, vec![AnimCell::default()])]);
+        assert!(!r.lyrics_scrolling());
+        let mut second = blank(&r);
+        r.draw_text(0, 80, &mut second);
+        assert!((0..r.rows).any(|y| row_text(&second, y).contains('B')));
+        assert!((0..r.rows).all(|y| !row_text(&second, y).contains('A')));
     }
 
     #[test]

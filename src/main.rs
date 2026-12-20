@@ -456,6 +456,7 @@ fn apply_settings(
     rnd.set_mode(mode);
     rnd.set_glyphs(Some(&cfg.chars));
     rnd.set_wave(cfg.sample_rate);
+    rnd.set_text_instant(cfg.settings_anim == "instant");
     rnd.set_offset(x_off);
     rnd.clear();
 
@@ -722,6 +723,7 @@ fn main() {
     rnd.set_mode(Renderer::mode_parse(m));
     rnd.set_glyphs(Some(&cfg.chars));
     rnd.set_wave(cfg.sample_rate);
+    rnd.set_text_instant(cfg.settings_anim == "instant");
     let mut auto_yscale = yscale_for(1);
     rnd.yscale = auto_yscale;
 
@@ -759,6 +761,7 @@ fn main() {
     let mut settings_anim = 0.0f64;
     let mut settings_offset = 0usize;
     let mut settings_anim_at = Instant::now();
+    let mut last_settings_mode = cfg.settings_anim.clone();
 
     state::remove_stale_state();
 
@@ -984,11 +987,20 @@ fn main() {
         let anim_now = Instant::now();
         let anim_dt = anim_now.duration_since(settings_anim_at).as_secs_f64();
         settings_anim_at = anim_now;
-        let anim_step = anim_dt / SETTINGS_ANIM_SECS;
-        if settings_anim < anim_target {
-            settings_anim = (settings_anim + anim_step).min(anim_target);
-        } else if settings_anim > anim_target {
-            settings_anim = (settings_anim - anim_step).max(anim_target);
+        if cfg.settings_anim != last_settings_mode {
+            last_settings_mode = cfg.settings_anim.clone();
+            rnd.set_text_instant(cfg.settings_anim == "instant");
+            force_draw = true;
+        }
+        if cfg.settings_anim == "instant" {
+            settings_anim = anim_target;
+        } else {
+            let anim_step = anim_dt / SETTINGS_ANIM_SECS;
+            if settings_anim < anim_target {
+                settings_anim = (settings_anim + anim_step).min(anim_target);
+            } else if settings_anim > anim_target {
+                settings_anim = (settings_anim - anim_step).max(anim_target);
+            }
         }
         let animating = settings_anim != anim_target;
         let new_offset = settings_anim_extent(panel_width_for(cols), settings_anim);
@@ -1366,11 +1378,13 @@ fn main() {
                                 .with_accent(lo, hi)
                                 .render(panel, &mut temp);
                             let buf = frame.buffer_mut();
+                            let src_y = panel.y + panel.height - visible_h;
                             for py in panel.y..panel.y + visible_h {
                                 for px in panel.x..panel.x + panel.width {
-                                    if let (Some(src), Some(dst)) =
-                                        (temp.cell((px, py)), buf.cell_mut((px, py)))
-                                    {
+                                    if let (Some(src), Some(dst)) = (
+                                        temp.cell((px, src_y + (py - panel.y))),
+                                        buf.cell_mut((px, py)),
+                                    ) {
                                         *dst = src.clone();
                                     }
                                 }
@@ -1392,11 +1406,13 @@ fn main() {
                                 .with_accent(lo, hi)
                                 .render(panel, &mut temp);
                             let buf = frame.buffer_mut();
+                            let src_x = panel.x + panel.width - visible_w;
                             for py in panel.y..panel.y + panel.height {
                                 for px in panel.x..panel.x + visible_w {
-                                    if let (Some(src), Some(dst)) =
-                                        (temp.cell((px, py)), buf.cell_mut((px, py)))
-                                    {
+                                    if let (Some(src), Some(dst)) = (
+                                        temp.cell((src_x + (px - panel.x), py)),
+                                        buf.cell_mut((px, py)),
+                                    ) {
                                         *dst = src.clone();
                                     }
                                 }

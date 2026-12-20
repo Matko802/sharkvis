@@ -135,8 +135,9 @@ its own gradient from `gradient_low` (left) to `gradient_high` (right).
 | `text_style` | `"big ahh"` block letters (default), `"normal"` plain small terminal text with a 50-line window around the current line and surrounding lines forced grey |
 
 `settings_anim` chooses whether the settings panel slides open from the
-`left` (default) or from the `top`; switch it in settings with the
-`panel anim` row.
+`left` (default) or from the `top`, or `instant` to skip the panel animation
+and switch lyric lines without the slide transition. Switch it in settings
+with the `panel anim` row.
 
 In settings, the `charset` row appears under Layout in every mode and
 cycles built-in presets (`blocks`, `half`, `shades`, `braille`,
@@ -160,7 +161,8 @@ dimmed `No Lyrics` line instead.
 
 With `"big ahh"` text, when the displayed lyric line changes, the
 previous line slides upward out of view while the new line slides in
-from below with smoothstep easing over 320 ms. `"normal"` text switches
+from below with smoothstep easing over 320 ms; `settings_anim: "instant"`
+switches lines without that animation. `"normal"` text switches
 lines instantly, keeps the current line centered, and dims unsung
 letters without per-letter glow, lift, or bounce. Empty placeholder and
 `No Lyrics` rows do not animate.

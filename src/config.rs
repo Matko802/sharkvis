@@ -566,7 +566,7 @@ pub fn config_load(cfg: &mut Config, path: &str) -> bool {
             }
         }
         if let Some(s) = vis.get("settings_anim").and_then(|v| v.as_str()) {
-            if s == "left" || s == "top" {
+            if s == "left" || s == "top" || s == "instant" {
                 cfg.settings_anim = s.to_string();
             }
         }
@@ -938,6 +938,11 @@ mod tests {
         assert_eq!(c2.gradient_amt, 42);
         assert_eq!(c2.method, "auto");
         assert_eq!(c2.settings_anim, "top");
+        c.settings_anim = "instant".to_string();
+        assert!(config_save(&c, &ps));
+        let mut c3 = Config::default();
+        assert!(config_load(&mut c3, &ps));
+        assert_eq!(c3.settings_anim, "instant");
         assert_eq!(c2.provider_order[0].as_str(), "simpmusic");
         assert_eq!(c2.provider_order[1].as_str(), "lyprio");
         assert_eq!(c2.provider_order.len(), crate::lyrics::ALL_PROVIDERS.len());
