@@ -2763,8 +2763,15 @@ mod tests {
         assert!(!r.lyrics_scrolling());
         let mut second = blank(&r);
         r.draw_text(0, 80, &mut second);
-        assert!((0..r.rows).any(|y| row_text(&second, y).contains('B')));
-        assert!((0..r.rows).all(|y| !row_text(&second, y).contains('A')));
+        let mut reference = Renderer::new(40, 80, 2, 1, 8);
+        reference.text_size = 0;
+        reference.grad_lo = 0;
+        reference.grad_hi = 0;
+        reference.set_text_instant(true);
+        reference.set_anim_cells(&[("B".to_string(), true, vec![AnimCell::default()])]);
+        let mut expected = blank(&reference);
+        reference.draw_text(0, 80, &mut expected);
+        assert_eq!(second, expected);
     }
 
     #[test]
