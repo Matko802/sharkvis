@@ -198,7 +198,7 @@ fn scrollable_row(text: &[char], focus: usize) -> bool {
 fn lyric_scroll_shifts(rows: usize, elapsed_ms: u128) -> (f32, i32, i32) {
     let p = (elapsed_ms as f32 / LYRIC_SCROLL_MS as f32).clamp(0.0, 1.0);
     let eased = p * p * (3.0 - 2.0 * p);
-    let travel = (rows as f32 * 0.75).round().max(1.0);
+    let travel = rows.max(1) as f32;
     let old_shift = -(eased * travel).round() as i32;
     let new_shift = ((1.0 - eased) * travel).round() as i32;
     (p, old_shift, new_shift)
