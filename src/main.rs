@@ -448,7 +448,7 @@ fn apply_settings(
     rnd.set_mode(Renderer::mode_parse(m));
     rnd.set_glyphs(Some(&cfg.chars));
     rnd.set_wave(cfg.sample_rate);
-    rnd.set_text_instant(cfg.settings_anim == "instant");
+    rnd.set_text_anim(&cfg.settings_anim);
     rnd.clear();
 
     if chmask != 0 {
@@ -703,7 +703,7 @@ fn main() {
     rnd.set_mode(Renderer::mode_parse(m));
     rnd.set_glyphs(Some(&cfg.chars));
     rnd.set_wave(cfg.sample_rate);
-    rnd.set_text_instant(cfg.settings_anim == "instant");
+    rnd.set_text_anim(&cfg.settings_anim);
     let mut auto_yscale = yscale_for(1);
     rnd.yscale = auto_yscale;
 
@@ -728,6 +728,7 @@ fn main() {
     let mut track = Track::default();
     let mut last_lyric_shown = String::new();
     let mut last_loading_shown = String::new();
+    let mut last_provider_shown = String::new();
     let mut search_buf: Option<String> = None;
     let mut last_provider_order = cfg.provider_order.clone();
     let mut cover = CoverWorker::new();
@@ -968,7 +969,7 @@ fn main() {
         settings_anim_at = anim_now;
         if cfg.settings_anim != last_settings_mode {
             last_settings_mode = cfg.settings_anim.clone();
-            rnd.set_text_instant(cfg.settings_anim == "instant");
+            rnd.set_text_anim(&cfg.settings_anim);
             force_draw = true;
         }
         if cfg.settings_anim == "instant" {
@@ -1238,6 +1239,12 @@ fn main() {
             last_loading_shown = loading_sig;
             force_draw = true;
         }
+        let provider_shown = lyric.provider().to_string();
+        if provider_shown != last_provider_shown {
+            last_provider_shown = provider_shown.clone();
+            force_draw = true;
+        }
+        rnd.lyric_provider = provider_shown;
         if cfg.provider_order != last_provider_order {
             last_provider_order = cfg.provider_order.clone();
             lyric.poke();

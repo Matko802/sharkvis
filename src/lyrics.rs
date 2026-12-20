@@ -1290,6 +1290,35 @@ fn serialize_lrc(lines: &[LyricLine]) -> String {
         .join("\n")
 }
 
+fn serialize_cached_lrc(lines: &[LyricLine], provider: &str) -> String {
+    let body = serialize_lrc(lines);
+    if provider.is_empty() {
+        return body;
+    }
+    format!("[provider:{}]\n{}", provider, body)
+}
+
+fn parse_cached_provider(text: &str) -> String {
+    for raw in text.lines().take(8) {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix("[provider:") else {
+            continue;
+        };
+        let Some(end) = rest.find(']') else {
+            continue;
+        };
+        let provider = rest[..end].trim();
+        if !provider.is_empty()
+            && provider
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return provider.to_string();
+        }
+    }
+    String::new()
+}
+
 fn cache_path(key: &str) -> Option<String> {
     let home = std::env::var_os("HOME")?;
     let mut name: String = key
@@ -1655,7 +1684,7 @@ pub struct LoadStatus {
 
 enum FetchMsg {
     Progress { key: String, status: LoadStatus },
-    Done { key: String, lines: Vec<LyricLine> },
+    Done { key: String, lines: Vec<LyricLine>, provider: String },
 }
 
 struct Progress<'a> {
@@ -1915,7 +1944,7 @@ fn fetch_auto(
     art_url: &str,
     cache_path: &str,
     prog: &mut Progress,
-) -> (Vec<LyricLine>, bool) {
+) -> (Vec<LyricLine>, bool, String) {
     let mut contacted = false;
     let preferred = if opts.prefer_word_synced { 2 } else { 1 };
     let mut best: Option<(usize, Vec<LyricLine>, u8)> = None;
@@ -1964,7 +1993,7 @@ fn fetch_auto(
     let labels: Vec<&'static str> = jobs.iter().map(|(label, _)| *label).collect();
     let count = jobs.len();
     if count == 0 {
-        return (Vec::new(), false);
+        return (Vec::new(), false, String::new());
     }
     let rx = spawn_fetch_jobs(jobs);
     let mut completed = vec![false; count];
@@ -2003,14 +2032,14 @@ fn fetch_auto(
             *timing >= preferred && completed[..*best_idx].iter().all(|done| *done)
         });
         if ready {
-            let (_, lines, _) = best.take().unwrap();
-            return (lines, true);
+            let (best_idx, lines, _) = best.take().unwrap();
+            return (lines, true, labels[best_idx].to_string());
         }
         next += 1;
     }
     match best {
-        Some((_, lines, _)) => (lines, true),
-        None => (Vec::new(), contacted),
+        Some((idx, lines, _)) => (lines, true, labels[idx].to_string()),
+        None => (Vec::new(), contacted, String::new()),
     }
 }
 
@@ -2068,7 +2097,7 @@ fn fetch_lyrics(
     cache_path: &str,
     opts: &FetchOpts,
     report: &dyn Fn(LoadStatus),
-) -> (Vec<LyricLine>, bool) {
+) -> (Vec<LyricLine>, bool, String) {
     let local = !opts.local_folder.trim().is_empty();
     let providers = provider_names(&opts.provider_order);
     let has_query = !artist.trim().is_empty() && !title.trim().is_empty();
@@ -2082,7 +2111,7 @@ fn fetch_lyrics(
         prog.next();
         if let Some(lines) = found {
             if !lines.is_empty() {
-                return (lines, true);
+                return (lines, true, "local".to_string());
             }
         }
     }
@@ -2178,6 +2207,7 @@ pub struct LyricWorker {
     follow: bool,
     frozen: Option<f64>,
     word_sync: bool,
+    provider: String,
 }
 
 impl LyricWorker {
@@ -2200,6 +2230,7 @@ impl LyricWorker {
             follow: true,
             frozen: None,
             word_sync: false,
+            provider: String::new(),
         }
     }
 
@@ -2227,6 +2258,7 @@ impl LyricWorker {
         }
         self.manual = Some((a, t));
         self.lines.clear();
+        self.provider.clear();
         self.rx = None;
         self.status = None;
         self.last_attempt = None;
@@ -2235,6 +2267,7 @@ impl LyricWorker {
 
     pub fn force_reload(&mut self) {
         self.lines.clear();
+        self.provider.clear();
         self.rx = None;
         self.status = None;
         self.last_attempt = None;
@@ -2266,10 +2299,15 @@ impl LyricWorker {
         self.status.as_ref()
     }
 
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
     pub fn reset(&mut self) {
         self.key.clear();
         self.cache_key.clear();
         self.lines.clear();
+        self.provider.clear();
         self.rx = None;
         self.status = None;
         self.last_attempt = None;
@@ -2318,7 +2356,7 @@ impl LyricWorker {
     fn update_meta(&mut self, track: &Track, opts: &FetchOpts) {
         self.word_sync = opts.prefer_word_synced;
         if self.rx.is_some() {
-            let mut done: Option<(String, Vec<LyricLine>)> = None;
+            let mut done: Option<(String, Vec<LyricLine>, String)> = None;
             let mut disconnected = false;
             let mut progress: Option<LoadStatus> = None;
             if let Some(rx) = self.rx.as_ref() {
@@ -2329,8 +2367,8 @@ impl LyricWorker {
                                 progress = Some(status);
                             }
                         }
-                        Ok(FetchMsg::Done { key, lines }) => {
-                            done = Some((key, lines));
+                        Ok(FetchMsg::Done { key, lines, provider }) => {
+                            done = Some((key, lines, provider));
                             break;
                         }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -2348,14 +2386,32 @@ impl LyricWorker {
                 self.rx = None;
                 self.status = None;
             }
-            if let Some((k, lines)) = done {
+            if let Some((k, lines, provider)) = done {
                 self.rx = None;
                 self.status = None;
                 if k == self.cache_key {
                     if lines.is_empty() {
-                        self.dead.insert(self.cache_key.clone());
+                        let mut restored = false;
+                        if let Some(path) = cache_path(&k) {
+                            if let Ok(text) = std::fs::read_to_string(&path) {
+                                let cached = parse_cached_lrc(&text);
+                                if !cached.is_empty() {
+                                    self.provider = parse_cached_provider(&text);
+                                    self.lines = cached;
+                                    let _ = std::fs::remove_file(dead_path(&path));
+                                    restored = true;
+                                }
+                            }
+                        }
+                        if !restored {
+                            self.dead.insert(self.cache_key.clone());
+                            self.provider.clear();
+                            self.lines = lines;
+                        }
+                    } else {
+                        self.provider = provider;
+                        self.lines = lines;
                     }
-                    self.lines = lines;
                 } else if lines.is_empty() {
                     self.dead.insert(k);
                 }
@@ -2389,6 +2445,7 @@ impl LyricWorker {
             self.key = key.clone();
             self.cache_key = cache_key;
             self.lines.clear();
+            self.provider.clear();
             self.rx = None;
             self.status = None;
             if changed_provider {
@@ -2409,7 +2466,9 @@ impl LyricWorker {
         if let Ok(text) = std::fs::read_to_string(&path) {
             if !text.trim().is_empty() {
                 let lines = parse_cached_lrc(&text);
-                if !lines.is_empty() {
+                let provider = parse_cached_provider(&text);
+                if !lines.is_empty() && !provider.is_empty() {
+                    self.provider = provider;
                     self.lines = lines;
                     self.status = None;
                     return;
@@ -2448,18 +2507,18 @@ impl LyricWorker {
                     status,
                 });
             };
-            let (lines, contacted) =
+            let (lines, contacted, provider) =
                 fetch_lyrics(&artist, &title, &url, &art_url, duration, &path, &opts, &report);
             drop(report);
             if !lines.is_empty() {
                 if let Some(parent) = std::path::Path::new(&path).parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let _ = std::fs::write(&path, serialize_lrc(&lines));
+                let _ = std::fs::write(&path, serialize_cached_lrc(&lines, &provider));
             } else if contacted {
                 mark_dead(&dpath);
             }
-            let _ = tx.send(FetchMsg::Done { key: ckey, lines });
+            let _ = tx.send(FetchMsg::Done { key: ckey, lines, provider });
         });
     }
 
@@ -2658,6 +2717,18 @@ mod tests {
         assert_eq!(back[0].words.len(), 2);
         assert!((back[0].words[1].t - 11.0).abs() < 1e-6);
         assert_eq!(back[0].words[1].text, "two");
+    }
+
+    #[test]
+    fn cache_round_trip_keeps_provider() {
+        let lrc = "[00:10.00]hello\n";
+        let lines = parse_lrc(lrc);
+        let cached = serialize_cached_lrc(&lines, "lrclib");
+        assert_eq!(parse_cached_provider(&cached), "lrclib");
+        let back = parse_lrc(&cached);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].text, "hello");
+        assert!(parse_cached_provider(lrc).is_empty());
     }
 
     #[test]
@@ -3191,6 +3262,7 @@ mod worker_tests {
         tx.send(FetchMsg::Done {
             key: "|line||a|b".to_string(),
             lines: vec![],
+            provider: String::new(),
         })
         .unwrap();
         w.update_meta(&track_at(1.0), &opts);

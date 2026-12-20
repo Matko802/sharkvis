@@ -162,9 +162,10 @@ progress bar with the step count. Songs with no lyrics anywhere show a
 dimmed `No Lyrics` line instead.
 
 With `"big ahh"` text, when the displayed lyric line changes, the
-previous line slides upward out of view while the new line slides in
-from below with smoothstep easing over 320 ms; `settings_anim: "instant"`
-switches lines without that animation. `"normal"` text switches
+previous line slides out while the new line slides in with smoothstep
+easing over 320 ms: `settings_anim: "left"` scrolls horizontally left,
+`"top"` scrolls vertically upward, and `"instant"` switches lines
+without that animation. `"normal"` text switches
 lines instantly, keeps the current line centered, and dims unsung
 letters without per-letter glow, lift, or bounce. Empty placeholder and
 `No Lyrics` rows do not animate.
@@ -179,9 +180,13 @@ needed — true word-level Richsync timing when available), then
 YouTube auto-captions via `yt-dlp` (from the player URL, else a
 duration-guarded search).
 
-Results cache per track in `~/.cache/sharkvis/lyrics/`. Tracks with
-no lyrics anywhere are remembered for 7 days (no spinner, no
-refetch); `r` forces a fresh check.
+Lyrics mode shows the winning provider in the bottom-right corner.
+The label is grey by default and uses the provider's brand color when
+it has one (for example Musixmatch orange, KuGou blue, or YouTube red).
+
+Results cache per track in `~/.cache/sharkvis/lyrics/` along with the
+winning provider. Tracks with no lyrics anywhere are remembered for 7
+days (no spinner, no refetch); `r` forces a fresh check.
 
 | Key | Notes |
 |-----|-------|

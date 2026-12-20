@@ -77,6 +77,7 @@ pub struct Renderer {
     focus: usize,
     transition: Option<LyricTransition>,
     text_instant: bool,
+    text_slide_left: bool,
     lyric_seen: bool,
     pub text_left: bool,
     pub text_size: usize,
@@ -85,6 +86,7 @@ pub struct Renderer {
     pub loading_status: String,
     pub loading_step: usize,
     pub loading_total: usize,
+    pub lyric_provider: String,
     pub yscale: usize,
     spin_t0: Option<std::time::Instant>,
 }
@@ -196,13 +198,47 @@ fn scrollable_row(text: &[char], focus: usize) -> bool {
     !row.trim().is_empty() && row != "No Lyrics"
 }
 
-fn lyric_scroll_shifts(rows: usize, elapsed_ms: u128) -> (f32, i32, i32) {
+fn lyric_scroll_shifts(span: usize, elapsed_ms: u128) -> (f32, i32, i32) {
     let p = (elapsed_ms as f32 / LYRIC_SCROLL_MS as f32).clamp(0.0, 1.0);
     let eased = p * p * (3.0 - 2.0 * p);
-    let travel = rows.max(1) as f32;
+    let travel = span.max(1) as f32;
     let old_shift = -(eased * travel).round() as i32;
     let new_shift = ((1.0 - eased) * travel).round() as i32;
     (p, old_shift, new_shift)
+}
+
+fn provider_label(provider: &str) -> String {
+    match provider {
+        "lyprio" => "Lyprio".to_string(),
+        "lrcred" => "LRC.RED".to_string(),
+        "lrclib" => "LRCLIB".to_string(),
+        "betterlyrics" => "BetterLyrics".to_string(),
+        "unison" => "Unison".to_string(),
+        "kugou" => "KuGou".to_string(),
+        "paxsenix" => "Paxsenix".to_string(),
+        "limusic" => "Limusic".to_string(),
+        "simpmusic" => "SimpMusic".to_string(),
+        "musixmatch" => "Musixmatch".to_string(),
+        "youtube" => "YouTube".to_string(),
+        "search" => "YouTube Search".to_string(),
+        "local" => "Local".to_string(),
+        _ => provider.to_string(),
+    }
+}
+
+fn provider_color(provider: &str) -> Color {
+    match provider {
+        "musixmatch" => Color::Rgb(0xfc, 0x53, 0x2e),
+        "kugou" => Color::Rgb(0x00, 0x8a, 0xd4),
+        "simpmusic" => Color::Rgb(0x30, 0xc7, 0xf6),
+        "limusic" => Color::Rgb(0x78, 0xe8, 0x1b),
+        "lrcred" => Color::Rgb(0xc8, 0x10, 0x2e),
+        "lrclib" => Color::Rgb(0x31, 0x2e, 0x81),
+        "betterlyrics" => Color::Rgb(0xfa, 0xb4, 0x26),
+        "unison" => Color::Rgb(0xf2, 0x0c, 0x32),
+        "youtube" | "search" => Color::Rgb(0xff, 0x00, 0x00),
+        _ => Color::Rgb(0x80, 0x80, 0x80),
+    }
 }
 
 impl Renderer {
@@ -414,6 +450,7 @@ impl Renderer {
             focus: 0,
             transition: None,
             text_instant: false,
+            text_slide_left: false,
             lyric_seen: false,
             text_left: false,
             text_size: 1,
@@ -422,6 +459,7 @@ impl Renderer {
             loading_status: String::new(),
             loading_step: 0,
             loading_total: 0,
+            lyric_provider: String::new(),
             yscale: 1,
             spin_t0: None,
         };
@@ -442,6 +480,14 @@ impl Renderer {
     pub fn set_text_instant(&mut self, instant: bool) {
         self.text_instant = instant;
         if instant {
+            self.transition = None;
+        }
+    }
+
+    pub fn set_text_anim(&mut self, mode: &str) {
+        self.text_instant = mode == "instant";
+        self.text_slide_left = mode == "left";
+        if self.text_instant {
             self.transition = None;
         }
     }
@@ -1289,6 +1335,38 @@ impl Renderer {
             } else {
                 self.draw_text(x_start, region_w, buf);
             }
+            self.draw_provider_label(x_start, region_w, buf);
+        }
+    }
+
+    fn draw_provider_label(&self, x_start: usize, region_w: usize, buf: &mut Buffer) {
+        let provider = self.lyric_provider.trim();
+        if provider.is_empty() || self.rows == 0 || region_w == 0 {
+            return;
+        }
+        let label = provider_label(provider);
+        if label.is_empty() {
+            return;
+        }
+        let x_end = (x_start + region_w).min(self.cols);
+        if x_start >= x_end {
+            return;
+        }
+        let width: usize = label.chars().map(Self::cell_width).sum();
+        let mut cx = x_end.saturating_sub(width).max(x_start);
+        let y = self.rows - 1;
+        let color = provider_color(provider);
+        let mut enc = [0u8; 4];
+        for c in label.chars() {
+            let w = Self::cell_width(c);
+            if cx >= x_end {
+                break;
+            }
+            if cx + w <= x_end {
+                let sym = c.encode_utf8(&mut enc);
+                put_cell(buf, cx, y, sym, color, Modifier::empty());
+            }
+            cx += w;
         }
     }
 
@@ -1405,7 +1483,9 @@ impl Renderer {
         self.row_colors();
         if let Some(tr) = self.transition.take() {
             let elapsed = tr.started.elapsed().as_millis();
-            let (p, old_shift, new_shift) = lyric_scroll_shifts(rows, elapsed);
+            let horizontal = self.text_slide_left;
+            let (p, old_shift, new_shift) =
+                lyric_scroll_shifts(if horizontal { region_w } else { rows }, elapsed);
             if p < 1.0 {
                 self.draw_text_content(
                     x_start,
@@ -1414,12 +1494,14 @@ impl Renderer {
                     &tr.text,
                     &tr.cells,
                     tr.focus,
-                    old_shift,
+                    if horizontal { old_shift } else { 0 },
+                    if horizontal { 0 } else { old_shift },
                 );
             }
             let text = std::mem::take(&mut self.text);
             let cells = std::mem::take(&mut self.text_cells);
             let focus = self.focus;
+            let shift = if p < 1.0 { new_shift } else { 0 };
             self.draw_text_content(
                 x_start,
                 region_w,
@@ -1427,7 +1509,8 @@ impl Renderer {
                 &text,
                 &cells,
                 focus,
-                if p < 1.0 { new_shift } else { 0 },
+                if horizontal { shift } else { 0 },
+                if horizontal { 0 } else { shift },
             );
             self.text = text;
             self.text_cells = cells;
@@ -1438,7 +1521,7 @@ impl Renderer {
             let text = std::mem::take(&mut self.text);
             let cells = std::mem::take(&mut self.text_cells);
             let focus = self.focus;
-            self.draw_text_content(x_start, region_w, buf, &text, &cells, focus, 0);
+            self.draw_text_content(x_start, region_w, buf, &text, &cells, focus, 0, 0);
             self.text = text;
             self.text_cells = cells;
         }
@@ -1452,6 +1535,7 @@ impl Renderer {
         text: &[char],
         cells: &[AnimCell],
         focus: usize,
+        x_shift: i32,
         y_shift: i32,
     ) {
         let rows = self.rows;
@@ -1524,7 +1608,7 @@ impl Renderer {
             } else {
                 region_w.saturating_sub(wline) / 2
             };
-            let mut x0 = x_start + lead;
+            let mut x0 = x_start as i32 + lead as i32 + x_shift;
             for (k, &ci) in line.iter().enumerate() {
                 let (g, w, h) = &gs[k];
                 let box_w = if k + 1 < line.len() { (w + 1) * s } else { w * s };
@@ -1550,7 +1634,7 @@ impl Renderer {
                         let y = yd as usize;
                         let fg = highlight_color(self.row_col[base_y as usize], boost);
                         for px in 0..box_w {
-                            let xd = x0 as i32 + px as i32 + dx;
+                            let xd = x0 + px as i32 + dx;
                             if xd < x_start as i32 || xd >= x_end as i32 {
                                 continue;
                             }
@@ -1562,7 +1646,7 @@ impl Renderer {
                         }
                     }
                 }
-                x0 += box_w;
+                x0 += box_w as i32;
             }
             y0 += (lh + 1) * sy;
         }
@@ -2990,6 +3074,36 @@ mod tests {
             cells.iter().filter(|c| c.modifier == Modifier::DIM).count(),
             20
         );
+    }
+
+    #[test]
+    fn provider_label_draws_bottom_right_with_brand_color() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.mode = RenderMode::Lyrics;
+        r.text_size = 0;
+        r.lyric_provider = "musixmatch".to_string();
+        r.set_anim_cells(&[("A".to_string(), true, vec![AnimCell::default()])]);
+        let mut buf = blank(&r);
+        r.draw_lyrics_mode(0, 80, &mut buf);
+        let row = row_text(&buf, 23);
+        assert!(row.ends_with("Musixmatch"), "got {row:?}");
+        let x = 80 - "Musixmatch".len();
+        assert_eq!(buf[(x as u16, 23)].fg, Color::Rgb(0xfc, 0x53, 0x2e));
+    }
+
+    #[test]
+    fn provider_label_defaults_to_grey() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.mode = RenderMode::Lyrics;
+        r.text_size = 0;
+        r.lyric_provider = "lyprio".to_string();
+        r.set_anim_cells(&[("A".to_string(), true, vec![AnimCell::default()])]);
+        let mut buf = blank(&r);
+        r.draw_lyrics_mode(0, 80, &mut buf);
+        let row = row_text(&buf, 23);
+        assert!(row.ends_with("Lyprio"), "got {row:?}");
+        let x = 80 - "Lyprio".len();
+        assert_eq!(buf[(x as u16, 23)].fg, Color::Rgb(0x80, 0x80, 0x80));
     }
 
     #[test]
