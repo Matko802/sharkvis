@@ -1426,6 +1426,7 @@ mod tests {
     #[test]
     fn provider_order_reorders_in_settings() {
         let mut cfg = Config::default();
+        cfg.mode = "lyrics".to_string();
         let mut changed = 0;
         let first = provider_id("lyprio").unwrap();
         let second = provider_id("lrcred").unwrap();
