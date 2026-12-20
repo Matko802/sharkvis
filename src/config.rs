@@ -49,8 +49,8 @@ pub struct Config {
     pub lyric_offset_ms: i64,
     pub lyrics_folder: String,
     pub prefer_word_synced: bool,
-    pub lyrio_url: String,
-    pub lyrio_key: String,
+    pub lyprio_url: String,
+    pub lyprio_key: String,
     pub mpris_players: String,
     pub chars: Vec<u8>,
 }
@@ -85,8 +85,8 @@ impl Default for Config {
             lyric_offset_ms: 0,
             lyrics_folder: String::new(),
             prefer_word_synced: false,
-            lyrio_url: String::new(),
-            lyrio_key: String::new(),
+            lyprio_url: String::new(),
+            lyprio_key: String::new(),
             mpris_players: String::new(),
             chars: DEFAULT_CHARS.to_vec(),
         }
@@ -471,11 +471,19 @@ pub fn config_load(cfg: &mut Config, path: &str) -> bool {
         if let Some(v) = lyrics.get("prefer_word_synced").and_then(|v| v.as_bool()) {
             cfg.prefer_word_synced = v;
         }
-        if let Some(s) = lyrics.get("lyrio_url").and_then(|v| v.as_str()) {
-            cfg.lyrio_url = s.to_string();
+        if let Some(s) = lyrics
+            .get("lyprio_url")
+            .or_else(|| lyrics.get("lyrio_url"))
+            .and_then(|v| v.as_str())
+        {
+            cfg.lyprio_url = s.to_string();
         }
-        if let Some(s) = lyrics.get("lyrio_key").and_then(|v| v.as_str()) {
-            cfg.lyrio_key = s.to_string();
+        if let Some(s) = lyrics
+            .get("lyprio_key")
+            .or_else(|| lyrics.get("lyrio_key"))
+            .and_then(|v| v.as_str())
+        {
+            cfg.lyprio_key = s.to_string();
         }
     }
     if let Some(mpris) = root.get("mpris") {
@@ -519,16 +527,18 @@ pub fn config_load(cfg: &mut Config, path: &str) -> bool {
         if let Some(s) = vis.get("provider").and_then(|v| v.as_str()) {
             if s == "auto"
                 || s == "musixmatch"
+                || s == "lyprio"
                 || s == "lyrio"
                 || s == "betterlyrics"
                 || s == "lrcred"
                 || s == "unison"
+                || s == "simpmusic"
                 || s == "lrclib"
                 || s == "kugou"
                 || s == "paxsenix"
                 || s == "limusic"
             {
-                cfg.provider = s.to_string();
+                cfg.provider = if s == "lyrio" { "lyprio" } else { s }.to_string();
             }
         }
         if let Some(v) = vis.get("offset_ms") {
@@ -666,12 +676,12 @@ pub fn config_save(cfg: &Config, path: &str) -> bool {
         cfg.prefer_word_synced
     ));
     out.push_str(&format!(
-        "        \"lyrio_url\": {},\n",
-        json_escape(&cfg.lyrio_url)
+        "        \"lyprio_url\": {},\n",
+        json_escape(&cfg.lyprio_url)
     ));
     out.push_str(&format!(
-        "        \"lyrio_key\": {}\n",
-        json_escape(&cfg.lyrio_key)
+        "        \"lyprio_key\": {}\n",
+        json_escape(&cfg.lyprio_key)
     ));
     out.push_str("    },\n");
     out.push_str("    \"mpris\": {\n");
@@ -735,7 +745,7 @@ mod tests {
                 "text_style": "small", "provider": "lrclib", "offset_ms": -250,
                 "chars": "ab"
             },
-            "lyrics": {"folder": "/tmp/x", "prefer_word_synced": true, "lyrio_url": "https://x", "lyrio_key": "k"},
+            "lyrics": {"folder": "/tmp/x", "prefer_word_synced": true, "lyprio_url": "https://x", "lyprio_key": "k"},
             "mpris": {"players": "a,b"}
         }"##;
         let path =
@@ -768,9 +778,32 @@ mod tests {
         assert_eq!(c.chars, b"ab");
         assert_eq!(c.lyrics_folder, "/tmp/x");
         assert!(c.prefer_word_synced);
-        assert_eq!(c.lyrio_url, "https://x");
-        assert_eq!(c.lyrio_key, "k");
+        assert_eq!(c.lyprio_url, "https://x");
+        assert_eq!(c.lyprio_key, "k");
         assert_eq!(c.mpris_players, "a,b");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_lyrio_config_migrates_to_lyprio() {
+        let text = r#"{
+            "visualizer": {"provider": "lyrio"},
+            "lyrics": {"lyrio_url": "https://x", "lyrio_key": "k"}
+        }"#;
+        let path =
+            std::env::temp_dir().join(format!("sharkvis-lyrio-{}.jsonc", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        let mut c = Config::default();
+        assert!(config_load(&mut c, path.to_str().unwrap()));
+        assert_eq!(c.provider, "lyprio");
+        assert_eq!(c.lyprio_url, "https://x");
+        assert_eq!(c.lyprio_key, "k");
+        let ps = path.to_string_lossy().into_owned();
+        assert!(config_save(&c, &ps));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("\"lyprio_url\""));
+        assert!(saved.contains("\"lyprio_key\""));
+        assert!(!saved.contains("\"lyrio_url\""));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -783,8 +816,8 @@ mod tests {
         c.gradient_amt = 42;
         c.method = "auto".to_string();
         c.prefer_word_synced = true;
-        c.lyrio_url = "https://x".to_string();
-        c.lyrio_key = "k".to_string();
+        c.lyprio_url = "https://x".to_string();
+        c.lyprio_key = "k".to_string();
         c.chars = "x\"y\\z".as_bytes().to_vec();
         let path =
             std::env::temp_dir().join(format!("sharkvis-rt-{}.jsonc", std::process::id()));
@@ -799,8 +832,8 @@ mod tests {
         assert_eq!(c2.gradient_amt, 42);
         assert_eq!(c2.method, "auto");
         assert!(c2.prefer_word_synced);
-        assert_eq!(c2.lyrio_url, "https://x");
-        assert_eq!(c2.lyrio_key, "k");
+        assert_eq!(c2.lyprio_url, "https://x");
+        assert_eq!(c2.lyprio_key, "k");
         assert_eq!(c2.chars, "x\"y\\z".as_bytes());
         let _ = std::fs::remove_file(&path);
     }

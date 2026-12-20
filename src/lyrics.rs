@@ -19,6 +19,20 @@ pub struct LyricLine {
     pub words: Vec<LyricWord>,
 }
 
+pub(crate) fn line_has_word_timing(line: &LyricLine) -> bool {
+    if line.words.is_empty() {
+        return false;
+    }
+    if line.words.len() == 1 {
+        return (line.words[0].t - line.t).abs() > 0.001;
+    }
+    let first = line.words[0].t;
+    line.words
+        .iter()
+        .skip(1)
+        .any(|w| (w.t - first).abs() > 0.001)
+}
+
 pub(crate) fn url_encode(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -80,7 +94,7 @@ pub(crate) fn canonicalize(s: &str) -> String {
     s.chars().map(canonical_char).collect()
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.to_ascii_lowercase().chars().collect();
     let b: Vec<char> = b.to_ascii_lowercase().chars().collect();
     if a.is_empty() {
@@ -630,6 +644,9 @@ pub(crate) fn finalize_lines(lines: &mut [LyricLine]) {
             }
             line.words[wi].end = end.unwrap_or(cur_t + 0.5);
         }
+        if !line_has_word_timing(line) {
+            line.words.clear();
+        }
     }
 }
 
@@ -899,7 +916,7 @@ fn xml_element_inner<'a>(s: &'a str, from: usize, name: &str) -> Option<(&'a str
     None
 }
 
-fn decode_entities(s: &str) -> String {
+pub(crate) fn decode_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(idx) = rest.find('&') {
@@ -1094,7 +1111,7 @@ pub(crate) fn parse_ttml(text: &str) -> Vec<LyricLine> {
         let p_begin = xml_attr(tag, "begin").and_then(ttml_time);
         let p_end = xml_attr(tag, "end").and_then(ttml_time);
         let mut pieces = Vec::new();
-        walk_ttml_pieces(body, p_begin, None, &mut pieces);
+        walk_ttml_pieces(body, None, None, &mut pieces);
         let (display, words) = pieces_to_line(&pieces);
         if display.is_empty() {
             continue;
@@ -1244,7 +1261,7 @@ fn serialize_lrc(lines: &[LyricLine]) -> String {
     lines
         .iter()
         .map(|l| {
-            if l.words.is_empty() {
+            if !line_has_word_timing(l) {
                 format!("{}{}", fmt_line_ts(l.t, l.end), l.text)
             } else {
                 let mut s = fmt_line_ts(l.t, l.end);
@@ -1624,8 +1641,8 @@ pub struct FetchOpts {
     pub local_folder: String,
     pub provider: String,
     pub prefer_word_synced: bool,
-    pub lyrio_url: String,
-    pub lyrio_key: String,
+    pub lyprio_url: String,
+    pub lyprio_key: String,
     pub video_id: String,
 }
 
@@ -1678,11 +1695,12 @@ fn stage_label(name: &str) -> &str {
     }
 }
 
-pub(crate) const AUTO_PROVIDERS: [&str; 8] = [
-    "lyrio",
+pub(crate) const AUTO_PROVIDERS: [&str; 9] = [
+    "lyprio",
     "betterlyrics",
     "lrcred",
     "unison",
+    "simpmusic",
     "lrclib",
     "kugou",
     "paxsenix",
@@ -1690,7 +1708,7 @@ pub(crate) const AUTO_PROVIDERS: [&str; 8] = [
 ];
 
 pub(crate) fn timing_kind(lines: &[LyricLine]) -> u8 {
-    if lines.iter().any(|l| !l.words.is_empty()) {
+    if lines.iter().any(line_has_word_timing) {
         2
     } else if lines.iter().any(|l| l.t > 0.0) {
         1
@@ -1729,10 +1747,12 @@ fn better_candidate(
 fn provider_order(pref: &str) -> Vec<&'static str> {
     match pref {
         "musixmatch" => vec!["musixmatch"],
-        "lyrio" => vec!["lyrio"],
+        "lyprio" => vec!["lyprio"],
+        "lyrio" => vec!["lyprio"],
         "betterlyrics" => vec!["betterlyrics"],
         "lrcred" => vec!["lrcred"],
         "unison" => vec!["unison"],
+        "simpmusic" => vec!["simpmusic"],
         "lrclib" => vec!["lrclib"],
         "kugou" => vec!["kugou"],
         "paxsenix" => vec!["paxsenix"],
@@ -1746,7 +1766,7 @@ fn quality_bonus(lines: &[LyricLine], duration: f64) -> i64 {
         return -10000;
     }
     let mut s = lines.len().min(60) as i64;
-    if lines.iter().any(|l| !l.words.is_empty()) {
+    if lines.iter().any(line_has_word_timing) {
         s += 40;
     }
     if duration >= 30.0 {
@@ -2414,7 +2434,7 @@ impl LyricWorker {
             "{}|{}|{}|{}",
             opts.provider,
             if opts.prefer_word_synced { "word" } else { "line" },
-            opts.lyrio_url,
+            opts.lyprio_url,
             key
         );
         if key != self.key || cache_key != self.cache_key {
@@ -2593,7 +2613,7 @@ impl LyricWorker {
         if !current {
             return LyricRow::plain(&line.text, false);
         }
-        if !self.word_sync || line.words.is_empty() {
+        if !self.word_sync || !line_has_word_timing(line) {
             return LyricRow {
                 text: line.text.clone(),
                 current: true,
@@ -2843,7 +2863,7 @@ mod tests {
         let spread: Vec<LyricLine> = (0..12).map(|i| plain(i as f64 * 10.0 + 3.0)).collect();
         assert!(quality_bonus(&real, 200.0) > quality_bonus(&spread, 200.0));
         let mut wordy = real.clone();
-        wordy[0].words = vec![LyricWord { t: 3.0, end: 4.0, text: "la".to_string(), trailing_space: false }];
+        wordy[0].words = vec![LyricWord { t: 3.2, end: 4.0, text: "la".to_string(), trailing_space: false }];
         assert_eq!(quality_bonus(&wordy, 200.0) - quality_bonus(&real, 200.0), 40);
         let stub: Vec<LyricLine> =
             vec![1.0, 5.0, 9.0, 13.0, 17.0].into_iter().map(plain).collect();
@@ -3015,6 +3035,34 @@ mod worker_tests {
         let rows = w.display_rows(&track_at(10.2), false);
         assert_eq!(rows[0].lit, 0);
         assert_eq!(rows[0].hot_start, usize::MAX);
+    }
+
+    #[test]
+    fn unsupported_word_timing_uses_static_highlight() {
+        let mut w = worker_with(vec![LyricLine {
+            t: 10.0,
+            end: Some(12.0),
+            text: "line level words".to_string(),
+            words: vec![
+                super::LyricWord { t: 10.0, end: 12.0, text: "line".to_string(), trailing_space: true },
+                super::LyricWord { t: 10.0, end: 12.0, text: "level".to_string(), trailing_space: true },
+                super::LyricWord { t: 10.0, end: 12.0, text: "words".to_string(), trailing_space: false },
+            ],
+        }]);
+        w.word_sync = true;
+        w.update_pos(11.0);
+        let rows = w.display_rows(&track_at(11.0), false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].lit, "line level words".chars().count());
+        assert_eq!(rows[0].hot_start, usize::MAX);
+        assert_eq!(rows[0].hot_end, usize::MAX);
+        assert!(
+            rows[0]
+                .cells
+                .iter()
+                .all(|c| *c == crate::lyric_anim::AnimCell::default()),
+            "lines without real word timing must not carry expressive animation"
+        );
     }
 
     #[test]
@@ -3375,6 +3423,17 @@ mod port_tests {
     }
 
     #[test]
+    fn ttml_line_timing_does_not_fabricate_word_timing() {
+        let body = r#"<tt><body><div><p begin="00:00:10.000" end="00:00:12.000">line level words</p></div></body></tt>"#;
+        let lines = super::parse_ttml(body);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "line level words");
+        assert!((lines[0].t - 10.0).abs() < 1e-6);
+        assert_eq!(lines[0].end, Some(12.0));
+        assert!(lines[0].words.is_empty());
+    }
+
+    #[test]
     fn ttml_syllable_spans_merge_into_words() {
         let body = r#"<tt><body><div><p begin="00:00:12.040" end="00:00:15.000"><span begin="00:00:12.040">Straight</span><span begin="00:00:12.440">en</span><span begin="00:00:12.730">ing</span> <span begin="00:00:13.100">petals</span></p></div></body></tt>"#;
         let lines = super::parse_ttml(body);
@@ -3478,6 +3537,19 @@ mod port_tests {
     fn limusic_provider_is_selectable_and_in_auto_order() {
         assert_eq!(super::provider_order("limusic"), vec!["limusic"]);
         assert!(super::AUTO_PROVIDERS.contains(&"limusic"));
+    }
+
+    #[test]
+    fn simpmusic_provider_is_selectable_and_in_auto_order() {
+        assert_eq!(super::provider_order("simpmusic"), vec!["simpmusic"]);
+        assert!(super::AUTO_PROVIDERS.contains(&"simpmusic"));
+    }
+
+    #[test]
+    fn lyprio_provider_is_selectable_and_in_auto_order() {
+        assert_eq!(super::provider_order("lyprio"), vec!["lyprio"]);
+        assert_eq!(super::provider_order("lyrio"), vec!["lyprio"]);
+        assert_eq!(super::AUTO_PROVIDERS[0], "lyprio");
     }
 
     #[test]

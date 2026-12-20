@@ -1,12 +1,14 @@
+use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use crate::crypto::{base64_decode, hex_lower, hmac_sha256};
 use crate::lyrics::{
-    distribute_plain, finalize_lines, normalize_name, parse_inline_words, parse_lrc, parse_ttml,
-    ranked_video_ids, sanitize_query, url_encode, FetchOpts, LyricLine, LyricWord,
+    decode_entities, distribute_plain, finalize_lines, levenshtein, normalize_name,
+    parse_inline_words, parse_lrc, parse_ttml, ranked_video_ids, sanitize_query, url_encode,
+    FetchOpts, LyricLine, LyricWord,
 };
 use crate::mpris::cmd_out;
 
@@ -41,25 +43,63 @@ fn curl(args: &[String], timeout_ms: u64) -> Option<(u16, String)> {
     Some((status, out[..idx].to_string()))
 }
 
-fn get(url: &str, headers: &[(&str, &str)]) -> Option<(u16, String)> {
-    let mut args = Vec::new();
-    for (k, v) in headers {
-        args.push("-H".to_string());
-        args.push(format!("{}: {}", k, v));
+fn find_blank_line(s: &str) -> Option<(usize, usize)> {
+    let crlf = s.find("\r\n\r\n").map(|i| (i, 4));
+    let lf = s.find("\n\n").map(|i| (i, 2));
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
-    args.push(url.to_string());
-    curl(&args, 20000)
 }
 
-fn post_json(url: &str, body: &str, headers: &[(&str, &str)]) -> Option<(u16, String)> {
-    let mut args = vec![
-        "-X".to_string(),
-        "POST".to_string(),
-        "-H".to_string(),
-        "Content-Type: application/json".to_string(),
-        "--data-binary".to_string(),
-        body.to_string(),
+fn curl_response(
+    args: &[String],
+    timeout_ms: u64,
+) -> Option<(u16, HashMap<String, String>, String)> {
+    let mut argv: Vec<String> = vec![
+        "-sS".to_string(),
+        "-m".to_string(),
+        "20".to_string(),
+        "-D".to_string(),
+        "-".to_string(),
+        "-w".to_string(),
+        "\n__SV_STATUS__%{http_code}".to_string(),
     ];
+    argv.extend(args.iter().cloned());
+    let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    let out = cmd_out("curl", &refs, timeout_ms)?;
+    let idx = out.rfind("__SV_STATUS__")?;
+    let status = out[idx + 13..].trim().parse::<u16>().ok()?;
+    let mut rest = &out[..idx];
+    let mut headers = HashMap::new();
+    loop {
+        let Some((end, sep_len)) = find_blank_line(rest) else {
+            return Some((status, headers, rest.to_string()));
+        };
+        let block = &rest[..end];
+        let mut lines = block.lines();
+        let code = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok());
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        rest = &rest[end + sep_len..];
+        if code == Some(100) {
+            continue;
+        }
+        break;
+    }
+    Some((status, headers, rest.to_string()))
+}
+
+fn get(url: &str, headers: &[(&str, &str)]) -> Option<(u16, String)> {
+    let mut args = Vec::new();
     for (k, v) in headers {
         args.push("-H".to_string());
         args.push(format!("{}: {}", k, v));
@@ -85,7 +125,46 @@ fn parse_word_tags(
     (parsed.display, words)
 }
 
+fn strip_legacy_markers(body: &str) -> (String, bool) {
+    let mut out = String::new();
+    let mut background = false;
+    let mut rest = body;
+    while let Some(pos) = rest.find('{') {
+        let Some(end) = rest[pos..].find('}') else {
+            break;
+        };
+        let tag = &rest[pos + 1..pos + end];
+        if tag == "bg" || tag == "agent:bg" {
+            background = true;
+        } else if !tag.starts_with("agent:") {
+            out.push_str(&rest[..pos + 1]);
+            rest = &rest[pos + 1..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos + end + 1..];
+    }
+    out.push_str(rest);
+    let trimmed = out.trim_start();
+    let (prefix, after) = match trimmed.split_once(':') {
+        Some((p, r))
+            if p == "bg"
+                || p.strip_prefix('v').is_some_and(|d| {
+                    !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                }) =>
+        {
+            (Some(p), r.trim_start())
+        }
+        _ => (None, trimmed),
+    };
+    if prefix == Some("bg") {
+        background = true;
+    }
+    (after.to_string(), background)
+}
+
 fn parse_elrc(text: &str) -> Vec<LyricLine> {
+    let mut offset = 0.0;
     let mut out = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
@@ -96,35 +175,159 @@ fn parse_elrc(text: &str) -> Vec<LyricLine> {
             continue;
         };
         let tag = &line[1..close];
+        if tag.starts_with("offset:") {
+            offset = tag[7..].trim().parse::<f64>().unwrap_or(0.0) / 1000.0;
+            continue;
+        }
         let (start_tag, end_tag) = match tag.split_once('~') {
             Some((a, b)) => (a, Some(b)),
             None => (tag, None),
         };
-        let Some(t) = tag_time(start_tag) else {
+        let Some(raw_t) = tag_time(start_tag) else {
             continue;
         };
-        let end = end_tag.and_then(tag_time).filter(|e| *e > t);
-        let body = line[close + 1..].trim_start();
-        let (display, words) = parse_word_tags(body, Some(t), end);
-        if !display.is_empty() {
-            out.push(LyricLine { t, end, text: display, words });
+        let raw_end = end_tag.and_then(tag_time).filter(|e| *e > raw_t);
+        let (body, background) = strip_legacy_markers(&line[close + 1..]);
+        if background {
+            continue;
         }
+        let (display, mut words) = parse_word_tags(&body, Some(raw_t), raw_end);
+        if display.is_empty() {
+            continue;
+        }
+        let t = raw_t + offset;
+        let end = raw_end.map(|e| e + offset).filter(|e| *e > t);
+        for w in &mut words {
+            let raw_end_valid = w.end.is_finite() && w.end > w.t;
+            w.t += offset;
+            w.end = if raw_end_valid { w.end + offset } else { 0.0 };
+        }
+        out.push(LyricLine { t, end, text: display, words });
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
     finalize_lines(&mut out);
     out
 }
 
+fn lyprio_json_i64(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
+}
+
+fn parse_mlx_json(text: &str) -> Vec<LyricLine> {
+    let Ok(root) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    if root.get("version").and_then(lyprio_json_i64) != Some(2) {
+        return Vec::new();
+    }
+    let Some(raw_lines) = root.get("lines").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw_lines {
+        if line
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let start_ms = line.get("startMs").and_then(lyprio_json_i64);
+        let Some(t) = start_ms.map(|ms| ms as f64 / 1000.0) else {
+            continue;
+        };
+        let end = line
+            .get("endMs")
+            .and_then(lyprio_json_i64)
+            .map(|ms| ms as f64 / 1000.0)
+            .filter(|e| *e > t);
+        let mut words = Vec::new();
+        let mut raw_display = String::new();
+        if let Some(arr) = line.get("words").and_then(Value::as_array) {
+            for w in arr {
+                let Some(raw) = w.get("text").and_then(Value::as_str) else {
+                    continue;
+                };
+                let trailing_space = raw.ends_with(' ');
+                let clean = if trailing_space {
+                    &raw[..raw.len() - 1]
+                } else {
+                    raw
+                };
+                let word_text = clean.trim();
+                raw_display.push_str(raw);
+                if word_text.is_empty() {
+                    continue;
+                }
+                let wt = w
+                    .get("startMs")
+                    .and_then(lyprio_json_i64)
+                    .unwrap_or(start_ms.unwrap_or(0)) as f64
+                    / 1000.0;
+                let we = w.get("endMs").and_then(lyprio_json_i64).unwrap_or(0) as f64 / 1000.0;
+                words.push(LyricWord {
+                    t: wt,
+                    end: if we > wt { we } else { 0.0 },
+                    text: word_text.to_string(),
+                    trailing_space,
+                });
+            }
+        }
+        let mut display = line
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if display.is_empty() {
+            display = raw_display
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        if display.is_empty() {
+            continue;
+        }
+        out.push(LyricLine {
+            t,
+            end,
+            text: display,
+            words,
+        });
+    }
+    out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    finalize_lines(&mut out);
+    decode_mlx_entities(&mut out);
+    out
+}
+
+fn decode_mlx_entities(lines: &mut [LyricLine]) {
+    for line in lines {
+        line.text = decode_entities(&line.text);
+        for word in &mut line.words {
+            word.text = decode_entities(&word.text);
+        }
+    }
+}
+
 fn parse_mlx(text: &str) -> Vec<LyricLine> {
+    if text.trim_start().starts_with('{') {
+        return parse_mlx_json(text);
+    }
     let mut out = Vec::new();
     let mut in_lyrics = false;
     for raw in text.lines() {
         let line = raw.trim();
-        if line == "[lyrics]" {
+        if line.eq_ignore_ascii_case("[lyrics]") {
             in_lyrics = true;
             continue;
         }
-        if line == "[romanLyrics]" || line == "[translatedLyrics]" {
+        if line.eq_ignore_ascii_case("[romanLyrics]")
+            || line.eq_ignore_ascii_case("[translatedLyrics]")
+            || line.eq_ignore_ascii_case("[roman_lyrics]")
+            || line.eq_ignore_ascii_case("[translated_lyrics]")
+        {
             in_lyrics = false;
             continue;
         }
@@ -135,7 +338,7 @@ fn parse_mlx(text: &str) -> Vec<LyricLine> {
             continue;
         };
         let tag = &line[1..close];
-        if tag.starts_with("part") {
+        if tag.starts_with("part") || tag.starts_with("songpart") {
             continue;
         }
         let timing = tag.split('|').next().unwrap_or(tag);
@@ -147,17 +350,21 @@ fn parse_mlx(text: &str) -> Vec<LyricLine> {
             continue;
         };
         let end = end_tag.and_then(tag_time).filter(|e| *e > t);
-        let mut body = &line[close + 1..];
-        if let Some(pos) = body.find("[bg:") {
-            body = &body[..pos];
+        let (mut body, background) = strip_legacy_markers(&line[close + 1..]);
+        if background {
+            continue;
         }
-        let (display, words) = parse_word_tags(body, Some(t), end);
+        if let Some(pos) = body.find("[bg:") {
+            body.truncate(pos);
+        }
+        let (display, words) = parse_word_tags(&body, Some(t), end);
         if !display.is_empty() {
             out.push(LyricLine { t, end, text: display, words });
         }
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
     finalize_lines(&mut out);
+    decode_mlx_entities(&mut out);
     out
 }
 
@@ -221,86 +428,891 @@ fn sync_quality(kind: &str) -> i32 {
     }
 }
 
-fn fetch_lyrio(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> ProviderOutcome {
-    let base = opts.lyrio_url.trim().trim_end_matches('/');
-    if base.is_empty() {
+static LYPRIO_V2_UNSUPPORTED_UNTIL: Mutex<Option<u64>> = Mutex::new(None);
+
+const LYPRIO_V2_PATH: &str = "/v2/lyrics/search";
+const LYPRIO_V1_PATH: &str = "/v1/lyrics/search";
+const LYPRIO_MAX_TOTAL_WAIT_MS: u64 = 20_000;
+const LYPRIO_READY_POLL_INTERVAL_MS: i64 = 2_000;
+const LYPRIO_UNSUPPORTED_TTL_SECONDS: u64 = 600;
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn lyprio_request_body(
+    artist: &str,
+    title: &str,
+    duration: f64,
+    video_id: &str,
+    all_sources: bool,
+) -> String {
+    let mut body = format!(
+        "{{\"title\":\"{}\",\"artist\":\"{}\"",
+        json_escape(title),
+        json_escape(artist)
+    );
+    if duration > 0.0 {
+        body.push_str(&format!(",\"duration\":{}", duration as i64));
+    }
+    let video_id = video_id.trim();
+    if !video_id.is_empty() {
+        body.push_str(&format!(",\"videoId\":\"{}\"", json_escape(video_id)));
+    }
+    if all_sources {
+        body.push_str(",\"allSources\":true");
+    }
+    body.push('}');
+    body
+}
+
+fn lyprio_post(
+    base: &str,
+    path: &str,
+    key: &[u8],
+    body: &str,
+    client_romanization: bool,
+) -> Option<(u16, HashMap<String, String>, String)> {
+    let ts = now_epoch_secs().to_string();
+    let payload = format!("{}\n{}", ts, body);
+    let sig = hex_lower(&hmac_sha256(key, payload.as_bytes()));
+    let mut args = vec![
+        "-X".to_string(),
+        "POST".to_string(),
+        "-H".to_string(),
+        "Content-Type: application/json".to_string(),
+        "-H".to_string(),
+        format!("X-Lyprio-Timestamp: {}", ts),
+        "-H".to_string(),
+        format!("X-Lyprio-Signature: {}", sig),
+        "-H".to_string(),
+        "Accept: application/json".to_string(),
+        "--data-binary".to_string(),
+        body.to_string(),
+    ];
+    if client_romanization {
+        args.push("-H".to_string());
+        args.push("X-Lyprio-Romanization: client".to_string());
+    }
+    args.push(format!("{}{}", base, path));
+    curl_response(&args, 25000)
+}
+
+fn lyprio_v2_unsupported(now: u64) -> bool {
+    if let Ok(mut guard) = LYPRIO_V2_UNSUPPORTED_UNTIL.lock() {
+        if let Some(until) = *guard {
+            if now < until {
+                return true;
+            }
+            *guard = None;
+        }
+    }
+    false
+}
+
+fn lyprio_remember_v2_unsupported(now: u64) {
+    if let Ok(mut guard) = LYPRIO_V2_UNSUPPORTED_UNTIL.lock() {
+        *guard = Some(now.saturating_add(LYPRIO_UNSUPPORTED_TTL_SECONDS));
+    }
+}
+
+fn lyprio_clear_v2_unsupported() {
+    if let Ok(mut guard) = LYPRIO_V2_UNSUPPORTED_UNTIL.lock() {
+        *guard = None;
+    }
+}
+
+fn lyprio_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn lyprio_http_date_secs(value: &str) -> Option<i64> {
+    let parts: Vec<&str> = value.split(' ').collect();
+    if parts.len() != 6 || parts[5] != "GMT" {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let time: Vec<&str> = parts[4].split(':').collect();
+    if time.len() != 3 {
+        return None;
+    }
+    let hour: i64 = time[0].parse().ok()?;
+    let minute: i64 = time[1].parse().ok()?;
+    let second: i64 = time[2].parse().ok()?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day < 1
+        || day > days_in_month
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return None;
+    }
+    let days = lyprio_days_from_civil(year, month, day);
+    Some(days * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+fn lyprio_header_delay(value: Option<&str>, now_secs: u64) -> Result<Option<u64>, ()> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(seconds) = value.parse::<i64>() {
+        if seconds < 0 {
+            return Err(());
+        }
+        return (seconds as u64).checked_mul(1000).map(Some).ok_or(());
+    }
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    let Some(target) = lyprio_http_date_secs(value) else {
+        return Ok(None);
+    };
+    let wait_ms = target
+        .saturating_sub(now_secs as i64)
+        .max(0) as u64
+        * 1000;
+    Ok(Some(wait_ms))
+}
+
+fn lyprio_valid_base_url(base: &str) -> bool {
+    if base.len() < 8 || !base[..8].eq_ignore_ascii_case("https://") {
+        return false;
+    }
+    let rest = &base[8..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            return false;
+        };
+        let host = &after_open[..close];
+        let after = &after_open[close + 1..];
+        if after.is_empty() {
+            (host, None)
+        } else if let Some(port) = after.strip_prefix(':') {
+            (host, Some(port))
+        } else {
+            return false;
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(port) => {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().ok() == Some(443)
+        }
+    }
+}
+
+fn lyprio_retry_delay_ms(
+    retry_after_ms: Option<i64>,
+    retry_after_header: Option<&str>,
+    now_secs: u64,
+    jitter_ms: u64,
+) -> Option<u64> {
+    let header = lyprio_header_delay(retry_after_header, now_secs).ok()?;
+    let body = match retry_after_ms {
+        Some(ms) if ms >= 0 => Some(ms as u64),
+        Some(_) => return None,
+        None => None,
+    };
+    let base = match (header, body) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }?;
+    if !(1..=1000).contains(&jitter_ms) {
+        return None;
+    }
+    base.checked_add(jitter_ms)
+}
+
+fn lyprio_jitter_ms() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    1 + nanos % 1000
+}
+
+fn lyprio_artist_names(artist: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut word = String::new();
+    for c in artist.chars() {
+        if c.is_alphanumeric() {
+            word.push(c);
+        } else {
+            lyprio_flush_artist_word(&mut word, &mut cur, &mut out);
+            if matches!(c, ',' | '&' | '+' | '/' | ';') {
+                lyprio_flush_artist_name(&mut cur, &mut out);
+            }
+        }
+    }
+    lyprio_flush_artist_word(&mut word, &mut cur, &mut out);
+    lyprio_flush_artist_name(&mut cur, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn lyprio_flush_artist_name(cur: &mut String, out: &mut Vec<String>) {
+    let norm = normalize_name(cur);
+    let norm = norm.strip_prefix("the ").unwrap_or(&norm).trim().to_string();
+    if !norm.is_empty() {
+        out.push(norm);
+    }
+    cur.clear();
+}
+
+fn lyprio_flush_artist_word(word: &mut String, cur: &mut String, out: &mut Vec<String>) {
+    let w = word.to_lowercase();
+    word.clear();
+    if w.is_empty() {
+        return;
+    }
+    if matches!(
+        w.as_str(),
+        "x" | "and" | "feat" | "ft" | "featuring" | "with" | "vs"
+    ) {
+        lyprio_flush_artist_name(cur, out);
+    } else {
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(&w);
+    }
+}
+
+fn lyprio_artists_match(requested: &str, result: &str) -> bool {
+    let requested = lyprio_artist_names(requested);
+    let result = lyprio_artist_names(result);
+    if requested.is_empty() || result.is_empty() {
+        return true;
+    }
+    if requested
+        .iter()
+        .chain(result.iter())
+        .any(|name| name.chars().any(|c| c.is_alphabetic() && c as u32 > 0x24f))
+    {
+        return true;
+    }
+    for a in &requested {
+        for b in &result {
+            let max_len = a.chars().count().max(b.chars().count());
+            if max_len == 0 {
+                return true;
+            }
+            let similarity = 1.0 - (levenshtein(a, b) as f64 / max_len as f64);
+            if similarity >= 0.8 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn mlx_song_artist(text: &str) -> Option<String> {
+    if text.trim_start().starts_with('{') {
+        let root: Value = serde_json::from_str(text).ok()?;
+        return root
+            .get("song")?
+            .get("artist")?
+            .as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    let mut section = String::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].to_ascii_lowercase();
+            continue;
+        }
+        if section != "song" {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("artist") {
+                let v = v.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn lyprio_result_names_artist(artist: &str, format: &str, lyrics: &str) -> bool {
+    if !format.eq_ignore_ascii_case("mlx") {
+        return true;
+    }
+    let Some(result_artist) = mlx_song_artist(lyrics) else {
+        return true;
+    };
+    lyprio_artists_match(artist, &result_artist)
+}
+
+fn lyprio_is_mlx_format(text: &str) -> bool {
+    if text.len() > 8 * 1024 * 1024 {
+        return false;
+    }
+    let trimmed = text.trim_start();
+    let has_header = trimmed.starts_with('{')
+        || trimmed.starts_with("[meta]")
+        || text
+            .lines()
+            .any(|line| line.trim().eq_ignore_ascii_case("[lyrics]"));
+    has_header && !parse_mlx(text).is_empty()
+}
+
+fn lyprio_norm_text(text: &str) -> String {
+    text.trim()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn remove_lyprio_intro_header(
+    mut lines: Vec<LyricLine>,
+    title: &str,
+    artist: &str,
+) -> Vec<LyricLine> {
+    let normalized_title = lyprio_norm_text(title);
+    let normalized_artist = lyprio_norm_text(artist);
+    if normalized_title.is_empty() || normalized_artist.is_empty() {
+        return lines;
+    }
+    let Some(index) = lines.iter().position(|l| !l.text.trim().is_empty()) else {
+        return lines;
+    };
+    if !lines[index].words.is_empty() {
+        return lines;
+    }
+    let text = lyprio_norm_text(&lines[index].text);
+    let matches = [" - ", " – ", " — "].iter().any(|separator| {
+        text == format!("{}{}{}", normalized_title, separator, normalized_artist)
+            || text == format!("{}{}{}", normalized_artist, separator, normalized_title)
+    });
+    if !matches
+        || !lines
+            .iter()
+            .enumerate()
+            .skip(index + 1)
+            .any(|(_, line)| !line.text.trim().is_empty())
+    {
+        return lines;
+    }
+    lines.remove(index);
+    lines
+}
+
+fn lyprio_result_to_lines(
+    format: &str,
+    sync_type: &str,
+    lyrics: &str,
+    title: &str,
+    artist: &str,
+    duration: f64,
+) -> Option<(Vec<LyricLine>, bool)> {
+    let content = lyrics.trim();
+    if content.is_empty() {
+        return None;
+    }
+    let (lines, plain) = match format.to_ascii_lowercase().as_str() {
+        "mlx" => {
+            if !lyprio_is_mlx_format(content) {
+                return None;
+            }
+            (parse_mlx(content), false)
+        }
+        "ttml" => {
+            let lines = parse_ttml(content);
+            if lines.is_empty() {
+                return None;
+            }
+            (lines, false)
+        }
+        "lrc" => {
+            let lines = if sync_quality(sync_type) == 2 {
+                let enhanced = parse_elrc(content);
+                if enhanced.is_empty() {
+                    parse_lrc(content)
+                } else {
+                    enhanced
+                }
+            } else {
+                parse_lrc(content)
+            };
+            if lines.is_empty() {
+                return None;
+            }
+            (lines, false)
+        }
+        "plain" => {
+            let texts = content
+                .lines()
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>();
+            let lines = distribute_plain(texts, duration).unwrap_or_default();
+            if lines.is_empty() {
+                return None;
+            }
+            (lines, true)
+        }
+        _ => return None,
+    };
+    let lines = remove_lyprio_intro_header(lines, title, artist);
+    if lines.is_empty() {
+        return None;
+    }
+    Some((lines, plain))
+}
+
+struct LyprioSearchResult {
+    lines: Option<(Vec<LyricLine>, bool)>,
+    complete: bool,
+    contacted: bool,
+}
+
+enum LyprioV2Outcome {
+    Finished(LyprioSearchResult),
+    Unsupported,
+}
+
+fn lyprio_best_result(
+    results: &[(String, i32, Vec<LyricLine>, bool)],
+) -> Option<(Vec<LyricLine>, bool)> {
+    let mut best: Option<&(String, i32, Vec<LyricLine>, bool)> = None;
+    for result in results {
+        if best.is_none_or(|current| result.1 > current.1) {
+            best = Some(result);
+        }
+    }
+    best.map(|(_, _, lines, plain)| (lines.clone(), *plain))
+}
+
+fn lyprio_request_v2(
+    base: &str,
+    key: &[u8],
+    body: &str,
+    artist: &str,
+    title: &str,
+    duration: f64,
+) -> LyprioV2Outcome {
+    let mut response = match lyprio_post(base, LYPRIO_V2_PATH, key, body, false) {
+        Some(response) => response,
+        None => {
+            return LyprioV2Outcome::Finished(LyprioSearchResult {
+                lines: None,
+                complete: false,
+                contacted: false,
+            });
+        }
+    };
+    let mut results: Vec<(String, i32, Vec<LyricLine>, bool)> = Vec::new();
+    let mut total_wait_ms: u64 = 0;
+    let polling_started = Instant::now();
+    loop {
+        let (status, headers, response_body) = response;
+        let protocol = headers
+            .get("x-lyprio-protocol")
+            .map(|value| value.as_str());
+        if (status == 404 && protocol.is_none()) || status == 405 {
+            lyprio_remember_v2_unsupported(now_epoch_secs());
+            return LyprioV2Outcome::Unsupported;
+        }
+        if protocol != Some("2") {
+            return LyprioV2Outcome::Finished(LyprioSearchResult {
+                lines: None,
+                complete: false,
+                contacted: true,
+            });
+        }
+        lyprio_clear_v2_unsupported();
+        let Ok(payload) = serde_json::from_str::<Value>(&response_body) else {
+            return LyprioV2Outcome::Finished(LyprioSearchResult {
+                lines: None,
+                complete: false,
+                contacted: true,
+            });
+        };
+        let Some(response_status) = payload.get("status").and_then(Value::as_str) else {
+            return LyprioV2Outcome::Finished(LyprioSearchResult {
+                lines: None,
+                complete: false,
+                contacted: true,
+            });
+        };
+        let Some(complete) = payload.get("complete").and_then(Value::as_bool) else {
+            return LyprioV2Outcome::Finished(LyprioSearchResult {
+                lines: None,
+                complete: false,
+                contacted: true,
+            });
+        };
+        let retry_after_ms = payload.get("retryAfterMs").and_then(lyprio_json_i64);
+        let retry_after_header = headers.get("retry-after").map(|value| value.as_str());
+        match status {
+            200 => {
+                if response_status != "ready" {
+                    return LyprioV2Outcome::Finished(LyprioSearchResult {
+                        lines: None,
+                        complete: false,
+                        contacted: true,
+                    });
+                }
+                let Some(raw_results) = payload.get("results").and_then(Value::as_array) else {
+                    return LyprioV2Outcome::Finished(LyprioSearchResult {
+                        lines: None,
+                        complete: false,
+                        contacted: true,
+                    });
+                };
+                if raw_results.is_empty() {
+                    return LyprioV2Outcome::Finished(LyprioSearchResult {
+                        lines: None,
+                        complete: false,
+                        contacted: true,
+                    });
+                }
+                let mut seen: Vec<(&str, &str, &str, &str)> = Vec::new();
+                let mut matching: Vec<&Value> = Vec::new();
+                for result in raw_results {
+                    let subprovider = result
+                        .get("subprovider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let format = result.get("format").and_then(Value::as_str).unwrap_or("");
+                    let sync_type = result
+                        .get("syncType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let lyrics = result.get("lyrics").and_then(Value::as_str).unwrap_or("");
+                    if !lyprio_result_names_artist(artist, format, lyrics) {
+                        continue;
+                    }
+                    let key = (subprovider, format, sync_type, lyrics);
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    seen.push(key);
+                    matching.push(result);
+                }
+                let matching_count = matching.len();
+                let mut any_converted = false;
+                for result in matching {
+                    let subprovider = result
+                        .get("subprovider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let format = result.get("format").and_then(Value::as_str).unwrap_or("");
+                    let sync_type = result
+                        .get("syncType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let lyrics = result.get("lyrics").and_then(Value::as_str).unwrap_or("");
+                    let Some((lines, plain)) =
+                        lyprio_result_to_lines(format, sync_type, lyrics, title, artist, duration)
+                    else {
+                        continue;
+                    };
+                    any_converted = true;
+                    let quality = crate::lyrics::timing_kind(&lines) as i32;
+                    if let Some(existing) =
+                        results.iter_mut().find(|entry| entry.0 == subprovider)
+                    {
+                        if quality >= existing.1 {
+                            existing.1 = quality;
+                            existing.2 = lines;
+                            existing.3 = plain;
+                        }
+                    } else {
+                        results.push((subprovider.to_string(), quality, lines, plain));
+                    }
+                }
+                if matching_count > 0 && !any_converted {
+                    return LyprioV2Outcome::Finished(LyprioSearchResult {
+                        lines: None,
+                        complete: false,
+                        contacted: true,
+                    });
+                }
+                if complete {
+                    return LyprioV2Outcome::Finished(LyprioSearchResult {
+                        lines: lyprio_best_result(&results),
+                        complete: true,
+                        contacted: true,
+                    });
+                }
+            }
+            404 => {
+                let results_empty = payload
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .is_none_or(|items| items.is_empty());
+                if response_status != "not_found" || !complete || !results_empty {
+                    return LyprioV2Outcome::Finished(LyprioSearchResult {
+                        lines: None,
+                        complete: false,
+                        contacted: true,
+                    });
+                }
+                return LyprioV2Outcome::Finished(LyprioSearchResult {
+                    lines: lyprio_best_result(&results),
+                    complete: true,
+                    contacted: true,
+                });
+            }
+            202 | 429 | 503 => {
+                let pending = status == 202;
+                if status == 503 && complete {
+                    if response_status != "unavailable" {
+                        return LyprioV2Outcome::Finished(LyprioSearchResult {
+                            lines: None,
+                            complete: false,
+                            contacted: true,
+                        });
+                    }
+                    return LyprioV2Outcome::Finished(LyprioSearchResult {
+                        lines: lyprio_best_result(&results),
+                        complete: false,
+                        contacted: true,
+                    });
+                }
+                let valid = if pending {
+                    response_status == "pending" && !complete
+                } else {
+                    response_status == "unavailable" && !complete
+                };
+                if !valid {
+                    return LyprioV2Outcome::Finished(LyprioSearchResult {
+                        lines: None,
+                        complete: false,
+                        contacted: true,
+                    });
+                }
+            }
+            _ => {
+                return LyprioV2Outcome::Finished(LyprioSearchResult {
+                    lines: None,
+                    complete: false,
+                    contacted: true,
+                });
+            }
+        }
+        let elapsed_ms = polling_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let remaining = LYPRIO_MAX_TOTAL_WAIT_MS
+            .saturating_sub(total_wait_ms.max(elapsed_ms));
+        let retry_ms = retry_after_ms.or(if status == 200 {
+            Some(LYPRIO_READY_POLL_INTERVAL_MS)
+        } else {
+            None
+        });
+        let Some(wait_ms) = lyprio_retry_delay_ms(
+            retry_ms,
+            retry_after_header,
+            now_epoch_secs(),
+            lyprio_jitter_ms(),
+        ) else {
+            return LyprioV2Outcome::Finished(LyprioSearchResult {
+                lines: lyprio_best_result(&results),
+                complete: false,
+                contacted: true,
+            });
+        };
+        if wait_ms > remaining {
+            return LyprioV2Outcome::Finished(LyprioSearchResult {
+                lines: lyprio_best_result(&results),
+                complete: false,
+                contacted: true,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(wait_ms));
+        total_wait_ms = total_wait_ms.saturating_add(wait_ms);
+        match lyprio_post(base, LYPRIO_V2_PATH, key, body, false) {
+            Some(next) => response = next,
+            None => {
+                return LyprioV2Outcome::Finished(LyprioSearchResult {
+                    lines: lyprio_best_result(&results),
+                    complete: false,
+                    contacted: true,
+                });
+            }
+        }
+    }
+}
+
+fn lyprio_request_v1(
+    base: &str,
+    key: &[u8],
+    body: &str,
+    artist: &str,
+    title: &str,
+    duration: f64,
+    contacted: bool,
+) -> LyprioSearchResult {
+    let Some((status, _, response_body)) = lyprio_post(base, LYPRIO_V1_PATH, key, body, true)
+    else {
+        return LyprioSearchResult {
+            lines: None,
+            complete: false,
+            contacted,
+        };
+    };
+    if status == 404 {
+        return LyprioSearchResult {
+            lines: None,
+            complete: true,
+            contacted: true,
+        };
+    }
+    if status != 200 {
+        return LyprioSearchResult {
+            lines: None,
+            complete: false,
+            contacted: true,
+        };
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(&response_body) else {
+        return LyprioSearchResult {
+            lines: None,
+            complete: false,
+            contacted: true,
+        };
+    };
+    let Some(raw_results) = payload.get("results").and_then(Value::as_array) else {
+        return LyprioSearchResult {
+            lines: None,
+            complete: false,
+            contacted: true,
+        };
+    };
+    let mut converted: Vec<(Vec<LyricLine>, bool)> = raw_results
+        .iter()
+        .filter(|result| {
+            let format = result.get("format").and_then(Value::as_str).unwrap_or("");
+            let lyrics = result.get("lyrics").and_then(Value::as_str).unwrap_or("");
+            lyprio_result_names_artist(artist, format, lyrics)
+        })
+        .filter_map(|result| {
+            let format = result.get("format").and_then(Value::as_str).unwrap_or("");
+            let sync_type = result
+                .get("syncType")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let lyrics = result.get("lyrics").and_then(Value::as_str).unwrap_or("");
+            lyprio_result_to_lines(format, sync_type, lyrics, title, artist, duration)
+        })
+        .collect();
+    converted.sort_by(|a, b| {
+        crate::lyrics::timing_kind(&b.0).cmp(&crate::lyrics::timing_kind(&a.0))
+    });
+    LyprioSearchResult {
+        lines: converted.into_iter().next(),
+        complete: true,
+        contacted: true,
+    }
+}
+
+fn lyprio_request_search(
+    base: &str,
+    key: &[u8],
+    artist: &str,
+    title: &str,
+    duration: f64,
+    video_id: &str,
+    all_sources: bool,
+) -> LyprioSearchResult {
+    let body = lyprio_request_body(artist, title, duration, video_id, all_sources);
+    let mut contacted = false;
+    if !lyprio_v2_unsupported(now_epoch_secs()) {
+        match lyprio_request_v2(base, key, &body, artist, title, duration) {
+            LyprioV2Outcome::Finished(result) => return result,
+            LyprioV2Outcome::Unsupported => contacted = true,
+        }
+    }
+    lyprio_request_v1(
+        base, key, &body, artist, title, duration, contacted,
+    )
+}
+
+fn fetch_lyprio(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> ProviderOutcome {
+    let base = opts.lyprio_url.trim().trim_end_matches('/');
+    if !lyprio_valid_base_url(base) {
         return none(false);
     }
-    let Some(key) = base64_decode(opts.lyrio_key.trim()) else {
+    let Some(key) = base64_decode(opts.lyprio_key.trim()) else {
         return none(false);
     };
     if key.len() != 32 {
         return none(false);
     }
-    let body = format!(
-        "{{\"title\":\"{}\",\"artist\":\"{}\",\"album\":null,\"duration\":{},\"videoId\":null,\"allSources\":false}}",
-        json_escape(title),
-        json_escape(artist),
-        if duration > 0.0 { duration as i64 } else { 0 }
-    );
-    let mut best: Option<(i32, Vec<LyricLine>, bool)> = None;
-    let mut contacted = false;
-    for attempt in 0..3 {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let sig = hex_lower(&hmac_sha256(&key, format!("{}\n{}", ts, body).as_bytes()));
-        let ts_s = ts.to_string();
-        let res = post_json(
-            &format!("{}/v2/lyrics/search", base),
-            &body,
-            &[
-                ("X-Lyprio-Timestamp", ts_s.as_str()),
-                ("X-Lyprio-Signature", sig.as_str()),
-                ("Accept", "application/json"),
-            ],
-        );
-        let Some((status, text)) = res else {
-            continue;
-        };
-        contacted = true;
-        if status == 404 {
-            break;
-        }
-        if !(200..300).contains(&status) {
-            break;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&text) else {
-            break;
-        };
-        let Some(results) = v.get("results").and_then(|r| r.as_array()) else {
-            break;
-        };
-        for r in results {
-            let format = r.get("format").and_then(|f| f.as_str()).unwrap_or("");
-            let kind = r.get("syncType").and_then(|f| f.as_str()).unwrap_or("");
-            let Some(lyrics) = r.get("lyrics").and_then(|f| f.as_str()) else {
-                continue;
-            };
-            let (lines, plain) = parse_any(format, lyrics, duration);
-            if lines.is_empty() {
-                continue;
-            }
-            let q = sync_quality(kind);
-            if best.as_ref().is_none_or(|(bq, _, _)| q > *bq) {
-                best = Some((q, lines, plain));
-            }
-        }
-        let complete = v.get("complete").and_then(|c| c.as_bool()).unwrap_or(true);
-        if best.is_some() || complete {
-            break;
-        }
-        let retry = v.get("retryAfterMs").and_then(|c| c.as_u64()).unwrap_or(2000);
-        let wait = retry.clamp(250, 3000);
-        if attempt < 2 {
-            std::thread::sleep(std::time::Duration::from_millis(wait));
-        }
-    }
+    let video_id = opts.video_id.trim();
+    let first = lyprio_request_search(base, &key, artist, title, duration, video_id, false);
+    let mut contacted = first.contacted;
+    let result = if first.complete && first.lines.is_none() {
+        lyprio_request_search(base, &key, artist, title, duration, video_id, true)
+    } else {
+        first
+    };
+    contacted |= result.contacted;
     ProviderOutcome {
-        lines: best.as_ref().map(|(_, l, _)| l.clone()),
+        lines: result.lines.as_ref().map(|(lines, _)| lines.clone()),
         contacted,
-        plain: best.as_ref().is_some_and(|(_, _, p)| *p),
+        plain: result.lines.as_ref().is_some_and(|(_, plain)| *plain),
     }
 }
 
@@ -747,7 +1759,7 @@ fn find_jwt(s: &str) -> Option<String> {
 
 fn fetch_limusic(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> ProviderOutcome {
     let raw_id = opts.video_id.trim();
-    let candidates = if limusic_video_id(raw_id).is_some() {
+    let candidates = if provider_video_id(raw_id).is_some() {
         vec![raw_id.to_string()]
     } else if !artist.trim().is_empty() && !title.trim().is_empty() {
         ranked_video_ids(artist, title, duration)
@@ -784,7 +1796,7 @@ fn fetch_limusic(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> 
     none(contacted)
 }
 
-fn limusic_video_id(id: &str) -> Option<&str> {
+fn provider_video_id(id: &str) -> Option<&str> {
     if id.len() == 11
         && id
             .bytes()
@@ -794,6 +1806,152 @@ fn limusic_video_id(id: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+fn simpmusic_strip_credit(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            let rest = strip_lrc_timestamps(line.trim()).trim();
+            !rest.eq_ignore_ascii_case("Synced by Noob.exe")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn strip_lrc_timestamps(mut s: &str) -> &str {
+    loop {
+        if !s.starts_with('[') {
+            break;
+        }
+        let Some(end) = s.find(']') else {
+            break;
+        };
+        if !is_lrc_timestamp(&s[1..end]) {
+            break;
+        }
+        s = s[end + 1..].trim_start();
+    }
+    s
+}
+
+fn is_lrc_timestamp(tag: &str) -> bool {
+    let Some((min, rest)) = tag.split_once(':') else {
+        return false;
+    };
+    if min.is_empty()
+        || min.len() > 2
+        || !min.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Some((sec, frac)) = rest.split_once('.') else {
+        return false;
+    };
+    sec.len() == 2
+        && sec.bytes().all(|b| b.is_ascii_digit())
+        && (2..=3).contains(&frac.len())
+        && frac.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn simpmusic_duration_sec(v: &Value) -> i64 {
+    v.get("durationSeconds")
+        .and_then(|x| x.as_i64())
+        .or_else(|| {
+            v.get("durationSeconds")
+                .and_then(|x| x.as_f64())
+                .map(|f| f as i64)
+        })
+        .unwrap_or(0)
+}
+
+fn parse_simpmusic(body: &str, duration: f64) -> Option<Vec<LyricLine>> {
+    let root: Value = serde_json::from_str(body).ok()?;
+    if root.get("type").and_then(Value::as_str) != Some("success") {
+        return None;
+    }
+    let data = root.get("data")?.as_array()?;
+    if data.is_empty() {
+        return None;
+    }
+    let chosen = if duration > 0.0 {
+        let want = duration as i64;
+        let near: Vec<&Value> = data
+            .iter()
+            .filter(|t| (simpmusic_duration_sec(t) - want).abs() <= 10)
+            .collect();
+        let pool: Vec<&Value> = if near.is_empty() {
+            data.iter().collect()
+        } else {
+            near
+        };
+        pool.into_iter()
+            .min_by_key(|t| (simpmusic_duration_sec(t) - want).abs())?
+    } else {
+        data.first()?
+    };
+    let raw = chosen
+        .get("richSyncLyrics")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            chosen
+                .get("syncedLyrics")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })?;
+    let cleaned = simpmusic_strip_credit(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut lines = parse_lrc(&cleaned);
+    if lines.is_empty() {
+        return None;
+    }
+    for line in &mut lines {
+        line.text = decode_entities(&line.text);
+        for w in &mut line.words {
+            w.text = decode_entities(&w.text);
+        }
+    }
+    Some(lines)
+}
+
+fn fetch_simpmusic(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> ProviderOutcome {
+    let raw_id = opts.video_id.trim();
+    let candidates = if provider_video_id(raw_id).is_some() {
+        vec![raw_id.to_string()]
+    } else if !artist.trim().is_empty() && !title.trim().is_empty() {
+        ranked_video_ids(artist, title, duration)
+    } else {
+        return none(false);
+    };
+    let mut contacted = false;
+    for video_id in candidates {
+        let url = format!("https://api-lyrics.simpmusic.org/v1/{}", video_id);
+        let Some((status, body)) = get(
+            &url,
+            &[
+                ("User-Agent", "SimpMusicLyrics/1.0"),
+                ("Accept", "application/json"),
+            ],
+        ) else {
+            continue;
+        };
+        contacted = true;
+        if !(200..300).contains(&status) {
+            continue;
+        }
+        if let Some(lines) = parse_simpmusic(&body, duration) {
+            return ProviderOutcome {
+                lines: Some(lines),
+                contacted: true,
+                plain: false,
+            };
+        }
+    }
+    none(contacted)
 }
 
 struct LimusicWordRaw {
@@ -1229,10 +2387,11 @@ pub(crate) fn fetch_provider(
     opts: &FetchOpts,
 ) -> ProviderOutcome {
     match name {
-        "lyrio" => fetch_lyrio(artist, title, duration, opts),
+        "lyprio" | "lyrio" => fetch_lyprio(artist, title, duration, opts),
         "betterlyrics" => fetch_betterlyrics(artist, title, duration),
         "lrcred" => fetch_lrcred(artist, title, duration),
         "unison" => fetch_unison(artist, title, duration, &opts.video_id),
+        "simpmusic" => fetch_simpmusic(artist, title, duration, opts),
         "lrclib" => fetch_lrclib(artist, title, duration),
         "kugou" => fetch_kugou(artist, title, duration),
         "paxsenix" => fetch_paxsenix(artist, title, duration),
@@ -1243,7 +2402,11 @@ pub(crate) fn fetch_provider(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_elrc, parse_limusic, parse_mlx, parse_paxsenix, tag_time};
+    use super::{
+        lyprio_artists_match, lyprio_request_body, lyprio_result_names_artist,
+        lyprio_result_to_lines, lyprio_retry_delay_ms, lyprio_valid_base_url, mlx_song_artist,
+        parse_elrc, parse_limusic, parse_mlx, parse_paxsenix, parse_simpmusic, tag_time,
+    };
 
     #[test]
     fn time_tags_parse() {
@@ -1450,5 +2613,229 @@ mod tests {
         let out = super::fetch_provider("limusic", "", "", 0.0, &opts);
         assert!(out.lines.is_none());
         assert!(!out.contacted);
+    }
+
+    #[test]
+    fn simpmusic_parses_rich_sync_entities_and_strips_credit() {
+        let response = r#"{
+          "type":"success",
+          "data":[{
+            "videoId":"dQw4w9WgXcQ",
+            "durationSeconds":213,
+            "syncedLyrics":"[00:18.64] fallback",
+            "richSyncLyrics":"[offset:-0.196136956521738]\n[00:18.59] <00:18.59> We&#x27;re <00:18.81>   <00:18.86> no <00:18.95>   <00:19.01> strangers <00:19.73>   <00:19.82> to <00:19.98>   <00:20.09> love <00:20.51>\n[00:22.64] Synced by Noob.exe\n"
+          }]
+        }"#;
+        let lines = parse_simpmusic(response, 213.0).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "We're no strangers to love");
+        assert!((lines[0].t - 18.59).abs() < 1e-2);
+        assert_eq!(lines[0].words.len(), 5);
+        assert_eq!(lines[0].words[0].text, "We're");
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert_eq!(lines[0].words[1].text, "no");
+        assert_eq!(lines[0].words[2].text, "strangers");
+        assert_eq!(lines[0].words[4].text, "love");
+        assert!((lines[0].words[0].t - 18.59).abs() < 1e-2);
+        assert!((lines[0].words[0].end - 18.81).abs() < 1e-2);
+    }
+
+    #[test]
+    fn simpmusic_falls_back_to_synced_lyrics() {
+        let response = r#"{
+          "type":"success",
+          "data":[{
+            "videoId":"dQw4w9WgXcQ",
+            "durationSeconds":213,
+            "richSyncLyrics":"   ",
+            "syncedLyrics":"[00:10.00] Synced by Noob.exe\n[00:18.64] First &amp; line\n[00:22.64] Second line\n"
+          }]
+        }"#;
+        let lines = parse_simpmusic(response, 213.0).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "First & line");
+        assert!(lines[0].words.is_empty());
+        assert!((lines[0].t - 18.64).abs() < 1e-6);
+        assert_eq!(lines[1].text, "Second line");
+        assert!((lines[1].t - 22.64).abs() < 1e-6);
+    }
+
+    #[test]
+    fn simpmusic_selects_track_closest_to_duration() {
+        let response = r#"{
+          "type":"success",
+          "data":[
+            {"videoId":"aaaaaaaaaaa","durationSeconds":100,"richSyncLyrics":"[00:01.00] <00:01.00> wrong"},
+            {"videoId":"bbbbbbbbbbb","durationSeconds":213,"richSyncLyrics":"[00:01.00] <00:01.00> right"}
+          ]
+        }"#;
+        let lines = parse_simpmusic(response, 210.0).unwrap();
+        assert_eq!(lines[0].text, "right");
+        let lines = parse_simpmusic(response, 150.0).unwrap();
+        assert_eq!(lines[0].text, "wrong");
+        assert!(parse_simpmusic(r#"{"type":"error"}"#, 200.0).is_none());
+        assert!(parse_simpmusic(r#"{"type":"success","data":[]}"#, 200.0).is_none());
+        assert!(parse_simpmusic(
+            r#"{"type":"success","data":[{"videoId":"x","durationSeconds":200,"richSyncLyrics":"","syncedLyrics":""}]}"#,
+            200.0
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn simpmusic_provider_requires_video_id_or_searchable_track() {
+        let opts = super::FetchOpts::default();
+        let out = super::fetch_provider("simpmusic", "", "", 0.0, &opts);
+        assert!(out.lines.is_none());
+        assert!(!out.contacted);
+    }
+
+    #[test]
+    fn lyprio_request_body_matches_protocol_fields() {
+        assert_eq!(
+            lyprio_request_body("Artist", "Title", 213.4, "dQw4w9WgXcQ", false),
+            r#"{"title":"Title","artist":"Artist","duration":213,"videoId":"dQw4w9WgXcQ"}"#
+        );
+        assert_eq!(
+            lyprio_request_body("Artist", "Title", 0.0, "  ", true),
+            r#"{"title":"Title","artist":"Artist","allSources":true}"#
+        );
+    }
+
+    #[test]
+    fn lyprio_retry_delay_uses_larger_source_and_jitter() {
+        assert_eq!(
+            lyprio_retry_delay_ms(Some(1500), Some("2"), 1000, 100),
+            Some(2100)
+        );
+        assert_eq!(
+            lyprio_retry_delay_ms(None, Some("Thu, 01 Jan 1970 00:00:03 GMT"), 1, 50),
+            Some(2050)
+        );
+        assert_eq!(
+            lyprio_retry_delay_ms(Some(100), Some(""), 0, 10),
+            Some(110)
+        );
+        assert_eq!(
+            lyprio_retry_delay_ms(Some(100), Some("garbage"), 0, 10),
+            Some(110)
+        );
+        assert_eq!(lyprio_retry_delay_ms(Some(-1), None, 0, 10), None);
+        assert_eq!(lyprio_retry_delay_ms(None, Some("-1"), 0, 10), None);
+        assert_eq!(lyprio_retry_delay_ms(None, None, 0, 10), None);
+        assert_eq!(lyprio_retry_delay_ms(Some(100), None, 0, 0), None);
+    }
+
+    #[test]
+    fn lyprio_base_url_requires_https_default_port_and_no_credentials() {
+        assert!(lyprio_valid_base_url("https://lyrics.example.com"));
+        assert!(lyprio_valid_base_url("https://lyrics.example.com:443/base"));
+        assert!(lyprio_valid_base_url("HTTPS://lyrics.example.com"));
+        assert!(!lyprio_valid_base_url("http://lyrics.example.com"));
+        assert!(!lyprio_valid_base_url("https://lyrics.example.com:8443"));
+        assert!(!lyprio_valid_base_url("https://user:pass@lyrics.example.com"));
+        assert!(!lyprio_valid_base_url("https://"));
+        assert!(!lyprio_valid_base_url("https://:443"));
+        assert!(!lyprio_valid_base_url("https://lyrics.example.com:abc"));
+    }
+
+    #[test]
+    fn lyprio_mlx_json_parses_main_words_and_skips_background() {
+        let body = r#"{
+          "version": 2,
+          "song": {"title": "Title", "artist": "Artist"},
+          "lines": [
+            {"startMs": 1000, "endMs": 3000, "text": "Hello world", "words": [
+              {"text": "Hello ", "startMs": 1000, "endMs": 1500},
+              {"text": "world", "startMs": 1500, "endMs": 3000}
+            ]},
+            {"startMs": 3500, "endMs": 4000, "text": "Echo", "background": true, "words": [
+              {"text": "Echo", "startMs": 3500, "endMs": 4000}
+            ]},
+            {"startMs": 4000, "endMs": 5000, "text": "Next"}
+          ]
+        }"#;
+        let lines = parse_mlx(body);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "Hello world");
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert_eq!(lines[0].words[1].text, "world");
+        assert!((lines[0].words[1].t - 1.5).abs() < 1e-6);
+        assert_eq!(lines[1].text, "Next");
+        assert!(lines[1].words.is_empty());
+        assert_eq!(mlx_song_artist(body).as_deref(), Some("Artist"));
+        assert!(parse_mlx(r#"{"version":1,"lines":[{"startMs":0,"text":"x"}]}"#).is_empty());
+    }
+
+    #[test]
+    fn lyprio_formats_convert_and_remove_intro_header() {
+        let (lines, plain) = lyprio_result_to_lines(
+            "lrc",
+            "word",
+            "[00:01.00]<00:01.00>Hello <00:02.00>world\n",
+            "Title",
+            "Artist",
+            10.0,
+        )
+        .unwrap();
+        assert!(!plain);
+        assert_eq!(lines[0].text, "Hello world");
+        assert_eq!(lines[0].words.len(), 2);
+
+        let ttml = r#"<tt><body><div><p begin="00:00:10.000" end="00:00:12.000"><span begin="00:00:10.000">One</span> <span begin="00:00:11.000">two</span></p></div></body></tt>"#;
+        let (lines, _) = lyprio_result_to_lines("ttml", "word", ttml, "Title", "Artist", 12.0).unwrap();
+        assert_eq!(lines[0].text, "One two");
+        assert_eq!(lines[0].words.len(), 2);
+
+        let (lines, plain) = lyprio_result_to_lines(
+            "plain",
+            "none",
+            "First line\nSecond line\n",
+            "Title",
+            "Artist",
+            60.0,
+        )
+        .unwrap();
+        assert!(plain);
+        assert_eq!(lines.len(), 2);
+
+        let (lines, _) = lyprio_result_to_lines(
+            "lrc",
+            "line",
+            "[00:00.00]Title - Artist\n[00:05.00]First line\n[00:10.00]Second line\n",
+            "Title",
+            "Artist",
+            15.0,
+        )
+        .unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "First line");
+    }
+
+    #[test]
+    fn lyprio_enhanced_lrc_handles_offset_and_legacy_markers() {
+        let text = "[offset:500]\n[00:10.00]v1: <00:10.50>Hello <00:11.00>world\n[00:12.00]bg: echo\n[00:14.00]{agent:v2} Again\n";
+        let lines = parse_elrc(text);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "Hello world");
+        assert!((lines[0].t - 10.5).abs() < 1e-6);
+        assert_eq!(lines[0].words.len(), 2);
+        assert!((lines[0].words[0].t - 11.0).abs() < 1e-6);
+        assert!((lines[0].words[1].t - 11.5).abs() < 1e-6);
+        assert_eq!(lines[1].text, "Again");
+        assert!((lines[1].t - 14.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lyprio_filters_mlx_artist_mismatch() {
+        let matching = "[song]\nartist=Artist\n[lyrics]\n[00:01.00]hi\n";
+        let wrong = "[song]\nartist=Other Artist\n[lyrics]\n[00:01.00]hi\n";
+        assert!(lyprio_result_names_artist("Artist", "mlx", matching));
+        assert!(!lyprio_result_names_artist("Artist", "mlx", wrong));
+        assert!(lyprio_result_names_artist("Artist", "lrc", "[00:01.00]hi"));
+        assert!(lyprio_artists_match("The Beatles", "Beatles"));
+        assert!(!lyprio_artists_match("Coldplay", "Some Other"));
+        assert!(lyprio_artists_match("YOASOBI", "幾田りら"));
     }
 }

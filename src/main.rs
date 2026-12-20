@@ -928,12 +928,13 @@ fn main() {
                     lyric.set_follow(!lyric.following(), track.position);
                     force_draw = true;
                 } else if is_k(&key, 'p') {
-                    const ORDER: [&str; 9] = [
+                    const ORDER: [&str; 10] = [
                         "auto",
-                        "lyrio",
+                        "lyprio",
                         "betterlyrics",
                         "lrcred",
                         "unison",
+                        "simpmusic",
                         "lrclib",
                         "kugou",
                         "paxsenix",
@@ -1203,8 +1204,8 @@ fn main() {
                         local_folder: cfg.lyrics_folder.clone(),
                         provider: cfg.provider.clone(),
                         prefer_word_synced: cfg.prefer_word_synced,
-                        lyrio_url: cfg.lyrio_url.clone(),
-                        lyrio_key: cfg.lyrio_key.clone(),
+                        lyprio_url: cfg.lyprio_url.clone(),
+                        lyprio_key: cfg.lyprio_key.clone(),
                         video_id: crate::lyrics::video_id_from(&track.art_url)
                             .or_else(|| crate::lyrics::video_id_from(&track.url))
                             .unwrap_or_default(),

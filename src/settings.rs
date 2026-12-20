@@ -608,12 +608,13 @@ impl SettingsUi {
                 }
             }
             S_PROVIDER => {
-                const ORDER: [&str; 9] = [
+                const ORDER: [&str; 10] = [
                     "auto",
-                    "lyrio",
+                    "lyprio",
                     "betterlyrics",
                     "lrcred",
                     "unison",
+                    "simpmusic",
                     "lrclib",
                     "kugou",
                     "paxsenix",
@@ -1349,11 +1350,12 @@ mod tests {
         let mut changed = 0;
         cfg.provider = "auto".to_string();
         SettingsUi::adjust(&mut cfg, S_PROVIDER, 1, &mut changed);
-        assert_eq!(cfg.provider, "lyrio");
+        assert_eq!(cfg.provider, "lyprio");
         for want in [
             "betterlyrics",
             "lrcred",
             "unison",
+            "simpmusic",
             "lrclib",
             "kugou",
             "paxsenix",
