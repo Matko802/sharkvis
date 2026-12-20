@@ -122,20 +122,23 @@ live in the panel with `g`. (`text` still works in old configs as an
 alias for `lyrics`.)
 
 `lyrics` renders the current lyric line in big block letters at a
-fixed brightness — it is not audio-visualized. Each line runs its own
-gradient from `gradient_low` (left) to `gradient_high` (right).
+fixed brightness — it is not audio-visualized, so lyrics mode does not
+capture audio, run the DSP, or publish live audio levels. Each line runs
+its own gradient from `gradient_low` (left) to `gradient_high` (right).
 
 | Key | Notes |
 |-----|-------|
-| `chars` | Bar symbols, low to high (tools like jefetch mimic these with `chars=sharkvis`) |
+| `chars` | Glyph ramp, low to high, shared by every mode: bar symbols, wave and oscilloscope trace cells, big lyric fill, and loading indicators (tools like jefetch mimic these with `chars=sharkvis`) |
 | `text_align` | `"left"` or `"center"` |
 | `text_size` | `1`–`5` scales the letters, `0` means auto fit. An explicit size keeps its scale and crops to a window that follows the current line when taller than the screen |
 | `text_style` | `"big ahh"` block letters (default), `"normal"` plain small terminal text with a 50-line window around the current line and surrounding lines forced grey |
 
-In settings, the `charset` row cycles built-in presets
-(`blocks`, `half`, `shades`, `braille`, `ascii`) with ←/→. Press
-Enter to edit custom symbols in `$VISUAL`, then `$EDITOR`, falling
-back to `vi` when neither is set.
+In settings, the `charset` row appears under Layout in every mode and
+cycles built-in presets (`blocks`, `half`, `shades`, `braille`,
+`ascii`) with ←/→. Press Enter to edit custom symbols in `$VISUAL`,
+then `$EDITOR`, falling back to `vi` when neither is set. The Audio
+section only appears in modes that use it (`bars`, `wave`,
+`oscilloscope`).
 
 Anything outside the built-in Latin set renders through embedded GNU
 Unifont bitmaps (CJK, Hangul, kana, Cyrillic, Greek, …). Accented
@@ -181,7 +184,8 @@ Lyrics-mode keys: `s` manual search
 
 ## Live state file
 
-While running, sharkvis publishes color, levels and gradients ~20x
+While running in an audio mode (`bars`, `wave`, `oscilloscope`),
+sharkvis publishes color, levels and gradients ~20x
 per second to `$XDG_RUNTIME_DIR/sharkvis/state` (fallback
 `/tmp/sharkvis-$UID.state`) so tools like
 [jefetch](https://github.com/Matko802/jefetch) follow instantly:

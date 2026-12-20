@@ -725,15 +725,16 @@ impl SettingsUi {
             colors.push(S_GHI);
             colors.push(S_GLO);
         }
-        let mut layout = Vec::new();
+        let mut layout = vec![S_CHARSET];
         let mut audio = vec![S_RATE, S_CH];
         let mut lyrics = Vec::new();
         match cfg.mode.as_str() {
             "bars" => {
-                layout.extend_from_slice(&[S_BARS, S_BARW, S_SPACING, S_CHARSET]);
+                layout = vec![S_BARS, S_BARW, S_SPACING, S_CHARSET];
                 audio.extend_from_slice(&[S_SENS, S_AUTO, S_NOISE, S_LOW, S_HIGH]);
             }
             "lyrics" | "text" => {
+                audio.clear();
                 lyrics.extend_from_slice(&[S_TEXTSIZE, S_STYLE, S_ALIGN]);
                 for provider in &cfg.provider_order {
                     if let Some(id) = provider_id(provider) {
@@ -758,7 +759,9 @@ impl SettingsUi {
         if !layout.is_empty() {
             out.push(("Layout", layout));
         }
-        out.push(("Audio", audio));
+        if !audio.is_empty() {
+            out.push(("Audio", audio));
+        }
         if !lyrics.is_empty() {
             out.push(("Lyrics", lyrics));
         }
@@ -1285,19 +1288,23 @@ mod tests {
         assert!(!bars.contains(&S_TEXTSIZE));
         assert!(bars.contains(&S_GRAD) && bars.contains(&S_COLORS));
         let wave = rows_for("wave");
+        assert!(wave.contains(&S_CHARSET));
         assert!(!wave.contains(&S_BARS) && !wave.contains(&S_TEXTSIZE) && !wave.contains(&S_SENS));
         assert!(wave.contains(&S_MODE) && wave.contains(&S_FPS) && wave.contains(&S_RATE));
         assert!(wave.contains(&S_WAVESM) && !wave.contains(&S_ALIGN));
         let scope = rows_for("oscilloscope");
+        assert!(scope.contains(&S_CHARSET) && scope.contains(&S_RATE));
         assert!(!scope.contains(&S_BARS) && !scope.contains(&S_TEXTSIZE));
         let lyr = rows_for("lyrics");
+        assert!(lyr.contains(&S_CHARSET));
         assert!(lyr.contains(&S_TEXTSIZE) && lyr.contains(&S_OFFSET));
         for index in 0..crate::lyrics::ALL_PROVIDERS.len() {
             assert!(lyr.contains(&(S_PROVIDER_BASE + index)));
         }
-        assert!(lyr.contains(&S_ALIGN) && !lyr.contains(&S_CHARSET));
+        assert!(lyr.contains(&S_ALIGN));
         assert!(lyr.contains(&S_WORD));
-        assert!(!lyr.contains(&S_SENS) && !lyr.contains(&S_BARS) && !lyr.contains(&S_CHARSET));
+        assert!(!lyr.contains(&S_SENS) && !lyr.contains(&S_BARS));
+        assert!(!lyr.contains(&S_RATE) && !lyr.contains(&S_CH));
 
         assert_eq!(rows_for("text"), lyr);
         let unknown = rows_for("ai");
@@ -1309,6 +1316,22 @@ mod tests {
             s.sort_unstable();
             s.dedup();
             assert_eq!(v.len(), s.len(), "no dupes for {}", m);
+        }
+    }
+
+    #[test]
+    fn charset_in_every_mode_and_audio_hidden_for_lyrics() {
+        for mode in ["bars", "wave", "oscilloscope", "lyrics", "text"] {
+            let mut cfg = Config::default();
+            cfg.mode = mode.to_string();
+            let sections = SettingsUi::sections(&cfg);
+            let layout = sections
+                .iter()
+                .find(|(name, _)| *name == "Layout")
+                .expect("layout section");
+            assert!(layout.1.contains(&S_CHARSET), "{}", mode);
+            let has_audio = sections.iter().any(|(name, _)| *name == "Audio");
+            assert_eq!(has_audio, mode != "lyrics" && mode != "text", "{}", mode);
         }
     }
 

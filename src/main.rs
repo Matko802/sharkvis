@@ -515,10 +515,16 @@ fn apply_rgb_pair(
     true
 }
 
+fn mode_uses_audio(mode: &str) -> bool {
+    let mode = if mode.is_empty() { "bars" } else { mode };
+    Renderer::mode_parse(mode) != RenderMode::Lyrics
+}
+
 fn apply_settings(
     dsp: &mut [Dsp; 2],
     rnd: &mut Renderer,
     audio: &mut Audio,
+    audio_on: &mut bool,
     cfg: &mut Config,
     bars: &mut usize,
     heights: &mut [Vec<f64>; 2],
@@ -570,7 +576,8 @@ fn apply_settings(
     rnd.wave_fps = cfg.framerate;
     apply_colors(rnd, cfg, cover);
     let m = if cfg.mode.is_empty() { "bars" } else { cfg.mode.as_str() };
-    rnd.set_mode(Renderer::mode_parse(m));
+    let mode = Renderer::mode_parse(m);
+    rnd.set_mode(mode);
     rnd.set_glyphs(Some(&cfg.chars));
     rnd.set_wave(cfg.sample_rate);
     rnd.set_offset(x_off);
@@ -581,10 +588,18 @@ fn apply_settings(
         heights[1].fill(0.0);
     }
 
-    if audio_reinit {
+    if mode == RenderMode::Lyrics {
+        if *audio_on {
+            audio.stop();
+            dsp[0].flush();
+            dsp[1].flush();
+            *audio_on = false;
+        }
+    } else if !*audio_on || audio_reinit {
         audio.stop();
         *audio = Audio::new(dsp[0].render_frame_size());
         audio.start(&cfg.source, cfg.sample_rate, cfg.channels);
+        *audio_on = true;
     }
 }
 
@@ -792,7 +807,10 @@ fn main() {
     }
 
     let mut audio = Audio::new(dsp[0].render_frame_size());
-    audio.start(&cfg.source, cfg.sample_rate, cfg.channels);
+    let mut audio_on = mode_uses_audio(&cfg.mode);
+    if audio_on {
+        audio.start(&cfg.source, cfg.sample_rate, cfg.channels);
+    }
 
     set_handler(libc::SIGINT, on_signal);
     set_handler(libc::SIGTERM, on_signal);
@@ -948,8 +966,9 @@ fn main() {
                 in_settings = false;
                 let _ = execute!(std::io::stdout(), DisableMouseCapture);
                 apply_settings(
-                    &mut dsp, &mut rnd, &mut audio, &mut cfg, &mut bars, &mut heights, &mut last_h,
-                    rows, cols, chmask, (chmask & CH_AUDIO) != 0, 0, cover_colors,
+                    &mut dsp, &mut rnd, &mut audio, &mut audio_on, &mut cfg, &mut bars,
+                    &mut heights, &mut last_h, rows, cols, chmask, (chmask & CH_AUDIO) != 0, 0,
+                    cover_colors,
                 );
                 chmask = 0;
                 force_draw = true;
@@ -977,8 +996,8 @@ fn main() {
                 }
                 if chmask != 0 {
                     apply_settings(
-                        &mut dsp, &mut rnd, &mut audio, &mut cfg, &mut bars, &mut heights,
-                        &mut last_h, rows, cols, chmask, (chmask & CH_AUDIO) != 0,
+                        &mut dsp, &mut rnd, &mut audio, &mut audio_on, &mut cfg, &mut bars,
+                        &mut heights, &mut last_h, rows, cols, chmask, (chmask & CH_AUDIO) != 0,
                         panel_width_for(cols), cover_colors,
                     );
 
@@ -1097,142 +1116,147 @@ fn main() {
             }
         }
 
-        let (n, samples_l, samples_r) = audio.consume();
-        if n > 0 {
-            rnd.feed(samples_l, samples_r, n);
-        }
-
-        let disp_fps = cfg.framerate.max(1) as f64;
-        dsp[0].display_fps = disp_fps;
-        dsp[1].display_fps = disp_fps;
-        dsp[0].execute(samples_l, n, &mut heights[0]);
-        if cfg.channels > 1 {
-            dsp[1].execute(samples_r.or(samples_l), n, &mut heights[1]);
-        }
-        if audio.failed() {
-            if Instant::now() >= audio_retry_at {
-                eprintln!("\nsharkvis: audio input failed: {}; retrying", audio.error());
-                let mut na = Audio::new(dsp[0].render_frame_size());
-                na.start(&cfg.source, cfg.sample_rate, cfg.channels);
-                audio.stop();
-                audio = na;
-                for h in heights.iter_mut() {
-                    h.fill(0.0);
-                }
-                dsp[0].flush();
-                dsp[1].flush();
-                audio_retry_at = Instant::now() + Duration::from_millis(audio_backoff_ms);
-                if audio_backoff_ms < 5000 {
-                    audio_backoff_ms *= 2;
-                }
-            }
-        } else {
-            audio_backoff_ms = 500;
-        }
-
         let pcl = per_ch_left(bars, cfg.channels);
         let pcr = per_ch_right(bars, cfg.channels);
-        dsp[0].sens_scale = cfg.sensitivity / 100.0;
-        if cfg.channels > 1 {
-            dsp[1].sens_scale = cfg.sensitivity / 100.0;
-        }
-
-        {
-            let nbass = per_ch_left(bars, cfg.channels).max(2) / 4 + 1;
-            let mut sum = 0.0f64;
-            let mut cnt = 0usize;
-            let mut bsum = 0.0f64;
-            let mut bcnt = 0usize;
-            let mut lsum = 0.0f64;
-            let mut lcnt = 0usize;
-            for i in 0..pcl.min(heights[0].len()) {
-                sum += heights[0][i];
-                cnt += 1;
-                lsum += heights[0][i];
-                lcnt += 1;
-                if i < nbass {
-                    bsum += heights[0][i];
-                    bcnt += 1;
-                }
+        let need_audio = rnd.mode != RenderMode::Lyrics;
+        if need_audio {
+            let (n, samples_l, samples_r) = audio.consume();
+            if n > 0 {
+                rnd.feed(samples_l, samples_r, n);
             }
-            let mut rsum = 0.0f64;
-            let mut rcnt = 0usize;
+
+            let disp_fps = cfg.framerate.max(1) as f64;
+            dsp[0].display_fps = disp_fps;
+            dsp[1].display_fps = disp_fps;
+            dsp[0].execute(samples_l, n, &mut heights[0]);
             if cfg.channels > 1 {
-                let nbass_r = pcr.max(2) / 4 + 1;
-                for i in 0..pcr.min(heights[1].len()) {
-                    sum += heights[1][i];
+                dsp[1].execute(samples_r.or(samples_l), n, &mut heights[1]);
+            }
+            if audio.failed() {
+                if Instant::now() >= audio_retry_at {
+                    eprintln!("\nsharkvis: audio input failed: {}; retrying", audio.error());
+                    let mut na = Audio::new(dsp[0].render_frame_size());
+                    na.start(&cfg.source, cfg.sample_rate, cfg.channels);
+                    audio.stop();
+                    audio = na;
+                    for h in heights.iter_mut() {
+                        h.fill(0.0);
+                    }
+                    dsp[0].flush();
+                    dsp[1].flush();
+                    audio_retry_at = Instant::now() + Duration::from_millis(audio_backoff_ms);
+                    if audio_backoff_ms < 5000 {
+                        audio_backoff_ms *= 2;
+                    }
+                }
+            } else {
+                audio_backoff_ms = 500;
+            }
+
+            dsp[0].sens_scale = cfg.sensitivity / 100.0;
+            if cfg.channels > 1 {
+                dsp[1].sens_scale = cfg.sensitivity / 100.0;
+            }
+
+            {
+                let nbass = per_ch_left(bars, cfg.channels).max(2) / 4 + 1;
+                let mut sum = 0.0f64;
+                let mut cnt = 0usize;
+                let mut bsum = 0.0f64;
+                let mut bcnt = 0usize;
+                let mut lsum = 0.0f64;
+                let mut lcnt = 0usize;
+                for i in 0..pcl.min(heights[0].len()) {
+                    sum += heights[0][i];
                     cnt += 1;
-                    rsum += heights[1][i];
-                    rcnt += 1;
-                    if i < nbass_r {
-                        bsum += heights[1][i];
+                    lsum += heights[0][i];
+                    lcnt += 1;
+                    if i < nbass {
+                        bsum += heights[0][i];
                         bcnt += 1;
                     }
                 }
-            }
-            let energy = if cnt > 0 { sum / cnt as f64 } else { 0.0 };
-            let bass = if bcnt > 0 { bsum / bcnt as f64 } else { energy };
-            let left = if lcnt > 0 { lsum / lcnt as f64 } else { energy };
-            let right = if rcnt > 0 {
-                rsum / rcnt as f64
-            } else {
-                left
-            };
-            let mut energy = energy;
-            let mut bass = bass;
-            let mut left = left;
-            let mut right = right;
-            {
-                let mut raw = dsp[0].raw_peak();
+                let mut rsum = 0.0f64;
+                let mut rcnt = 0usize;
                 if cfg.channels > 1 {
-                    let r1 = dsp[1].raw_peak();
-                    if r1 > raw {
-                        raw = r1;
+                    let nbass_r = pcr.max(2) / 4 + 1;
+                    for i in 0..pcr.min(heights[1].len()) {
+                        sum += heights[1][i];
+                        cnt += 1;
+                        rsum += heights[1][i];
+                        rcnt += 1;
+                        if i < nbass_r {
+                            bsum += heights[1][i];
+                            bcnt += 1;
+                        }
                     }
                 }
-                if gate_open {
-                    if raw < 0.01 {
-                        gate_open = false;
+                let energy = if cnt > 0 { sum / cnt as f64 } else { 0.0 };
+                let bass = if bcnt > 0 { bsum / bcnt as f64 } else { energy };
+                let left = if lcnt > 0 { lsum / lcnt as f64 } else { energy };
+                let right = if rcnt > 0 {
+                    rsum / rcnt as f64
+                } else {
+                    left
+                };
+                let mut energy = energy;
+                let mut bass = bass;
+                let mut left = left;
+                let mut right = right;
+                {
+                    let mut raw = dsp[0].raw_peak();
+                    if cfg.channels > 1 {
+                        let r1 = dsp[1].raw_peak();
+                        if r1 > raw {
+                            raw = r1;
+                        }
                     }
-                } else if raw > 0.02 {
-                    gate_open = true;
+                    if gate_open {
+                        if raw < 0.01 {
+                            gate_open = false;
+                        }
+                    } else if raw > 0.02 {
+                        gate_open = true;
+                    }
+                    if !gate_open {
+                        energy = 0.0;
+                        bass = 0.0;
+                        left = 0.0;
+                        right = 0.0;
+                    }
                 }
-                if !gate_open {
-                    energy = 0.0;
-                    bass = 0.0;
-                    left = 0.0;
-                    right = 0.0;
-                }
-            }
 
-            let ends = match rnd.grad_idx.clone() {
-                Some((lo, hi)) => crate::state::LiveEnds::Idx(lo, hi),
-                _ => {
-                    let lo_u = rnd.grad_lo;
-                    let hi_u = rnd.grad_hi;
-                    crate::state::LiveEnds::Rgb(
-                        (
-                            ((lo_u >> 16) & 0xff) as u8,
-                            ((lo_u >> 8) & 0xff) as u8,
-                            (lo_u & 0xff) as u8,
-                        ),
-                        (
-                            ((hi_u >> 16) & 0xff) as u8,
-                            ((hi_u >> 8) & 0xff) as u8,
-                            (hi_u & 0xff) as u8,
-                        ),
-                    )
-                }
-            };
-            live.update(
-                energy,
-                bass,
-                left,
-                right,
-                &ends,
-                dsp[0].sens,
-                rnd.grad_amt,
-            );
+                let ends = match rnd.grad_idx.clone() {
+                    Some((lo, hi)) => crate::state::LiveEnds::Idx(lo, hi),
+                    _ => {
+                        let lo_u = rnd.grad_lo;
+                        let hi_u = rnd.grad_hi;
+                        crate::state::LiveEnds::Rgb(
+                            (
+                                ((lo_u >> 16) & 0xff) as u8,
+                                ((lo_u >> 8) & 0xff) as u8,
+                                (lo_u & 0xff) as u8,
+                            ),
+                            (
+                                ((hi_u >> 16) & 0xff) as u8,
+                                ((hi_u >> 8) & 0xff) as u8,
+                                (hi_u & 0xff) as u8,
+                            ),
+                        )
+                    }
+                };
+                live.update(
+                    energy,
+                    bass,
+                    left,
+                    right,
+                    &ends,
+                    dsp[0].sens,
+                    rnd.grad_amt,
+                );
+            }
+        } else {
+            gate_open = false;
         }
 
         if last_color_check.elapsed() >= Duration::from_millis(1000) {
@@ -1400,7 +1424,7 @@ fn main() {
                     }
                 }
             } else if rnd.mode == RenderMode::Lyrics {
-                need_draw = n > 0 || rnd.lyrics_scrolling();
+                need_draw = rnd.lyrics_scrolling();
                 if !need_draw
                     && rnd.loading
                     && last_static_draw.elapsed() >= Duration::from_millis(120)
