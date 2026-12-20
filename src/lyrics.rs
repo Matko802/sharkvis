@@ -2210,6 +2210,7 @@ pub struct LyricWorker {
     offset_ms: i64,
     follow: bool,
     frozen: Option<f64>,
+    word_sync: bool,
 }
 
 impl LyricWorker {
@@ -2231,6 +2232,7 @@ impl LyricWorker {
             offset_ms: 0,
             follow: true,
             frozen: None,
+            word_sync: false,
         }
     }
 
@@ -2347,6 +2349,7 @@ impl LyricWorker {
     }
 
     fn update_meta(&mut self, track: &Track, opts: &FetchOpts) {
+        self.word_sync = opts.prefer_word_synced;
         if self.rx.is_some() {
             let mut done: Option<(String, Vec<LyricLine>)> = None;
             let mut disconnected = false;
@@ -2590,7 +2593,7 @@ impl LyricWorker {
         if !current {
             return LyricRow::plain(&line.text, false);
         }
-        if line.words.is_empty() {
+        if !self.word_sync || line.words.is_empty() {
             return LyricRow {
                 text: line.text.clone(),
                 current: true,
@@ -2880,6 +2883,7 @@ mod worker_tests {
             offset_ms: 0,
             follow: true,
             frozen: None,
+            word_sync: true,
         }
     }
 
@@ -3011,6 +3015,34 @@ mod worker_tests {
         let rows = w.display_rows(&track_at(10.2), false);
         assert_eq!(rows[0].lit, 0);
         assert_eq!(rows[0].hot_start, usize::MAX);
+    }
+
+    #[test]
+    fn disabled_word_sync_uses_static_highlight() {
+        let mut w = worker_with(vec![LyricLine {
+            t: 10.0,
+            end: None,
+            text: "one two three".to_string(),
+            words: vec![
+                super::LyricWord { t: 10.5, end: 11.0, text: "one".to_string(), trailing_space: true },
+                super::LyricWord { t: 11.0, end: 12.0, text: "two".to_string(), trailing_space: true },
+                super::LyricWord { t: 12.0, end: 13.0, text: "three".to_string(), trailing_space: false },
+            ],
+        }]);
+        w.word_sync = false;
+        w.update_pos(11.2);
+        let rows = w.display_rows(&track_at(11.2), false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].lit, "one two three".chars().count());
+        assert_eq!(rows[0].hot_start, usize::MAX);
+        assert_eq!(rows[0].hot_end, usize::MAX);
+        assert!(
+            rows[0]
+                .cells
+                .iter()
+                .all(|c| *c == crate::lyric_anim::AnimCell::default()),
+            "word sync disabled must not carry expressive animation"
+        );
     }
 
     #[test]
