@@ -794,10 +794,12 @@ impl SettingsUi {
         out
     }
 
+    #[cfg(test)]
     fn sections(cfg: &Config) -> Vec<(&'static str, Vec<usize>)> {
         Self::sections_with(cfg, false)
     }
 
+    #[cfg(test)]
     pub fn visible_rows(cfg: &Config) -> Vec<usize> {
         Self::visible_rows_with(cfg, false)
     }
