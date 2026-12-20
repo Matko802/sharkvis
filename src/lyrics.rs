@@ -1321,7 +1321,7 @@ fn parse_cached_provider(text: &str) -> String {
 }
 
 const CACHE_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
-const CACHE_REVISION: &str = "v2";
+const CACHE_REVISION: &str = "v3";
 
 fn prune_lyrics_cache(dir: &std::path::Path, max_bytes: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1830,29 +1830,6 @@ pub(crate) fn usable_lines(lines: &[LyricLine], duration: f64) -> bool {
     lines.iter().any(|l| !l.text.trim().is_empty()) && quality_bonus(lines, duration) > -10000
 }
 
-fn better_candidate(
-    prefer_word: bool,
-    cand_idx: usize,
-    cand_timing: u8,
-    best: Option<(usize, u8)>,
-) -> bool {
-    let Some((best_idx, best_timing)) = best else {
-        return true;
-    };
-    if prefer_word && cand_timing != best_timing {
-        return cand_timing > best_timing;
-    }
-    let cand_synced = cand_timing > 0;
-    let best_synced = best_timing > 0;
-    if cand_synced != best_synced {
-        return cand_synced;
-    }
-    if cand_idx != best_idx {
-        return cand_idx < best_idx;
-    }
-    cand_timing > best_timing
-}
-
 fn quality_bonus(lines: &[LyricLine], duration: f64) -> i64 {
     if lines.is_empty() {
         return -10000;
@@ -1891,29 +1868,6 @@ fn quality_bonus(lines: &[LyricLine], duration: f64) -> i64 {
     s
 }
 
-fn consider_candidate(
-    prefer_word: bool,
-    idx: usize,
-    lines: Vec<LyricLine>,
-    plain: bool,
-    duration: f64,
-    best: &mut Option<(usize, Vec<LyricLine>, u8)>,
-) {
-    if !usable_lines(&lines, duration) {
-        return;
-    }
-    let timing = if plain { 0 } else { timing_kind(&lines) };
-    let take = match best.as_ref() {
-        None => true,
-        Some((best_idx, _, best_timing)) => {
-            better_candidate(prefer_word, idx, timing, Some((*best_idx, *best_timing)))
-        }
-    };
-    if take {
-        *best = Some((idx, lines, timing));
-    }
-}
-
 type FetchJob = Box<dyn FnOnce() -> crate::providers::ProviderOutcome + Send>;
 
 fn spawn_fetch_jobs(
@@ -1937,7 +1891,6 @@ fn lines_outcome(
     crate::providers::ProviderOutcome {
         lines: lines.filter(|l| !l.is_empty()),
         contacted,
-        plain: false,
     }
 }
 
@@ -2018,8 +1971,6 @@ fn fetch_auto(
     prog: &mut Progress,
 ) -> (Vec<LyricLine>, bool, String) {
     let mut contacted = false;
-    let preferred = if opts.prefer_word_synced { 2 } else { 1 };
-    let mut best: Option<(usize, Vec<LyricLine>, u8)> = None;
     let jobs: Vec<(&'static str, FetchJob)> = provider_names(&opts.provider_order)
         .into_iter()
         .map(|name| {
@@ -2047,7 +1998,6 @@ fn fetch_auto(
         return (Vec::new(), false, String::new());
     }
     let rx = spawn_fetch_jobs(jobs);
-    let mut completed = vec![false; count];
     let mut pending: Vec<Option<crate::providers::ProviderOutcome>> =
         (0..count).map(|_| None).collect();
     let mut connected = true;
@@ -2063,33 +2013,17 @@ fn fetch_auto(
             next += 1;
             continue;
         };
-        completed[next] = true;
         prog.stage(stage_label(labels[next]));
         prog.next();
         contacted |= out.contacted;
         if let Some(lines) = out.lines {
-            consider_candidate(
-                opts.prefer_word_synced,
-                next,
-                lines,
-                out.plain,
-                duration,
-                &mut best,
-            );
-        }
-        let ready = best.as_ref().is_some_and(|(best_idx, _, timing)| {
-            *timing >= preferred && completed[..*best_idx].iter().all(|done| *done)
-        });
-        if ready {
-            let (best_idx, lines, _) = best.take().unwrap();
-            return (lines, true, labels[best_idx].to_string());
+            if usable_lines(&lines, duration) {
+                return (lines, true, labels[next].to_string());
+            }
         }
         next += 1;
     }
-    match best {
-        Some((idx, lines, _)) => (lines, true, labels[idx].to_string()),
-        None => (Vec::new(), contacted, String::new()),
-    }
+    (Vec::new(), contacted, String::new())
 }
 
 fn valid_video_id(id: &str) -> Option<String> {

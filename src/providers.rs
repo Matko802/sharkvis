@@ -15,14 +15,12 @@ use crate::mpris::cmd_out;
 pub(crate) struct ProviderOutcome {
     pub lines: Option<Vec<LyricLine>>,
     pub contacted: bool,
-    pub plain: bool,
 }
 
 fn none(contacted: bool) -> ProviderOutcome {
     ProviderOutcome {
         lines: None,
         contacted,
-        plain: false,
     }
 }
 
@@ -1324,7 +1322,6 @@ fn fetch_lyprio(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> P
     ProviderOutcome {
         lines: result.lines.as_ref().map(|(lines, _)| lines.clone()),
         contacted,
-        plain: result.lines.as_ref().is_some_and(|(_, plain)| *plain),
     }
 }
 
@@ -1353,7 +1350,6 @@ fn fetch_betterlyrics(artist: &str, title: &str, duration: f64) -> ProviderOutco
     ProviderOutcome {
         lines: if lines.is_empty() { None } else { Some(lines) },
         contacted: true,
-        plain: false,
     }
 }
 
@@ -1433,15 +1429,14 @@ fn lrcred_lookup(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
         return none(true);
     }
     let lines = parse_ttml(&ttml);
-    let (lines, plain) = if lines.is_empty() {
-        parse_timed_or_plain(&ttml, duration)
+    let lines = if lines.is_empty() {
+        parse_timed_or_plain(&ttml, duration).0
     } else {
-        (lines, false)
+        lines
     };
     ProviderOutcome {
         lines: if lines.is_empty() { None } else { Some(lines) },
         contacted: true,
-        plain,
     }
 }
 
@@ -1471,11 +1466,10 @@ fn fetch_unison(artist: &str, title: &str, duration: f64, video_id: &str) -> Pro
             "https://unison.boidu.dev/lyrics?v={}",
             url_encode(video_id.trim())
         );
-        if let Some((lines, plain)) = unison_request(&url, duration) {
+        if let Some((lines, _)) = unison_request(&url, duration) {
             return ProviderOutcome {
                 lines: Some(lines),
                 contacted: true,
-                plain,
             };
         }
     }
@@ -1490,10 +1484,9 @@ fn fetch_unison(artist: &str, title: &str, duration: f64, video_id: &str) -> Pro
         url.push_str(&format!("&duration={}", duration as i64));
     }
     match unison_request(&url, duration) {
-        Some((lines, plain)) => ProviderOutcome {
+        Some((lines, _)) => ProviderOutcome {
             lines: Some(lines),
             contacted: true,
-            plain,
         },
         None => none(true),
     }
@@ -1592,7 +1585,6 @@ fn lrclib_lookup(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
         return ProviderOutcome {
             lines: if lines.is_empty() { None } else { Some(lines) },
             contacted: true,
-            plain: false,
         };
     }
     if let Some(plain) = hit
@@ -1610,7 +1602,6 @@ fn lrclib_lookup(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
         return ProviderOutcome {
             lines: if lines.is_empty() { None } else { Some(lines) },
             contacted: true,
-            plain: true,
         };
     }
     none(true)
@@ -1713,7 +1704,6 @@ fn fetch_kugou(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
     ProviderOutcome {
         lines: if lines.is_empty() { None } else { Some(lines) },
         contacted: true,
-        plain: false,
     }
 }
 
@@ -1801,7 +1791,6 @@ fn fetch_limusic(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> 
             return ProviderOutcome {
                 lines: Some(lines),
                 contacted: true,
-                plain: false,
             };
         }
     }
@@ -1959,7 +1948,6 @@ fn fetch_simpmusic(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -
             return ProviderOutcome {
                 lines: Some(lines),
                 contacted: true,
-                plain: false,
             };
         }
     }
@@ -2243,7 +2231,7 @@ fn fetch_paxsenix(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
         }
     }
     cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut best: Option<(Vec<LyricLine>, bool)> = None;
+    let mut best: Option<Vec<LyricLine>> = None;
     let contacted = true;
     for (id, _) in cands.iter().take(5) {
         let url = format!("https://lyrics.paxsenix.org/apple-music/lyrics?id={}", url_encode(id));
@@ -2253,16 +2241,15 @@ fn fetch_paxsenix(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
         if !(200..300).contains(&status) {
             continue;
         }
-        let (lines, plain) = parse_paxsenix(&body, duration);
+        let (lines, _) = parse_paxsenix(&body, duration);
         if !lines.is_empty() {
-            best = Some((lines, plain));
+            best = Some(lines);
             break;
         }
     }
     ProviderOutcome {
-        lines: best.as_ref().map(|(l, _)| l.clone()),
+        lines: best,
         contacted,
-        plain: best.as_ref().is_some_and(|(_, p)| *p),
     }
 }
 
@@ -2411,7 +2398,6 @@ pub(crate) fn fetch_provider(
         "musixmatch" => ProviderOutcome {
             lines: crate::musixmatch::fetch_musixmatch(artist, title, duration),
             contacted: true,
-            plain: false,
         },
         _ => none(false),
     }

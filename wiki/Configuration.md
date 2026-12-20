@@ -183,11 +183,13 @@ letters without per-letter glow, lift, or bounce. Empty placeholder and
 
 Local `.lrc` files under `folder` win first (fuzzy matched on artist
 plus title). Then configured providers are tried in the `provider_order`
-from settings, including YouTube subtitles/lyrics via `yt-dlp` (from the
-player URL when available, else a duration-guarded search), alongside
+from settings and the first usable result wins, including YouTube
+subtitles/lyrics via `yt-dlp` (from the player URL when available, else
+a duration-guarded search), alongside
 [lrclib.net](https://lrclib.net),
 [Musixmatch](https://www.musixmatch.com), and the rest of the Metrolist
-provider set.
+provider set. Word sync controls word-level animation when the selected
+provider supplies word timings and does not override provider order.
 
 Lyrics mode shows the winning provider in the bottom-right corner.
 The label and the provider rows in the settings panel use each provider's
