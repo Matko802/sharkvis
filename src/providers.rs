@@ -366,6 +366,396 @@ fn parse_mlx(text: &str) -> Vec<LyricLine> {
     out
 }
 
+fn yaml_hex(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, digits: usize) -> Option<u32> {
+    let mut value = 0u32;
+    for _ in 0..digits {
+        let digit = chars.next()?.to_digit(16)?;
+        value = (value << 4) | digit;
+    }
+    Some(value)
+}
+
+fn yaml_scalar(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    break;
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                break;
+            }
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            let Some(e) = chars.next() else {
+                break;
+            };
+            match e {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                '0' => out.push('\0'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                'x' => {
+                    if let Some(ch) = yaml_hex(&mut chars, 2).and_then(char::from_u32) {
+                        out.push(ch);
+                    }
+                }
+                'u' => {
+                    if let Some(ch) = yaml_hex(&mut chars, 4).and_then(char::from_u32) {
+                        out.push(ch);
+                    }
+                }
+                'U' => {
+                    if let Some(ch) = yaml_hex(&mut chars, 8).and_then(char::from_u32) {
+                        out.push(ch);
+                    }
+                }
+                _ => {
+                    out.push('\\');
+                    out.push(e);
+                }
+            }
+        }
+        return out;
+    }
+    let mut end = s.len();
+    let mut prev_space = true;
+    for (i, c) in s.char_indices() {
+        if c == '#' && prev_space {
+            end = i;
+            break;
+        }
+        prev_space = c.is_whitespace();
+    }
+    s[..end].trim().to_string()
+}
+
+fn yaml_i64(raw: &str) -> Option<i64> {
+    yaml_scalar(raw).trim().parse().ok()
+}
+
+fn yaml_bool(raw: &str) -> Option<bool> {
+    match yaml_scalar(raw).trim().to_ascii_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn yaml_entry(s: &str) -> Option<(&str, &str)> {
+    let (key, value) = s.split_once(':')?;
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    Some((key, value))
+}
+
+fn yaml_list_item(s: &str) -> Option<&str> {
+    let rest = s.strip_prefix('-')?;
+    if rest.is_empty() {
+        return Some("");
+    }
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    Some(rest.trim_start())
+}
+
+fn yaml_indent(s: &str) -> usize {
+    s.bytes().take_while(|b| *b == b' ').count()
+}
+
+#[derive(Default)]
+struct LyricsFileWord {
+    text: Option<String>,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+}
+
+#[derive(Default)]
+struct LyricsFileLine {
+    text: Option<String>,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    words: Vec<LyricsFileWord>,
+}
+
+fn apply_lyricsfile_word(word: &mut LyricsFileWord, key: &str, value: &str) {
+    match key {
+        "text" => word.text = Some(yaml_scalar(value)),
+        "start_ms" => word.start_ms = yaml_i64(value),
+        "end_ms" => word.end_ms = yaml_i64(value),
+        _ => {}
+    }
+}
+
+fn apply_lyricsfile_line(line: &mut LyricsFileLine, key: &str, value: &str) {
+    match key {
+        "text" => line.text = Some(yaml_scalar(value)),
+        "start_ms" => line.start_ms = yaml_i64(value),
+        "end_ms" => line.end_ms = yaml_i64(value),
+        _ => {}
+    }
+}
+
+fn flush_lyricsfile_word(
+    word: &mut Option<LyricsFileWord>,
+    line: &mut Option<LyricsFileLine>,
+) {
+    if let Some(word) = word.take() {
+        if let Some(line) = line.as_mut() {
+            line.words.push(word);
+        }
+    }
+}
+
+fn flush_lyricsfile_line(
+    line: &mut Option<LyricsFileLine>,
+    lines: &mut Vec<LyricsFileLine>,
+) {
+    if let Some(line) = line.take() {
+        lines.push(line);
+    }
+}
+
+fn parse_lyricsfile(text: &str) -> Vec<LyricLine> {
+    enum Section {
+        None,
+        Metadata,
+        Lines,
+        Other,
+    }
+
+    let mut section = Section::None;
+    let mut raw_lines = Vec::new();
+    let mut cur_line: Option<LyricsFileLine> = None;
+    let mut cur_word: Option<LyricsFileWord> = None;
+    let mut in_words = false;
+    let mut words_key_indent = 0usize;
+    let mut version: Option<String> = None;
+    let mut offset_ms = 0i64;
+    let mut instrumental = false;
+    let mut block_indent: Option<usize> = None;
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        let indent = yaml_indent(raw);
+        if let Some(base) = block_indent {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if indent > base {
+                continue;
+            }
+            block_indent = None;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if indent == 0 && (trimmed == "---" || trimmed == "...") {
+            continue;
+        }
+        if indent == 0 && yaml_list_item(trimmed).is_none() {
+            flush_lyricsfile_word(&mut cur_word, &mut cur_line);
+            flush_lyricsfile_line(&mut cur_line, &mut raw_lines);
+            in_words = false;
+            let Some((key, value)) = yaml_entry(trimmed) else {
+                section = Section::Other;
+                continue;
+            };
+            match key {
+                "version" => {
+                    version = Some(yaml_scalar(value));
+                    section = Section::Other;
+                }
+                "metadata" => {
+                    section = Section::Metadata;
+                }
+                "lines" => {
+                    let value = value.trim();
+                    if value.is_empty() || value.starts_with('#') {
+                        section = Section::Lines;
+                    } else {
+                        section = Section::Other;
+                    }
+                }
+                _ => {
+                    section = Section::Other;
+                    let value = value.trim();
+                    if value.starts_with('|') || value.starts_with('>') {
+                        block_indent = Some(indent);
+                    }
+                }
+            }
+            continue;
+        }
+        match section {
+            Section::Metadata => {
+                if let Some((key, value)) = yaml_entry(trimmed) {
+                    match key {
+                        "offset_ms" => offset_ms = yaml_i64(value).unwrap_or(0),
+                        "instrumental" => instrumental = yaml_bool(value).unwrap_or(false),
+                        _ => {}
+                    }
+                }
+            }
+            Section::Lines => {
+                if let Some(item) = yaml_list_item(trimmed) {
+                    if in_words && indent >= words_key_indent {
+                        flush_lyricsfile_word(&mut cur_word, &mut cur_line);
+                        let mut word = LyricsFileWord::default();
+                        if let Some((key, value)) = yaml_entry(item) {
+                            apply_lyricsfile_word(&mut word, key, value);
+                        }
+                        cur_word = Some(word);
+                    } else {
+                        flush_lyricsfile_word(&mut cur_word, &mut cur_line);
+                        flush_lyricsfile_line(&mut cur_line, &mut raw_lines);
+                        in_words = false;
+                        let mut line = LyricsFileLine::default();
+                        if let Some((key, value)) = yaml_entry(item) {
+                            if key == "words" {
+                                let value = value.trim();
+                                if !value.starts_with("[]") {
+                                    in_words = true;
+                                    words_key_indent = indent + 2;
+                                }
+                            } else {
+                                apply_lyricsfile_line(&mut line, key, value);
+                            }
+                        }
+                        cur_line = Some(line);
+                    }
+                } else if let Some((key, value)) = yaml_entry(trimmed) {
+                    if in_words && cur_word.is_some() && indent > words_key_indent {
+                        if let Some(word) = cur_word.as_mut() {
+                            apply_lyricsfile_word(word, key, value);
+                        }
+                    } else if key == "words" {
+                        flush_lyricsfile_word(&mut cur_word, &mut cur_line);
+                        let value = value.trim();
+                        if !value.starts_with("[]") {
+                            in_words = true;
+                            words_key_indent = indent;
+                        } else {
+                            in_words = false;
+                        }
+                    } else {
+                        if in_words {
+                            flush_lyricsfile_word(&mut cur_word, &mut cur_line);
+                            in_words = false;
+                        }
+                        if let Some(line) = cur_line.as_mut() {
+                            apply_lyricsfile_line(line, key, value);
+                        }
+                    }
+                }
+            }
+            Section::None | Section::Other => {}
+        }
+    }
+    flush_lyricsfile_word(&mut cur_word, &mut cur_line);
+    flush_lyricsfile_line(&mut cur_line, &mut raw_lines);
+
+    if version.as_deref().is_some_and(|v| v.trim() != "1.0") || instrumental {
+        return Vec::new();
+    }
+
+    let offset = offset_ms as f64 / 1000.0;
+    let mut out = Vec::new();
+    for line in raw_lines {
+        let Some(start_ms) = line.start_ms.filter(|ms| *ms >= 0) else {
+            continue;
+        };
+        let t = start_ms as f64 / 1000.0 + offset;
+        let end = line
+            .end_ms
+            .filter(|ms| *ms >= start_ms)
+            .map(|ms| ms as f64 / 1000.0 + offset)
+            .filter(|end| *end > t);
+        let mut words = Vec::new();
+        for word in line.words {
+            let Some(raw_text) = word.text else {
+                continue;
+            };
+            let word_start_ms = match word.start_ms {
+                Some(ms) if ms >= 0 => ms,
+                Some(_) => continue,
+                None => start_ms,
+            };
+            let trailing_space = raw_text.ends_with(' ');
+            let word_text = raw_text.trim();
+            if word_text.is_empty() {
+                continue;
+            }
+            let wt = word_start_ms as f64 / 1000.0 + offset;
+            let we = word
+                .end_ms
+                .filter(|ms| *ms >= word_start_ms)
+                .map(|ms| ms as f64 / 1000.0 + offset)
+                .unwrap_or(0.0);
+            words.push(LyricWord {
+                t: wt,
+                end: if we > wt { we } else { 0.0 },
+                text: word_text.to_string(),
+                trailing_space,
+            });
+        }
+        let mut display = line
+            .text
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if display.is_empty() {
+            let mut joined = String::new();
+            for word in &words {
+                joined.push_str(&word.text);
+                if word.trailing_space {
+                    joined.push(' ');
+                }
+            }
+            display = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+        if display.is_empty() {
+            continue;
+        }
+        out.push(LyricLine {
+            t,
+            end,
+            text: display,
+            words,
+        });
+    }
+    out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    finalize_lines(&mut out);
+    out
+}
+
 fn parse_timed_or_plain(text: &str, duration: f64) -> (Vec<LyricLine>, bool) {
     let lrc = parse_lrc(text);
     if lrc.iter().any(|l| l.t > 0.0) {
@@ -1518,7 +1908,16 @@ fn lrclib_lookup(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
     if duration > 0.0 {
         url.push_str(&format!("&duration={}", duration as i64));
     }
-    let Some((status, body)) = get(&url, &[("Accept", "application/json")]) else {
+    let Some((status, body)) = get(
+        &url,
+        &[
+            ("Accept", "application/json"),
+            (
+                "User-Agent",
+                "sharkvis/3.0.1 (+https://github.com/Matko802/sharkvis)",
+            ),
+        ],
+    ) else {
         return none(false);
     };
     if !(200..300).contains(&status) {
@@ -1566,6 +1965,12 @@ fn lrclib_lookup(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
         {
             score += 5.0;
         }
+        if r.get("hasWordSync")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+        {
+            score += 3.0;
+        }
         if duration > 0.0 && d > 0.0 {
             score -= (d - duration).abs();
         }
@@ -1576,6 +1981,18 @@ fn lrclib_lookup(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
     let Some((hit, _)) = best else {
         return none(true);
     };
+    let file_lines = hit
+        .get("lyricsfile")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(parse_lyricsfile)
+        .unwrap_or_default();
+    if file_lines.iter().any(|line| !line.words.is_empty()) {
+        return ProviderOutcome {
+            lines: Some(file_lines),
+            contacted: true,
+        };
+    }
     if let Some(synced) = hit
         .get("syncedLyrics")
         .and_then(|x| x.as_str())
@@ -1584,6 +2001,12 @@ fn lrclib_lookup(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
         let lines = parse_lrc(synced);
         return ProviderOutcome {
             lines: if lines.is_empty() { None } else { Some(lines) },
+            contacted: true,
+        };
+    }
+    if !file_lines.is_empty() {
+        return ProviderOutcome {
+            lines: Some(file_lines),
             contacted: true,
         };
     }
@@ -2408,8 +2831,8 @@ mod tests {
     use super::{
         lyprio_artists_match, lyprio_endpoint, lyprio_request_body, lyprio_result_names_artist,
         lyprio_result_to_lines, lyprio_retry_delay_ms, lyprio_valid_base_url, mlx_song_artist,
-        parse_elrc, parse_limusic, parse_mlx, parse_paxsenix, parse_simpmusic, tag_time, FetchOpts,
-        DEFAULT_LYPRIO_KEY, DEFAULT_LYPRIO_URL,
+        parse_elrc, parse_limusic, parse_lyricsfile, parse_mlx, parse_paxsenix, parse_simpmusic,
+        tag_time, FetchOpts, DEFAULT_LYPRIO_KEY, DEFAULT_LYPRIO_URL,
     };
 
     #[test]
@@ -2461,6 +2884,107 @@ mod tests {
         assert!((lines[0].words[0].end - 1.5).abs() < 1e-6);
         assert!((lines[0].words[1].t - 1.5).abs() < 1e-6);
         assert!((lines[0].words[1].end - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lrclib_lyricsfile_parses_word_timing() {
+        let text = r#"version: '1.0'
+metadata:
+  title: I Bet My Life
+  artist: Imagine Dragons
+  duration_ms: 192784
+  offset_ms: 0
+  instrumental: false
+lines:
+- text: I know I let you down, didn't I?
+  start_ms: 13760
+  end_ms: 18060
+  words:
+  - text: 'I '
+    start_ms: 13760
+  - text: 'know '
+    start_ms: 14100
+  - text: 'didn''t '
+    start_ms: 15540
+  - text: I?
+    start_ms: 15860
+- text: Well, I'm just a slave unto the night
+  start_ms: 22580
+  end_ms: 26500
+  words:
+  - text: 'Well, '
+    start_ms: 22580
+  - text: 'I''m '
+    start_ms: 22798
+  - text: night
+    start_ms: 24540
+plain: |
+  - text: Fake
+    start_ms: 1
+"#;
+        let lines = parse_lyricsfile(text);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "I know I let you down, didn't I?");
+        assert!((lines[0].t - 13.76).abs() < 1e-6);
+        assert!((lines[0].end.unwrap() - 18.06).abs() < 1e-6);
+        assert_eq!(lines[0].words.len(), 4);
+        assert_eq!(lines[0].words[0].text, "I");
+        assert_eq!(lines[0].words[0].trailing_space, true);
+        assert_eq!(lines[0].words[2].text, "didn't");
+        assert!((lines[0].words[2].t - 15.54).abs() < 1e-6);
+        assert!((lines[0].words[1].end - 15.54).abs() < 1e-6);
+        assert!((lines[0].words[3].end - 18.06).abs() < 1e-6);
+        assert_eq!(lines[1].text, "Well, I'm just a slave unto the night");
+        assert_eq!(lines[1].words.len(), 3);
+        assert_eq!(lines[1].words[1].text, "I'm");
+        assert_eq!(lines[1].words[1].trailing_space, true);
+        assert!((lines[1].words[2].end - 26.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lrclib_lyricsfile_handles_indented_yaml_quotes_and_offset() {
+        let text = r#"version: "1.0"
+metadata:
+  offset_ms: 500
+  instrumental: false
+lines:
+  - text: "Say \"hi\" now"
+    start_ms: 1000
+    end_ms: 2500
+    words:
+      - text: "Say "
+        start_ms: 1000
+        end_ms: 1500
+      - text: "\"hi\" "
+        start_ms: 1500
+        end_ms: 2000
+      - text: "now"
+        start_ms: 2000
+        end_ms: 2500
+plain: |
+  lines:
+  - text: fake
+    start_ms: 1
+"#;
+        let lines = parse_lyricsfile(text);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Say \"hi\" now");
+        assert!((lines[0].t - 1.5).abs() < 1e-6);
+        assert_eq!(lines[0].end, Some(3.0));
+        assert_eq!(lines[0].words.len(), 3);
+        assert_eq!(lines[0].words[1].text, "\"hi\"");
+        assert_eq!(lines[0].words[1].trailing_space, true);
+        assert!((lines[0].words[0].end - 2.0).abs() < 1e-6);
+        assert!((lines[0].words[2].end - 3.0).abs() < 1e-6);
+        assert!(parse_lyricsfile(
+            "version: '2.0'\nlines:\n- text: x\n  start_ms: 1000\n"
+        )
+        .is_empty());
+        let line_only = parse_lyricsfile(
+            "version: '1.0'\nlines:\n- text: Only line\n  start_ms: 1000\n",
+        );
+        assert_eq!(line_only.len(), 1);
+        assert!(line_only[0].words.is_empty());
     }
 
     #[test]

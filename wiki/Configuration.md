@@ -190,6 +190,8 @@ a duration-guarded search), alongside
 [Musixmatch](https://www.musixmatch.com), and the rest of the Metrolist
 provider set. Word sync controls word-level animation when the selected
 provider supplies word timings and does not override provider order.
+LRCLIB's Lyricsfile YAML word timings are used when available, falling
+back to line-synced LRC and then plain lyrics.
 
 Lyrics mode shows the winning provider in the bottom-right corner.
 The label and the provider rows in the settings panel use each provider's
