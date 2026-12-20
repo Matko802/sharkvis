@@ -48,6 +48,7 @@ use crate::term::term_cell_aspect;
 
 const VIS_EPS: f64 = 0.001;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const JEFETCH_FALLBACK_SPECS: (&str, &str) = ("34", "36");
 
 static G_SIG: AtomicBool = AtomicBool::new(false);
 
@@ -367,7 +368,7 @@ fn parse_logo_specs_text(text: &str) -> Option<(String, String)> {
     }
 }
 
-fn logo_specs() -> Option<(String, String)> {
+fn published_logo_specs() -> Option<(String, String)> {
     if let Ok(p) = std::env::var("SHARKVIS_LOGO_COLORS") {
         if !p.trim().is_empty() {
             if let Ok(text) = std::fs::read_to_string(&p) {
@@ -397,6 +398,15 @@ fn logo_specs() -> Option<(String, String)> {
         }
     }
     None
+}
+
+fn logo_specs() -> (String, String) {
+    published_logo_specs().unwrap_or_else(|| {
+        (
+            JEFETCH_FALLBACK_SPECS.0.to_string(),
+            JEFETCH_FALLBACK_SPECS.1.to_string(),
+        )
+    })
 }
 
 fn apply_spec_pair(rnd: &mut Renderer, lo_spec: &str, hi_spec: &str, synth: bool) -> bool {
@@ -458,21 +468,26 @@ fn apply_colors(
         rnd.grad_idx.clone(),
     );
     rnd.color_256 = cfg.color_256;
-    rnd.grad_amt = if crate::config::colors_mode(&cfg.colors) == 1 {
+    let mode = crate::config::colors_mode(&cfg.colors);
+    let mut jefetch_amt = mode == 1;
+    let mut done = false;
+    if mode == 2 {
+        if let Some((lo, hi)) = cover {
+            done = apply_rgb_pair(rnd, lo, hi);
+        } else {
+            let (lo, hi) = logo_specs();
+            done = apply_spec_pair(rnd, &lo, &hi, true);
+            jefetch_amt = done;
+        }
+    } else if mode == 1 {
+        let (lo, hi) = logo_specs();
+        done = apply_spec_pair(rnd, &lo, &hi, true);
+    }
+    rnd.grad_amt = if jefetch_amt {
         2
     } else {
         cfg.gradient_amt
     };
-    let mut done = false;
-    if crate::config::colors_mode(&cfg.colors) == 2 {
-        if let Some((lo, hi)) = cover {
-            done = apply_rgb_pair(rnd, lo, hi);
-        }
-    } else if crate::config::colors_mode(&cfg.colors) == 1 {
-        if let Some((lo, hi)) = logo_specs() {
-            done = apply_spec_pair(rnd, &lo, &hi, true);
-        }
-    }
     if !done {
         apply_spec_pair(rnd, &cfg.gradient_low, &cfg.gradient_high, false);
     }
@@ -1236,7 +1251,8 @@ fn main() {
                     }
                 }
             }
-            if colors_mode(&cfg.colors) == 1 {
+            let mode = colors_mode(&cfg.colors);
+            if mode == 1 || (mode == 2 && cover_colors.is_none()) {
                 let before = (rnd.grad_lo, rnd.grad_hi, rnd.grad_idx.clone());
                 apply_colors(&mut rnd, &cfg, cover_colors);
                 let after = (rnd.grad_lo, rnd.grad_hi, rnd.grad_idx.clone());
@@ -1279,12 +1295,13 @@ fn main() {
             }
         }
         if need_cover {
-            let key = if track.present {
+            let playing = track.present && track.playing;
+            let key = if playing {
                 track.key()
             } else {
                 String::new()
             };
-            let art = if track.present {
+            let art = if playing {
                 track.art_url.as_str()
             } else {
                 ""
@@ -1561,7 +1578,7 @@ mod tests {
             std::env::set_var("SHARKVIS_LOGO_COLORS", &path);
         }
         assert_eq!(
-            logo_specs(),
+            published_logo_specs(),
             Some(("#ff00ff".to_string(), "#88ff00".to_string()))
         );
         let mut cfg = Config::default();
@@ -1588,6 +1605,14 @@ mod tests {
             (0x000000, 0xffffff),
             "custom returns to the configured ends"
         );
+        cfg.colors = "mpris".to_string();
+        apply_colors(&mut rnd, &cfg, None);
+        assert_eq!(
+            (rnd.grad_lo, rnd.grad_hi),
+            (0xff00ff, 0x88ff00),
+            "paused mpris follows the published jefetch pair"
+        );
+        assert_eq!(rnd.grad_amt, 2, "fallback matches jefetch two-color blend");
         cfg.colors = "jefetch".to_string();
         apply_colors(&mut rnd, &cfg, None);
         assert_eq!(
@@ -1599,7 +1624,26 @@ mod tests {
         unsafe {
             std::env::set_var("SHARKVIS_LOGO_COLORS", "/nonexistent-sharkvis-logo-colors");
         }
-        assert_eq!(logo_specs(), None);
+        assert_eq!(published_logo_specs(), None);
+        assert_eq!(
+            logo_specs(),
+            ("34".to_string(), "36".to_string()),
+            "built-in jefetch colors need no running jefetch"
+        );
+        cfg.colors = "mpris".to_string();
+        apply_colors(&mut rnd, &cfg, None);
+        assert_eq!(
+            rnd.grad_idx,
+            Some(("34".to_string(), "36".to_string())),
+            "paused mpris falls back to the built-in jefetch pair"
+        );
+        cfg.colors = "jefetch".to_string();
+        apply_colors(&mut rnd, &cfg, None);
+        assert_eq!(
+            rnd.grad_idx,
+            Some(("34".to_string(), "36".to_string())),
+            "jefetch mode falls back to the built-in pair"
+        );
         unsafe {
             std::env::remove_var("SHARKVIS_LOGO_COLORS");
         }

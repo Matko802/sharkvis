@@ -84,13 +84,14 @@ panel save automatically when you close it.
 - `jefetch`: follow the pair
   [jefetch](https://github.com/Matko802/jefetch) publishes to
   `$XDG_RUNTIME_DIR/sharkvis/logo_colors` — the first and last colors of
-  its own logo, not whatever scheme it is currently following — falling
-  back to the configured gradient while the file is absent. This mode
-  always renders just those two colors with no blend, and the settings
-  panel hides the `gradient` row while it is selected. Switching to
-  `custom` or `mpris` and back returns to the same jefetch pair. While
-  this mode is active jefetch leaves its own logo in its normal theme
-  colors, so only the sharkvis visualizer picks up the pair.
+  its own logo, not whatever scheme it is currently following. When the
+  file is absent, sharkvis uses the same pair built in (`34` / `36`), so
+  jefetch does not need to be running. This mode always renders just
+  those two colors with no blend, and the settings panel hides the
+  `gradient` row while it is selected. Switching to `custom` or `mpris`
+  and back returns to the same jefetch pair. While this mode is active
+  jefetch leaves its own logo in its normal theme colors, so only the
+  sharkvis visualizer picks up the pair.
 - `mpris`: gradient ends derived from the playing track's album cover
   (the active MPRIS player's `mpris:artUrl`, fetched to
   `~/.cache/sharkvis/covers/`). When `shark-colors` (sharkshell's
@@ -100,10 +101,12 @@ panel save automatically when you close it.
   covers get a neutral gray ramp. Without it, sharkvis falls back to
   built-in hue extraction, with the darkest and lightest cover shades as
   a black & white ramp for colorless covers. Unreadable art is retried
-  instead of being remembered as missing. Without a usable cover —
-  nothing playing, no art URL, or an image that yields no colors — it
-  falls back to the configured gradient. Switching to a track without art
-  drops back to the fallback colors, not the previous cover's.
+  instead of being remembered as missing. Whenever playback is paused or
+  stopped, or there is no usable cover (no art URL, or an image that
+  yields no colors), it uses the jefetch colors — the published pair or
+  the built-in pair when jefetch is not running — with no blend.
+  Switching to a track without art, or pausing, drops back to those
+  fallback colors instead of the previous cover's.
 
 Gradient ends may also be palette indexes like `38;5;196`. Pairs of
 indexes ramp across the 256-color palette between the two ends (per

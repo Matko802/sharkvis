@@ -13,6 +13,7 @@ const MPRIS_PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
 #[derive(Clone, Default)]
 pub struct Track {
     pub present: bool,
+    pub playing: bool,
     pub player: String,
     pub artist: String,
     pub title: String,
@@ -258,6 +259,7 @@ fn value_i64(v: &Value<'_>) -> Option<i64> {
 
 fn fill_meta(t: &mut Track, player: &str) {
     t.player = player.to_string();
+    t.playing = player_status(player).as_deref() == Some("playing");
     let Some(meta) = get_prop::<HashMap<String, OwnedValue>>(player, "Metadata") else {
         return;
     };
@@ -381,6 +383,7 @@ impl TrackWorker {
                         let keep = selected.as_deref() == Some(track.player.as_str());
                         if !keep {
                             track.present = false;
+                            track.playing = false;
                             track.player.clear();
                             track.art_url.clear();
                             let _ = res_tx.send(track.clone());

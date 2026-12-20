@@ -2857,6 +2857,7 @@ mod worker_tests {
     fn track_at(pos: f64) -> Track {
         Track {
             present: true,
+            playing: true,
             player: String::new(),
             artist: "a".to_string(),
             title: "b".to_string(),
@@ -3530,6 +3531,7 @@ mod port_tests {
         ];
         let mut track = Track {
             present: true,
+            playing: true,
             player: String::new(),
             artist: "a".to_string(),
             title: "b".to_string(),
@@ -3562,6 +3564,7 @@ mod port_tests {
         w.update_pos(15.0);
         let track = Track {
             present: true,
+            playing: true,
             player: String::new(),
             artist: "a".to_string(),
             title: "b".to_string(),
@@ -3587,6 +3590,7 @@ mod port_tests {
         w.search_override("Coldplay".to_string(), "Yellow".to_string());
         let track = Track {
             present: true,
+            playing: true,
             player: String::new(),
             artist: "other".to_string(),
             title: "song".to_string(),
