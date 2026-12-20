@@ -20,6 +20,37 @@ pub const PALETTE: &[(&str, &str)] = &[
 
 pub const DEFAULT_CHARS: &[u8] = "\u{2581}\u{2582}\u{2583}\u{2584}\u{2585}\u{2586}\u{2587}\u{2588}".as_bytes();
 
+pub const CHARSET_PRESETS: &[(&str, &str)] = &[
+    ("blocks", "▁▂▃▄▅▆▇█"),
+    ("half", "▂▄▆█"),
+    ("shades", "░▒▓█"),
+    ("braille", "⣀⣄⣤⣦⣶⣷⣿"),
+    ("ascii", " .:-=+*#"),
+];
+
+pub fn charset_preset_index(chars: &[u8]) -> Option<usize> {
+    CHARSET_PRESETS
+        .iter()
+        .position(|(_, preset)| preset.as_bytes() == chars)
+}
+
+pub fn charset_preset_name(chars: &[u8]) -> Option<&'static str> {
+    charset_preset_index(chars).map(|index| CHARSET_PRESETS[index].0)
+}
+
+pub fn cycle_charset_preset(chars: &[u8], dir: i64) -> Vec<u8> {
+    let count = CHARSET_PRESETS.len() as i64;
+    if count == 0 {
+        return chars.to_vec();
+    }
+    let index = match charset_preset_index(chars) {
+        Some(index) => (index as i64 + dir).rem_euclid(count),
+        None if dir < 0 => count - 1,
+        None => 0,
+    } as usize;
+    CHARSET_PRESETS[index].1.as_bytes().to_vec()
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub bars: usize,
@@ -45,7 +76,7 @@ pub struct Config {
     pub text_align: String,
     pub text_size: u32,
     pub text_style: String,
-    pub provider: String,
+    pub provider_order: Vec<String>,
     pub lyric_offset_ms: i64,
     pub lyrics_folder: String,
     pub prefer_word_synced: bool,
@@ -81,7 +112,10 @@ impl Default for Config {
             text_align: "center".to_string(),
             text_size: 1,
             text_style: "big ahh".to_string(),
-            provider: "auto".to_string(),
+            provider_order: crate::lyrics::ALL_PROVIDERS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
             lyric_offset_ms: 0,
             lyrics_folder: String::new(),
             prefer_word_synced: false,
@@ -394,6 +428,7 @@ pub fn config_load(cfg: &mut Config, path: &str) -> bool {
     if !root.is_object() {
         return false;
     }
+    let mut has_provider_order = false;
     if let Some(general) = root.get("general") {
         if let Some(v) = general.get("bars") {
             cfg.bars = jint(v, cfg.bars as i64).clamp(0, 256) as usize;
@@ -485,6 +520,22 @@ pub fn config_load(cfg: &mut Config, path: &str) -> bool {
         {
             cfg.lyprio_key = s.to_string();
         }
+        if let Some(value) = lyrics.get("provider_order") {
+            let names: Vec<&str> = match value {
+                serde_json::Value::Array(items) => {
+                    items.iter().filter_map(|item| item.as_str()).collect()
+                }
+                serde_json::Value::String(text) => {
+                    text.split(',').map(|name| name.trim()).collect()
+                }
+                _ => Vec::new(),
+            };
+            let names: Vec<&str> = names.into_iter().filter(|name| !name.is_empty()).collect();
+            if !names.is_empty() {
+                cfg.provider_order = crate::lyrics::normalize_provider_order(&names);
+                has_provider_order = true;
+            }
+        }
     }
     if let Some(mpris) = root.get("mpris") {
         if let Some(s) = mpris.get("players").and_then(|v| v.as_str()) {
@@ -524,21 +575,17 @@ pub fn config_load(cfg: &mut Config, path: &str) -> bool {
                 cfg.text_style = "normal".to_string();
             }
         }
-        if let Some(s) = vis.get("provider").and_then(|v| v.as_str()) {
-            if s == "auto"
-                || s == "musixmatch"
-                || s == "lyprio"
-                || s == "lyrio"
-                || s == "betterlyrics"
-                || s == "lrcred"
-                || s == "unison"
-                || s == "simpmusic"
-                || s == "lrclib"
-                || s == "kugou"
-                || s == "paxsenix"
-                || s == "limusic"
-            {
-                cfg.provider = if s == "lyrio" { "lyprio" } else { s }.to_string();
+        if !has_provider_order {
+            if let Some(s) = vis.get("provider").and_then(|v| v.as_str()) {
+                let s = s.trim();
+                if s == "auto" {
+                    cfg.provider_order = crate::lyrics::ALL_PROVIDERS
+                        .iter()
+                        .map(|name| (*name).to_string())
+                        .collect();
+                } else if crate::lyrics::normalize_provider(s).is_some() {
+                    cfg.provider_order = crate::lyrics::normalize_provider_order(&[s]);
+                }
             }
         }
         if let Some(v) = vis.get("offset_ms") {
@@ -645,10 +692,6 @@ pub fn config_save(cfg: &Config, path: &str) -> bool {
         "        \"text_style\": {},\n",
         json_escape(&cfg.text_style)
     ));
-    out.push_str(&format!(
-        "        \"provider\": {},\n",
-        json_escape(&cfg.provider)
-    ));
     out.push_str(&format!("        \"offset_ms\": {},\n", cfg.lyric_offset_ms));
     out.push_str("        \"chars\": \"");
 
@@ -670,6 +713,15 @@ pub fn config_save(cfg: &Config, path: &str) -> bool {
     out.push_str(&format!(
         "        \"folder\": {},\n",
         json_escape(&cfg.lyrics_folder)
+    ));
+    let order: Vec<String> = cfg
+        .provider_order
+        .iter()
+        .map(|name| json_escape(name))
+        .collect();
+    out.push_str(&format!(
+        "        \"provider_order\": [{}],\n",
+        order.join(", ")
     ));
     out.push_str(&format!(
         "        \"prefer_word_synced\": {},\n",
@@ -705,6 +757,35 @@ pub fn config_save(cfg: &Config, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn charset_presets_cycle_and_custom_falls_back() {
+        assert!(CHARSET_PRESETS
+            .iter()
+            .all(|(name, chars)| !name.is_empty() && !chars.is_empty()));
+        assert_eq!(charset_preset_name(DEFAULT_CHARS), Some("blocks"));
+        assert_eq!(
+            cycle_charset_preset(DEFAULT_CHARS, 1),
+            CHARSET_PRESETS[1].1.as_bytes().to_vec()
+        );
+        assert_eq!(
+            cycle_charset_preset(DEFAULT_CHARS, -1),
+            CHARSET_PRESETS[CHARSET_PRESETS.len() - 1]
+                .1
+                .as_bytes()
+                .to_vec()
+        );
+        let custom = b"custom".to_vec();
+        assert_eq!(charset_preset_index(&custom), None);
+        assert_eq!(cycle_charset_preset(&custom, 1), DEFAULT_CHARS.to_vec());
+        assert_eq!(
+            cycle_charset_preset(&custom, -1),
+            CHARSET_PRESETS[CHARSET_PRESETS.len() - 1]
+                .1
+                .as_bytes()
+                .to_vec()
+        );
+    }
 
     #[test]
     fn index_specs_parse() {
@@ -745,7 +826,7 @@ mod tests {
                 "text_style": "small", "provider": "lrclib", "offset_ms": -250,
                 "chars": "ab"
             },
-            "lyrics": {"folder": "/tmp/x", "prefer_word_synced": true, "lyprio_url": "https://x", "lyprio_key": "k"},
+            "lyrics": {"folder": "/tmp/x", "provider_order": ["betterlyrics", "lrclib"], "prefer_word_synced": true, "lyprio_url": "https://x", "lyprio_key": "k"},
             "mpris": {"players": "a,b"}
         }"##;
         let path =
@@ -773,7 +854,9 @@ mod tests {
         assert_eq!(c.text_align, "left");
         assert_eq!(c.text_size, 3);
         assert_eq!(c.text_style, "normal");
-        assert_eq!(c.provider, "lrclib");
+        assert_eq!(c.provider_order[0].as_str(), "betterlyrics");
+        assert_eq!(c.provider_order[1].as_str(), "lrclib");
+        assert_eq!(c.provider_order.len(), crate::lyrics::ALL_PROVIDERS.len());
         assert_eq!(c.lyric_offset_ms, -250);
         assert_eq!(c.chars, b"ab");
         assert_eq!(c.lyrics_folder, "/tmp/x");
@@ -795,12 +878,14 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let mut c = Config::default();
         assert!(config_load(&mut c, path.to_str().unwrap()));
-        assert_eq!(c.provider, "lyprio");
+        assert_eq!(c.provider_order[0].as_str(), "lyprio");
         assert_eq!(c.lyprio_url, "https://x");
         assert_eq!(c.lyprio_key, "k");
         let ps = path.to_string_lossy().into_owned();
         assert!(config_save(&c, &ps));
         let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("\"provider_order\""));
+        assert!(!saved.contains("\"provider\":"));
         assert!(saved.contains("\"lyprio_url\""));
         assert!(saved.contains("\"lyprio_key\""));
         assert!(!saved.contains("\"lyrio_url\""));
@@ -815,6 +900,7 @@ mod tests {
         c.colors = "jefetch".to_string();
         c.gradient_amt = 42;
         c.method = "auto".to_string();
+        c.provider_order = vec!["simpmusic".to_string(), "lyprio".to_string()];
         c.prefer_word_synced = true;
         c.lyprio_url = "https://x".to_string();
         c.lyprio_key = "k".to_string();
@@ -831,6 +917,9 @@ mod tests {
         assert_eq!(c2.colors, "jefetch");
         assert_eq!(c2.gradient_amt, 42);
         assert_eq!(c2.method, "auto");
+        assert_eq!(c2.provider_order[0].as_str(), "simpmusic");
+        assert_eq!(c2.provider_order[1].as_str(), "lyprio");
+        assert_eq!(c2.provider_order.len(), crate::lyrics::ALL_PROVIDERS.len());
         assert!(c2.prefer_word_synced);
         assert_eq!(c2.lyprio_url, "https://x");
         assert_eq!(c2.lyprio_key, "k");

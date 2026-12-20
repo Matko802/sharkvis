@@ -1639,7 +1639,7 @@ fn download_subs(target: &str, cache_path: &str, match_filter: Option<&str>) -> 
 #[derive(Clone, Default)]
 pub struct FetchOpts {
     pub local_folder: String,
-    pub provider: String,
+    pub provider_order: Vec<String>,
     pub prefer_word_synced: bool,
     pub lyprio_url: String,
     pub lyprio_key: String,
@@ -1695,17 +1695,51 @@ fn stage_label(name: &str) -> &str {
     }
 }
 
-pub(crate) const AUTO_PROVIDERS: [&str; 9] = [
+pub(crate) const ALL_PROVIDERS: [&str; 10] = [
     "lyprio",
-    "betterlyrics",
     "lrcred",
-    "unison",
-    "simpmusic",
     "lrclib",
+    "betterlyrics",
+    "unison",
     "kugou",
     "paxsenix",
     "limusic",
+    "simpmusic",
+    "musixmatch",
 ];
+
+pub(crate) fn normalize_provider(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    if name == "lyrio" {
+        return Some("lyprio");
+    }
+    ALL_PROVIDERS.iter().copied().find(|provider| *provider == name)
+}
+
+pub(crate) fn normalize_provider_order(names: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        if let Some(provider) = normalize_provider(name) {
+            if !out.iter().any(|existing| existing.as_str() == provider) {
+                out.push(provider.to_string());
+            }
+        }
+    }
+    for provider in ALL_PROVIDERS {
+        if !out.iter().any(|existing| existing.as_str() == provider) {
+            out.push(provider.to_string());
+        }
+    }
+    out
+}
+
+pub(crate) fn provider_names(order: &[String]) -> Vec<&'static str> {
+    let raw: Vec<&str> = order.iter().map(|name| name.as_str()).collect();
+    normalize_provider_order(&raw)
+        .iter()
+        .filter_map(|name| normalize_provider(name))
+        .collect()
+}
 
 pub(crate) fn timing_kind(lines: &[LyricLine]) -> u8 {
     if lines.iter().any(line_has_word_timing) {
@@ -1742,23 +1776,6 @@ fn better_candidate(
         return cand_idx < best_idx;
     }
     cand_timing > best_timing
-}
-
-fn provider_order(pref: &str) -> Vec<&'static str> {
-    match pref {
-        "musixmatch" => vec!["musixmatch"],
-        "lyprio" => vec!["lyprio"],
-        "lyrio" => vec!["lyprio"],
-        "betterlyrics" => vec!["betterlyrics"],
-        "lrcred" => vec!["lrcred"],
-        "unison" => vec!["unison"],
-        "simpmusic" => vec!["simpmusic"],
-        "lrclib" => vec!["lrclib"],
-        "kugou" => vec!["kugou"],
-        "paxsenix" => vec!["paxsenix"],
-        "limusic" => vec!["limusic"],
-        _ => AUTO_PROVIDERS.to_vec(),
-    }
 }
 
 fn quality_bonus(lines: &[LyricLine], duration: f64) -> i64 {
@@ -1849,6 +1866,7 @@ fn lines_outcome(
     }
 }
 
+#[allow(dead_code)]
 fn run_ordered_parallel(
     jobs: Vec<(&'static str, FetchJob)>,
     prog: &mut Progress,
@@ -1902,9 +1920,9 @@ fn fetch_auto(
     let preferred = if opts.prefer_word_synced { 2 } else { 1 };
     let mut best: Option<(usize, Vec<LyricLine>, u8)> = None;
     let has_query = !artist.trim().is_empty() && !title.trim().is_empty();
-    let mut jobs: Vec<(&'static str, FetchJob)> = AUTO_PROVIDERS
-        .iter()
-        .map(|&name| {
+    let mut jobs: Vec<(&'static str, FetchJob)> = provider_names(&opts.provider_order)
+        .into_iter()
+        .map(|name| {
             let artist = artist.to_string();
             let title = title.to_string();
             let opts = opts.clone();
@@ -2052,19 +2070,10 @@ fn fetch_lyrics(
     report: &dyn Fn(LoadStatus),
 ) -> (Vec<LyricLine>, bool) {
     let local = !opts.local_folder.trim().is_empty();
-    let auto = opts.provider == "auto";
-    let providers: Vec<&'static str> = if auto {
-        AUTO_PROVIDERS.to_vec()
-    } else {
-        provider_order(&opts.provider)
-    };
+    let providers = provider_names(&opts.provider_order);
     let has_query = !artist.trim().is_empty() && !title.trim().is_empty();
-    let extra = if auto {
-        usize::from(video_id_from(art_url).or_else(|| video_id_from(url)).is_some())
-            + usize::from(has_query)
-    } else {
-        usize::from(!url.is_empty()) + usize::from(has_query) * 2
-    };
+    let extra = usize::from(video_id_from(art_url).or_else(|| video_id_from(url)).is_some())
+        + usize::from(has_query);
     let total = usize::from(local) + providers.len().max(1) + extra;
     let mut prog = Progress::new(report, total);
     if local {
@@ -2077,70 +2086,7 @@ fn fetch_lyrics(
             }
         }
     }
-    if auto {
-        return fetch_auto(artist, title, duration, opts, url, art_url, cache_path, &mut prog);
-    }
-    let mut jobs: Vec<(&'static str, FetchJob)> = providers
-        .iter()
-        .map(|&name| {
-            let artist = artist.to_string();
-            let title = title.to_string();
-            let opts = opts.clone();
-            let job: FetchJob = Box::new(move || {
-                if name == "musixmatch" {
-                    crate::providers::ProviderOutcome {
-                        lines: crate::musixmatch::fetch_musixmatch(&artist, &title, duration),
-                        contacted: true,
-                        plain: false,
-                    }
-                } else {
-                    crate::providers::fetch_provider(name, &artist, &title, duration, &opts)
-                }
-            });
-            (name, job)
-        })
-        .collect();
-    if !url.is_empty() {
-        let url = url.to_string();
-        let cache_path = cache_path.to_string();
-        jobs.push((
-            "youtube",
-            Box::new(move || {
-                let subs = fetch_subs(&url, &cache_path);
-                lines_outcome(Some(subs), false)
-            }),
-        ));
-    }
-    if has_query {
-        let search_artist = artist.to_string();
-        let search_title = title.to_string();
-        let cache_path = cache_path.to_string();
-        jobs.push((
-            "search",
-            Box::new(move || {
-                let subs =
-                    fetch_search_subs(&search_artist, &search_title, duration, &cache_path);
-                lines_outcome(Some(subs), false)
-            }),
-        ));
-        let search_artist = artist.to_string();
-        let search_title = title.to_string();
-        jobs.push((
-            "search",
-            Box::new(move || {
-                let lines = fetch_search_plain(&search_artist, &search_title, duration);
-                lines_outcome(lines, false)
-            }),
-        ));
-    }
-    let mut contacted = false;
-    if let Some(lines) = run_ordered_parallel(jobs, &mut prog, &mut |_, out| {
-        contacted |= out.contacted;
-        out.lines.filter(|lines| !lines.is_empty())
-    }) {
-        return (lines, true);
-    }
-    (Vec::new(), contacted)
+    fetch_auto(artist, title, duration, opts, url, art_url, cache_path, &mut prog)
 }
 
 pub(crate) fn distribute_plain(texts: Vec<String>, duration: f64) -> Option<Vec<LyricLine>> {
@@ -2157,6 +2103,7 @@ pub(crate) fn distribute_plain(texts: Vec<String>, duration: f64) -> Option<Vec<
     Some(out)
 }
 
+#[allow(dead_code)]
 fn fetch_search_plain(artist: &str, title: &str, duration: f64) -> Option<Vec<LyricLine>> {
     if duration < 30.0 {
         return None;
@@ -2432,7 +2379,7 @@ impl LyricWorker {
         };
         let cache_key = format!(
             "{}|{}|{}|{}",
-            opts.provider,
+            opts.provider_order.join(","),
             if opts.prefer_word_synced { "word" } else { "line" },
             opts.lyprio_url,
             key
@@ -3534,34 +3481,41 @@ mod port_tests {
     }
 
     #[test]
-    fn limusic_provider_is_selectable_and_in_auto_order() {
-        assert_eq!(super::provider_order("limusic"), vec!["limusic"]);
-        assert!(super::AUTO_PROVIDERS.contains(&"limusic"));
-    }
-
-    #[test]
-    fn simpmusic_provider_is_selectable_and_in_auto_order() {
-        assert_eq!(super::provider_order("simpmusic"), vec!["simpmusic"]);
-        assert!(super::AUTO_PROVIDERS.contains(&"simpmusic"));
-    }
-
-    #[test]
-    fn lyprio_provider_is_selectable_and_in_auto_order() {
-        assert_eq!(super::provider_order("lyprio"), vec!["lyprio"]);
-        assert_eq!(super::provider_order("lyrio"), vec!["lyprio"]);
-        assert_eq!(super::AUTO_PROVIDERS[0], "lyprio");
+    fn provider_order_is_configurable_with_metrolist_defaults() {
+        let default = super::normalize_provider_order(&[]);
+        assert_eq!(
+            default,
+            [
+                "lyprio",
+                "lrcred",
+                "lrclib",
+                "betterlyrics",
+                "unison",
+                "kugou",
+                "paxsenix",
+                "limusic",
+                "simpmusic",
+                "musixmatch",
+            ]
+        );
+        let reordered = super::normalize_provider_order(&["simpmusic", "lyrio", "lrclib"]);
+        assert_eq!(&reordered[..3], ["simpmusic", "lyprio", "lrclib"]);
+        assert_eq!(reordered.len(), super::ALL_PROVIDERS.len());
     }
 
     #[test]
     fn update_follows_playback_samples() {
         let opts = FetchOpts {
-            provider: "auto".to_string(),
+            provider_order: super::ALL_PROVIDERS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
             prefer_word_synced: true,
             ..Default::default()
         };
         let mut w = super::LyricWorker::new();
         w.key = "a|b".to_string();
-        w.cache_key = "auto|word||a|b".to_string();
+        w.cache_key = format!("{}|word||a|b", opts.provider_order.join(","));
         w.lines = vec![
             line(10.0, "one"),
             LyricLine {

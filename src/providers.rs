@@ -2408,6 +2408,11 @@ pub(crate) fn fetch_provider(
         "kugou" => fetch_kugou(artist, title, duration),
         "paxsenix" => fetch_paxsenix(artist, title, duration),
         "limusic" => fetch_limusic(artist, title, duration, opts),
+        "musixmatch" => ProviderOutcome {
+            lines: crate::musixmatch::fetch_musixmatch(artist, title, duration),
+            contacted: true,
+            plain: false,
+        },
         _ => none(false),
     }
 }
@@ -2844,7 +2849,7 @@ mod tests {
     fn lyprio_uses_builtin_endpoint_when_config_empty() {
         let mut opts = FetchOpts {
             local_folder: String::new(),
-            provider: "lyprio".to_string(),
+            provider_order: vec!["lyprio".to_string()],
             prefer_word_synced: true,
             lyprio_url: String::new(),
             lyprio_key: String::new(),

@@ -8,7 +8,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, Widget};
 
-use crate::config::{color_index, color_name, colors_mode, Config, PALETTE};
+use crate::config::{
+    charset_preset_name, color_index, color_name, colors_mode, cycle_charset_preset, Config,
+    PALETTE,
+};
 
 pub const CH_LAYOUT: u32 = 1 << 0;
 pub const CH_DSP: u32 = 1 << 1;
@@ -33,13 +36,13 @@ const S_CH: usize = 14;
 const S_CHARSET: usize = 15;
 const S_TEXTSIZE: usize = 16;
 const S_STYLE: usize = 17;
-const S_PROVIDER: usize = 18;
-const S_OFFSET: usize = 19;
-const S_COLORS: usize = 20;
-const S_ALIGN: usize = 21;
-const S_WAVESM: usize = 22;
-const S_WORD: usize = 23;
-const S_COUNT: usize = 24;
+const S_PROVIDER_BASE: usize = 18;
+const S_OFFSET: usize = S_PROVIDER_BASE + crate::lyrics::ALL_PROVIDERS.len();
+const S_COLORS: usize = S_OFFSET + 1;
+const S_ALIGN: usize = S_OFFSET + 2;
+const S_WAVESM: usize = S_OFFSET + 3;
+const S_WORD: usize = S_OFFSET + 4;
+const S_COUNT: usize = S_OFFSET + 5;
 const S_RESET: usize = S_COUNT;
 const CONFIRM_TIMEOUT_MS: i64 = 5000;
 const LABEL_W: usize = 13;
@@ -63,13 +66,41 @@ const LABELS: [&str; S_COUNT] = [
     "charset",
     "text size",
     "text style",
-    "provider",
+    "lyprio",
+    "lrcred",
+    "lrclib",
+    "betterlyrics",
+    "unison",
+    "kugou",
+    "paxsenix",
+    "limusic",
+    "simpmusic",
+    "musixmatch",
     "offset ms",
     "colors",
     "align",
     "wave smooth",
     "word sync",
 ];
+
+fn provider_id(name: &str) -> Option<usize> {
+    crate::lyrics::ALL_PROVIDERS
+        .iter()
+        .position(|provider| *provider == name)
+        .map(|index| S_PROVIDER_BASE + index)
+}
+
+fn is_provider_id(id: usize) -> bool {
+    id >= S_PROVIDER_BASE && id < S_PROVIDER_BASE + crate::lyrics::ALL_PROVIDERS.len()
+}
+
+fn provider_position(cfg: &Config, id: usize) -> Option<usize> {
+    let index = id.checked_sub(S_PROVIDER_BASE)?;
+    let name = crate::lyrics::ALL_PROVIDERS.get(index)?;
+    cfg.provider_order
+        .iter()
+        .position(|provider| provider.as_str() == *name)
+}
 
 const RATES: [u32; 9] = [
     8000, 11025, 16000, 22050, 32000, 44100, 48000, 96000, 192000,
@@ -607,30 +638,20 @@ impl SettingsUi {
                     *changed |= CH_AUDIO;
                 }
             }
-            S_PROVIDER => {
-                const ORDER: [&str; 10] = [
-                    "auto",
-                    "lyprio",
-                    "betterlyrics",
-                    "lrcred",
-                    "unison",
-                    "simpmusic",
-                    "lrclib",
-                    "kugou",
-                    "paxsenix",
-                    "limusic",
-                ];
-                let mut idx = 0;
-                for (i, name) in ORDER.iter().enumerate() {
-                    if cfg.provider == *name {
-                        idx = i as i64;
-                        break;
-                    }
+            S_CHARSET => {
+                let v = cycle_charset_preset(&cfg.chars, dir);
+                if v != cfg.chars {
+                    cfg.chars = v;
+                    *changed |= CH_LAYOUT;
                 }
-                idx = (idx + dir + ORDER.len() as i64) % ORDER.len() as i64;
-                let v = ORDER[idx as usize].to_string();
-                if v != cfg.provider {
-                    cfg.provider = v;
+            }
+            id if is_provider_id(id) => {
+                let Some(pos) = provider_position(cfg, id) else {
+                    return;
+                };
+                let target = pos as i64 + dir;
+                if target >= 0 && (target as usize) < cfg.provider_order.len() {
+                    cfg.provider_order.swap(pos, target as usize);
                     *changed |= CH_LAYOUT;
                 }
             }
@@ -713,9 +734,21 @@ impl SettingsUi {
                 audio.extend_from_slice(&[S_SENS, S_AUTO, S_NOISE, S_LOW, S_HIGH]);
             }
             "lyrics" | "text" => {
-                lyrics.extend_from_slice(&[
-                    S_TEXTSIZE, S_STYLE, S_ALIGN, S_PROVIDER, S_WORD, S_OFFSET,
-                ]);
+                lyrics.extend_from_slice(&[S_TEXTSIZE, S_STYLE, S_ALIGN]);
+                for provider in &cfg.provider_order {
+                    if let Some(id) = provider_id(provider) {
+                        if !lyrics.contains(&id) {
+                            lyrics.push(id);
+                        }
+                    }
+                }
+                for index in 0..crate::lyrics::ALL_PROVIDERS.len() {
+                    let id = S_PROVIDER_BASE + index;
+                    if !lyrics.contains(&id) {
+                        lyrics.push(id);
+                    }
+                }
+                lyrics.extend_from_slice(&[S_WORD, S_OFFSET]);
             }
             _ => {}
         }
@@ -1067,10 +1100,14 @@ impl SettingsUi {
             } else {
                 let ids = Self::nav_ids(cfg);
                 let pos = ids.iter().position(|&id| id == self.sel).unwrap_or(0);
-                let text = match self.sel {
-                    S_CHARSET => " enter · edit symbols".to_string(),
-                    S_RESET => " → · reset to defaults".to_string(),
-                    _ => format!(" {}/{} · ←→ change · enter", pos + 1, ids.len()),
+                let text = if is_provider_id(self.sel) {
+                    format!(" {}/{} · ←→ reorder · enter", pos + 1, ids.len())
+                } else {
+                    match self.sel {
+                        S_CHARSET => " ←→ preset · enter edit".to_string(),
+                        S_RESET => " → · reset to defaults".to_string(),
+                        _ => format!(" {}/{} · ←→ change · enter", pos + 1, ids.len()),
+                    }
                 };
                 (text, Style::default().fg(Color::DarkGray))
             };
@@ -1123,7 +1160,10 @@ fn format_value(cfg: &Config, id: usize) -> String {
         S_HIGH => format!("{}", cfg.higher_cutoff),
         S_RATE => format!("{}", cfg.sample_rate),
         S_CH => format!("{}", cfg.channels),
-        S_CHARSET => String::from_utf8_lossy(&cfg.chars).into_owned(),
+        S_CHARSET => match charset_preset_name(&cfg.chars) {
+            Some(name) => name.to_string(),
+            None => String::from_utf8_lossy(&cfg.chars).into_owned(),
+        },
         S_TEXTSIZE => {
             if cfg.text_size == 0 {
                 "auto".to_string()
@@ -1131,7 +1171,10 @@ fn format_value(cfg: &Config, id: usize) -> String {
                 format!("{}", cfg.text_size)
             }
         }
-        S_PROVIDER => cfg.provider.clone(),
+        id if is_provider_id(id) => match provider_position(cfg, id) {
+            Some(pos) => format!("#{}", pos + 1),
+            None => String::new(),
+        },
         S_OFFSET => format!("{:+}ms", cfg.lyric_offset_ms),
         S_STYLE => cfg.text_style.clone(),
         S_ALIGN => cfg.text_align.clone(),
@@ -1248,7 +1291,10 @@ mod tests {
         let scope = rows_for("oscilloscope");
         assert!(!scope.contains(&S_BARS) && !scope.contains(&S_TEXTSIZE));
         let lyr = rows_for("lyrics");
-        assert!(lyr.contains(&S_TEXTSIZE) && lyr.contains(&S_PROVIDER) && lyr.contains(&S_OFFSET));
+        assert!(lyr.contains(&S_TEXTSIZE) && lyr.contains(&S_OFFSET));
+        for index in 0..crate::lyrics::ALL_PROVIDERS.len() {
+            assert!(lyr.contains(&(S_PROVIDER_BASE + index)));
+        }
         assert!(lyr.contains(&S_ALIGN) && !lyr.contains(&S_CHARSET));
         assert!(lyr.contains(&S_WORD));
         assert!(!lyr.contains(&S_SENS) && !lyr.contains(&S_BARS) && !lyr.contains(&S_CHARSET));
@@ -1345,30 +1391,60 @@ mod tests {
     }
 
     #[test]
-    fn provider_cycle_respects_direction() {
+    fn charset_cycles_presets_and_enter_edits() {
         let mut cfg = Config::default();
         let mut changed = 0;
-        cfg.provider = "auto".to_string();
-        SettingsUi::adjust(&mut cfg, S_PROVIDER, 1, &mut changed);
-        assert_eq!(cfg.provider, "lyprio");
-        for want in [
-            "betterlyrics",
-            "lrcred",
-            "unison",
-            "simpmusic",
-            "lrclib",
-            "kugou",
-            "paxsenix",
-            "limusic",
-            "auto",
-        ] {
-            SettingsUi::adjust(&mut cfg, S_PROVIDER, 1, &mut changed);
-            assert_eq!(cfg.provider, want);
-        }
-        SettingsUi::adjust(&mut cfg, S_PROVIDER, -1, &mut changed);
-        assert_eq!(cfg.provider, "limusic");
-        SettingsUi::adjust(&mut cfg, S_PROVIDER, 1, &mut changed);
-        assert_eq!(cfg.provider, "auto");
+        assert_eq!(format_value(&cfg, S_CHARSET), "blocks");
+        SettingsUi::adjust(&mut cfg, S_CHARSET, 1, &mut changed);
+        assert_eq!(
+            cfg.chars,
+            crate::config::CHARSET_PRESETS[1].1.as_bytes().to_vec()
+        );
+        assert_eq!(format_value(&cfg, S_CHARSET), "half");
+        assert_ne!(changed & CH_LAYOUT, 0);
+        SettingsUi::adjust(&mut cfg, S_CHARSET, -1, &mut changed);
+        assert_eq!(cfg.chars, crate::config::DEFAULT_CHARS.to_vec());
+        let mut ui = SettingsUi::default();
+        ui.sel = S_CHARSET;
+        changed = 0;
+        ui.key(&mut cfg, key(KeyCode::Enter), &mut changed);
+        assert_ne!(changed & CH_EDITOR, 0);
+        cfg.chars = b"xyz".to_vec();
+        assert_eq!(format_value(&cfg, S_CHARSET), "xyz");
+        SettingsUi::adjust(&mut cfg, S_CHARSET, 1, &mut changed);
+        assert_eq!(cfg.chars, crate::config::DEFAULT_CHARS.to_vec());
+        SettingsUi::adjust(&mut cfg, S_CHARSET, -1, &mut changed);
+        assert_eq!(
+            cfg.chars,
+            crate::config::CHARSET_PRESETS[crate::config::CHARSET_PRESETS.len() - 1]
+                .1
+                .as_bytes()
+                .to_vec()
+        );
+    }
+
+    #[test]
+    fn provider_order_reorders_in_settings() {
+        let mut cfg = Config::default();
+        let mut changed = 0;
+        let first = provider_id("lyprio").unwrap();
+        let second = provider_id("lrcred").unwrap();
+        SettingsUi::adjust(&mut cfg, first, 1, &mut changed);
+        assert_eq!(cfg.provider_order[0].as_str(), "lrcred");
+        assert_eq!(cfg.provider_order[1].as_str(), "lyprio");
+        assert_eq!(format_value(&cfg, first), "#2");
+        SettingsUi::adjust(&mut cfg, second, 1, &mut changed);
+        assert_eq!(cfg.provider_order[0].as_str(), "lyprio");
+        SettingsUi::adjust(&mut cfg, first, -1, &mut changed);
+        assert_eq!(cfg.provider_order[0].as_str(), "lyprio");
+        let rows = SettingsUi::visible_rows(&cfg);
+        let provider_rows: Vec<usize> = rows
+            .into_iter()
+            .filter(|id| is_provider_id(*id))
+            .collect();
+        assert_eq!(provider_rows[0], first);
+        assert_eq!(provider_rows[1], second);
+        assert_eq!(provider_rows.len(), crate::lyrics::ALL_PROVIDERS.len());
     }
 
     #[test]

@@ -155,7 +155,98 @@ fn is_ctrl_c(key: &KeyEvent) -> bool {
         && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
 }
 
+fn split_editor_spec(spec: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = spec.chars();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                } else {
+                    cur.push(c);
+                }
+                has_token = true;
+            } else {
+                cur.push(c);
+                has_token = true;
+            }
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+            has_token = true;
+        } else if c == '\\' {
+            if let Some(next) = chars.next() {
+                cur.push(next);
+            } else {
+                cur.push(c);
+            }
+            has_token = true;
+        } else if c.is_whitespace() {
+            if has_token {
+                args.push(std::mem::take(&mut cur));
+                has_token = false;
+            }
+        } else {
+            cur.push(c);
+            has_token = true;
+        }
+    }
+    if has_token {
+        args.push(cur);
+    }
+    args
+}
+
+fn pick_editor(visual: Option<&str>, editor: Option<&str>) -> (String, Vec<String>) {
+    for spec in [visual, editor].into_iter().flatten() {
+        let parts = split_editor_spec(spec);
+        if let Some((program, args)) = parts.split_first() {
+            if !program.is_empty() {
+                return (program.clone(), args.to_vec());
+            }
+        }
+    }
+    ("vi".to_string(), Vec::new())
+}
+
+fn editor_command() -> (String, Vec<String>) {
+    let visual = std::env::var("VISUAL").ok();
+    let editor = std::env::var("EDITOR").ok();
+    pick_editor(visual.as_deref(), editor.as_deref())
+}
+
 fn run_editor(path: &str, terminal: &mut DefaultTerminal) {
+    let (program, args) = editor_command();
+    let Ok(program_c) = CString::new(program.as_str()) else {
+        eprintln!("sharkvis: could not launch editor");
+        return;
+    };
+    let mut argv_c: Vec<CString> = Vec::with_capacity(args.len() + 2);
+    argv_c.push(program_c);
+    for arg in &args {
+        match CString::new(arg.as_str()) {
+            Ok(arg) => argv_c.push(arg),
+            Err(_) => {
+                eprintln!("sharkvis: could not launch {}", program);
+                return;
+            }
+        }
+    }
+    match CString::new(path) {
+        Ok(path) => argv_c.push(path),
+        Err(_) => {
+            eprintln!("sharkvis: could not launch {}", program);
+            return;
+        }
+    }
+    let mut argv: Vec<*const libc::c_char> = argv_c.iter().map(|arg| arg.as_ptr()).collect();
+    argv.push(std::ptr::null());
+
     let _ = terminal.show_cursor();
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
@@ -163,11 +254,9 @@ fn run_editor(path: &str, terminal: &mut DefaultTerminal) {
     let old_int = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
     let pid = unsafe { libc::fork() };
     if pid == 0 {
-        let cpath = CString::new(path).unwrap();
-        let prog = CString::new("nano").unwrap();
         unsafe {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::execlp(prog.as_ptr(), prog.as_ptr(), cpath.as_ptr(), std::ptr::null::<libc::c_char>());
+            libc::execvp(argv[0], argv.as_ptr());
             libc::_exit(127);
         }
     }
@@ -180,7 +269,7 @@ fn run_editor(path: &str, terminal: &mut DefaultTerminal) {
             }
         }
         if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 127 {
-            eprintln!("sharkvis: could not launch nano");
+            eprintln!("sharkvis: could not launch {}", program);
         }
     }
     unsafe { libc::signal(libc::SIGINT, old_int) };
@@ -749,7 +838,7 @@ fn main() {
     let mut last_lyric_shown = String::new();
     let mut last_loading_shown = String::new();
     let mut search_buf: Option<String> = None;
-    let mut last_provider = cfg.provider.clone();
+    let mut last_provider_order = cfg.provider_order.clone();
     let mut cover = CoverWorker::new();
     let mut cover_colors: Option<((u8, u8, u8), (u8, u8, u8))> = None;
     let mut track_worker = TrackWorker::new();
@@ -926,30 +1015,6 @@ fn main() {
                     force_draw = true;
                 } else if is_k(&key, 'a') {
                     lyric.set_follow(!lyric.following(), track.position);
-                    force_draw = true;
-                } else if is_k(&key, 'p') {
-                    const ORDER: [&str; 10] = [
-                        "auto",
-                        "lyprio",
-                        "betterlyrics",
-                        "lrcred",
-                        "unison",
-                        "simpmusic",
-                        "lrclib",
-                        "kugou",
-                        "paxsenix",
-                        "limusic",
-                    ];
-                    let cur = ORDER
-                        .iter()
-                        .position(|p| *p == cfg.provider)
-                        .unwrap_or(0);
-                    cfg.provider = ORDER[(cur + 1) % ORDER.len()].to_string();
-                    lyric.poke();
-                    cfg_dirty = true;
-                    if !config_save(&cfg, &save_path) {
-                        eprintln!("sharkvis: could not save config to {}", save_path);
-                    }
                     force_draw = true;
                 } else if is_k(&key, '+') || is_k(&key, '=') {
                     cfg.lyric_offset_ms = (cfg.lyric_offset_ms + 500).clamp(-10000, 10000);
@@ -1202,7 +1267,7 @@ fn main() {
                     &track,
                     &FetchOpts {
                         local_folder: cfg.lyrics_folder.clone(),
-                        provider: cfg.provider.clone(),
+                        provider_order: cfg.provider_order.clone(),
                         prefer_word_synced: cfg.prefer_word_synced,
                         lyprio_url: cfg.lyprio_url.clone(),
                         lyprio_key: cfg.lyprio_key.clone(),
@@ -1267,8 +1332,8 @@ fn main() {
             last_loading_shown = loading_sig;
             force_draw = true;
         }
-        if cfg.provider != last_provider {
-            last_provider = cfg.provider.clone();
+        if cfg.provider_order != last_provider_order {
+            last_provider_order = cfg.provider_order.clone();
             lyric.poke();
             force_draw = true;
         }
@@ -1428,6 +1493,51 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_spec_parses_quotes_and_args() {
+        assert_eq!(
+            split_editor_spec("code --wait"),
+            vec!["code".to_string(), "--wait".to_string()]
+        );
+        assert_eq!(
+            split_editor_spec("\"/opt/My Editor/ed\" -n"),
+            vec!["/opt/My Editor/ed".to_string(), "-n".to_string()]
+        );
+        assert_eq!(
+            split_editor_spec("'my editor' --x \"a b\""),
+            vec![
+                "my editor".to_string(),
+                "--x".to_string(),
+                "a b".to_string()
+            ]
+        );
+        assert_eq!(split_editor_spec("  "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn editor_prefers_visual_then_editor_then_vi() {
+        assert_eq!(
+            pick_editor(Some("nvim"), Some("nano")),
+            ("nvim".to_string(), Vec::<String>::new())
+        );
+        assert_eq!(
+            pick_editor(Some(" "), Some("code --wait")),
+            ("code".to_string(), vec!["--wait".to_string()])
+        );
+        assert_eq!(
+            pick_editor(None, Some("'my ed' -w")),
+            ("my ed".to_string(), vec!["-w".to_string()])
+        );
+        assert_eq!(
+            pick_editor(None, None),
+            ("vi".to_string(), Vec::<String>::new())
+        );
+        assert_eq!(
+            pick_editor(Some(""), Some("")),
+            ("vi".to_string(), Vec::<String>::new())
+        );
+    }
 
     #[test]
     fn logo_specs_text_parses() {

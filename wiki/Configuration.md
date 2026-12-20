@@ -40,12 +40,15 @@ panel save automatically when you close it.
         "text_align": "center",
         "text_size": 1,
         "text_style": "big ahh",
-        "provider": "auto",
         "offset_ms": 0,
         "chars": "▁▂▃▄▅▆▇█"
     },
     "lyrics": {
-        "folder": "~/Music"
+        "folder": "~/Music",
+        "provider_order": [
+            "lyprio", "lrcred", "lrclib", "betterlyrics", "unison",
+            "kugou", "paxsenix", "limusic", "simpmusic", "musixmatch"
+        ]
     },
     "mpris": {
         "players": "firefox,spotify"
@@ -126,6 +129,11 @@ gradient from `gradient_low` (left) to `gradient_high` (right).
 | `text_size` | `1`–`5` scales the letters, `0` means auto fit. An explicit size keeps its scale and crops to a window that follows the current line when taller than the screen |
 | `text_style` | `"big ahh"` block letters (default), `"normal"` plain small terminal text with previous/next lines forced grey |
 
+In settings, the `charset` row cycles built-in presets
+(`blocks`, `half`, `shades`, `braille`, `ascii`) with ←/→. Press
+Enter to edit custom symbols in `$VISUAL`, then `$EDITOR`, falling
+back to `vi` when neither is set.
+
 Anything outside the built-in Latin set renders through embedded GNU
 Unifont bitmaps (CJK, Hangul, kana, Cyrillic, Greek, …). Accented
 Latin folds to its base letter (`é` → `E`).
@@ -152,14 +160,14 @@ refetch); `r` forces a fresh check.
 | Key | Notes |
 |-----|-------|
 | `folder` | Where your local `.lrc` files live |
-| `provider` | `"auto"` scores every source per track and picks the best (default). A strong lrclib exact hit returns immediately. Set one explicitly to pin first-hit-wins order |
+| `provider_order` | Ordered list of lyric providers. The default matches Metrolist; reorder them in settings with ←/→ on each provider row |
 | `offset_ms` | Nudge sync, `-10000`–`10000` |
 | `players` | Whitelist MPRIS players, first playing match wins (`playerctld` preferred). Empty means any |
 
 Lyrics-mode keys: `s` manual search
 (`Artist - Title`), `l` cycle media player, `r` force lyric reload,
-`c` left/center align, `a` follow on/off, `p` switch provider
-(auto/lrclib/musixmatch), `+`/`-` nudge sync ±500ms, `0` reset sync.
+`c` left/center align, `a` follow on/off,
+`+`/`-` nudge sync ±500ms, `0` reset sync.
 
 ## Live state file
 
