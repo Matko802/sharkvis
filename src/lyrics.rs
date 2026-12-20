@@ -1637,6 +1637,7 @@ fn download_subs(target: &str, cache_path: &str, match_filter: Option<&str>) -> 
         Some(p) => p.to_string_lossy().into_owned(),
         None => return Vec::new(),
     };
+    let _ = std::fs::create_dir_all(&dir);
     static SUBS_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let stem = format!(
         "subs_{}_{}",
@@ -1652,6 +1653,8 @@ fn download_subs(target: &str, cache_path: &str, match_filter: Option<&str>) -> 
         "--no-playlist",
         "--socket-timeout",
         "15",
+        "--extractor-args",
+        "youtube:player_client=web_embedded,web_safari",
         "--write-auto-subs",
         "--write-subs",
         "--sub-langs",
