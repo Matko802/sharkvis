@@ -2744,6 +2744,27 @@ impl LyricWorker {
         out
     }
 
+    pub fn current_line_number(&self, track: &Track) -> usize {
+        if !track.present || self.lines.is_empty() {
+            return 1;
+        }
+        let pos = self.cur_pos(track);
+        let mut idx: Option<usize> = None;
+        for (i, line) in self.lines.iter().enumerate() {
+            if line.t <= pos && !line.text.trim().is_empty() {
+                idx = Some(i);
+            }
+        }
+        match idx {
+            Some(c) => self.lines[..=c]
+                .iter()
+                .filter(|line| !line.text.trim().is_empty())
+                .count()
+                .max(1),
+            None => 1,
+        }
+    }
+
     fn row_at(&self, idx: usize, pos: f64, current: bool) -> LyricRow {
         let line = &self.lines[idx];
         let len = line.text.chars().count();

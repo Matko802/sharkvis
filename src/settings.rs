@@ -735,10 +735,10 @@ impl SettingsUi {
                 }
             }
             S_STYLE => {
-                cfg.text_style = if cfg.text_style == "normal" {
-                    "big ahh".to_string()
+                cfg.text_style = if cfg.text_style == "vim" {
+                    "regular".to_string()
                 } else {
-                    "normal".to_string()
+                    "vim".to_string()
                 };
                 *changed |= CH_LAYOUT;
             }
@@ -1524,7 +1524,13 @@ fn format_value(cfg: &Config, id: usize) -> String {
             None => String::new(),
         },
         S_OFFSET => format!("{:+}ms", cfg.lyric_offset_ms),
-        S_STYLE => cfg.text_style.clone(),
+        S_STYLE => {
+            if cfg.text_style == "vim" {
+                "Vim".to_string()
+            } else {
+                "Regular".to_string()
+            }
+        }
         S_ALIGN => cfg.text_align.clone(),
         S_WORD => {
             if cfg.prefer_word_synced {

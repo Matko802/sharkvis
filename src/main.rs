@@ -42,7 +42,7 @@ use crate::lyrics::{FetchOpts, LyricRow, LyricWorker};
 use crate::mpris::{Track, TrackWorker};
 use crate::render::{RenderMode, Renderer, RendererWidget};
 use crate::settings::{SettingsUi, SettingsWidget, CH_AUDIO, CH_DSP};
-use crate::term::term_cell_aspect;
+use crate::term::{term_bg_is_dark, term_cell_aspect};
 
 const VIS_EPS: f64 = 0.001;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -627,6 +627,8 @@ fn main() {
         std::process::exit(crate::raw::run_raw(&cfg, bars, fps, mode));
     }
 
+    let term_dark = term_bg_is_dark();
+
     let (mut cols, mut rows) = match size() {
         Ok((c, r)) if c > 0 && r > 0 => (c as u32, r as u32),
         _ => (80, 24),
@@ -742,12 +744,14 @@ fn main() {
     let mut last_provider_shown = String::new();
     let mut search_buf: Option<String> = None;
     let mut last_provider_order = cfg.provider_order.clone();
-    let mut cover = CoverWorker::new();
+    let mut cover = CoverWorker::new(term_dark);
     let mut cover_colors: Option<((u8, u8, u8), (u8, u8, u8))> = None;
     let mut track_worker = TrackWorker::new();
 
     let mut next = Instant::now();
     let mut live = state::StateWriter::new();
+    let mut beat_tracker = state::BeatTracker::new();
+    let mut last_beat_at: Option<Instant> = None;
 
     let mut gate_open = false;
     let mut settings_anim = 0.0f64;
@@ -1130,6 +1134,12 @@ fn main() {
                 dsp[0].sens,
                 rnd.grad_amt,
             );
+            let beat_now = Instant::now();
+            let beat_dt = last_beat_at
+                .map(|t| beat_now.duration_since(t).as_secs_f64().clamp(0.001, 1.0))
+                .unwrap_or(1.0 / 60.0);
+            last_beat_at = Some(beat_now);
+            rnd.beat = beat_tracker.step(energy, bass, beat_dt);
         }
 
         if last_color_check.elapsed() >= Duration::from_millis(1000) {
@@ -1241,7 +1251,8 @@ fn main() {
         rnd.text_left = cfg.text_align == "left";
         rnd.text_size = cfg.text_size.min(5) as usize;
         rnd.yscale = auto_yscale;
-        rnd.text_small = cfg.text_style == "normal";
+        rnd.text_vim = cfg.text_style == "vim";
+        rnd.vim_line_no = lyric.current_line_number(&track);
         rnd.loading = need_lyrics && lyric.loading();
         if rnd.loading {
             if let Some(st) = lyric.load_status() {
@@ -1279,7 +1290,7 @@ fn main() {
             force_draw = true;
         }
         if rnd.mode == RenderMode::Lyrics {
-            let rows = lyric.display_rows(&track, cfg.text_style == "normal");
+            let rows = lyric.display_rows(&track, false);
             if rows != last_lyric_rows {
                 last_lyric_rows = rows.clone();
                 force_draw = true;
@@ -1324,7 +1335,7 @@ fn main() {
                     }
                 }
             } else if rnd.mode == RenderMode::Lyrics {
-                need_draw = rnd.lyrics_scrolling();
+                need_draw = rnd.lyrics_scrolling() || rnd.vim_animating();
                 if !need_draw
                     && rnd.loading
                     && last_static_draw.elapsed() >= Duration::from_millis(120)
@@ -1363,6 +1374,11 @@ fn main() {
                     );
                 } else {
                     frame.render_widget(RendererWidget::new(&mut rnd, &heights[0]), area);
+                }
+                if let Some((cx, cy)) = rnd.cursor {
+                    if !in_settings && search_buf.is_none() {
+                        frame.set_cursor_position((cx, cy));
+                    }
                 }
                 let panel_pw = panel_width_for(cols).min(area.width as usize) as u16;
                 let panel = Rect::new(area.x, area.y, panel_pw, area.height);

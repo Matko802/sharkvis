@@ -36,7 +36,7 @@ pub struct CoverWorker {
 }
 
 impl CoverWorker {
-    pub fn new() -> CoverWorker {
+    pub fn new(is_dark: bool) -> CoverWorker {
         let (tx, job_rx): (Sender<(String, String)>, Receiver<(String, String)>) = mpsc::channel();
         let (res_tx, rx): (
             Sender<(String, String, Extract)>,
@@ -44,7 +44,7 @@ impl CoverWorker {
         ) = mpsc::channel();
         std::thread::spawn(move || {
             for (key, url) in job_rx {
-                let pair = extract_art(&url);
+                let pair = extract_art(&url, is_dark);
                 if res_tx.send((key, url, pair)).is_err() {
                     break;
                 }
@@ -132,7 +132,7 @@ impl CoverWorker {
 
 impl Default for CoverWorker {
     fn default() -> Self {
-        Self::new()
+        Self::new(true)
     }
 }
 
@@ -556,13 +556,17 @@ fn dynamic_scheme(seed: MaterialRgb, variant: Variant, is_dark: bool) -> Dynamic
     build_scheme(DEFAULT_THEME_SEED, variant, is_dark)
 }
 
-fn metrolist_pair(img: &image::RgbaImage) -> Pair {
+fn metrolist_pair(img: &image::RgbaImage, is_dark: bool) -> Pair {
     let seed = select_artwork_seed(img);
-    let scheme = dynamic_scheme(seed, artwork_palette_style(seed), true);
+    let scheme = dynamic_scheme(seed, artwork_palette_style(seed), is_dark);
     let primary = MaterialDynamicColors::primary().get_rgb(&scheme);
-    let container = MaterialDynamicColors::primary_container().get_rgb(&scheme);
+    let second = if is_dark {
+        MaterialDynamicColors::primary_container().get_rgb(&scheme)
+    } else {
+        MaterialDynamicColors::on_primary_container().get_rgb(&scheme)
+    };
     let a = (primary.red, primary.green, primary.blue);
-    let b = (container.red, container.green, container.blue);
+    let b = (second.red, second.green, second.blue);
     if lum(a) <= lum(b) {
         (a, b)
     } else {
@@ -570,7 +574,7 @@ fn metrolist_pair(img: &image::RgbaImage) -> Pair {
     }
 }
 
-fn extract_art(url: &str) -> Extract {
+fn extract_art(url: &str, is_dark: bool) -> Extract {
     let Some(path) = resolve_art(url) else {
         return Extract::Failed;
     };
@@ -586,7 +590,7 @@ fn extract_art(url: &str) -> Extract {
             return Extract::Failed;
         }
     };
-    Extract::Pair(metrolist_pair(&img))
+    Extract::Pair(metrolist_pair(&img, is_dark))
 }
 
 fn lum(c: Rgb) -> f32 {
@@ -614,9 +618,18 @@ mod tests {
         let seed = select_artwork_seed(&img);
         assert_eq!((seed.red, seed.green, seed.blue), (0xff, 0x00, 0x92));
         assert_eq!(artwork_palette_style(seed), Variant::Vibrant);
-        let got = metrolist_pair(&img);
+        let got = metrolist_pair(&img, true);
         assert_eq!(got, ((0xff, 0x6e, 0xa9), (0xff, 0x88, 0xb5)));
         assert!(lum(got.0) <= lum(got.1));
+    }
+
+    #[test]
+    fn light_terminal_scheme_keeps_accent_pair_dark_enough_to_see() {
+        let img = solid(32, 32, (0xff, 0x00, 0x92));
+        let got = metrolist_pair(&img, false);
+        assert_ne!(got.0, got.1);
+        assert!(lum(got.0) <= lum(got.1));
+        assert!(lum(got.1) < 180.0, "light scheme must stay dark on white: {:?}", got);
     }
 
     #[test]
@@ -673,9 +686,19 @@ mod tests {
             artwork_palette_style(ARTWORK_FALLBACK_SEED),
             Variant::Monochrome
         );
-        let got = metrolist_pair(&img);
+        let got = metrolist_pair(&img, true);
         assert_eq!(got, ((0xd4, 0xd4, 0xd4), (0xff, 0xff, 0xff)));
         assert!(lum(got.0) < lum(got.1));
+    }
+
+    #[test]
+    fn grayscale_cover_on_light_terminal_gets_visible_dark_gray_pair() {
+        let img = solid(16, 16, (128, 128, 128));
+        let got = metrolist_pair(&img, false);
+        assert_eq!(got.0, (got.0 .0, got.0 .0, got.0 .0));
+        assert_eq!(got.1, (got.1 .0, got.1 .0, got.1 .0));
+        assert!(lum(got.0) < lum(got.1));
+        assert!(lum(got.1) < 180.0, "gray ramp must be visible on white: {:?}", got);
     }
 
     #[test]
@@ -685,7 +708,7 @@ mod tests {
             img.put_pixel(0, y, image::Rgba([20, 20, 20, 255]));
         }
         img.put_pixel(1, 0, image::Rgba([20, 60, 140, 255]));
-        let got = metrolist_pair(&img);
+        let got = metrolist_pair(&img, true);
         assert_eq!(got.0, (got.0 .0, got.0 .0, got.0 .0));
         assert_eq!(got.1, (got.1 .0, got.1 .0, got.1 .0));
     }
@@ -694,7 +717,7 @@ mod tests {
     fn transparent_cover_uses_metrolist_fallback_pair() {
         let img = image::RgbaImage::new(16, 16);
         assert_eq!(select_artwork_seed(&img), ARTWORK_FALLBACK_SEED);
-        let got = metrolist_pair(&img);
+        let got = metrolist_pair(&img, true);
         assert_eq!(got, ((0xd4, 0xd4, 0xd4), (0xff, 0xff, 0xff)));
     }
 
@@ -769,7 +792,7 @@ mod tests {
         buf.save(&path).unwrap();
         let url = path.to_str().unwrap().to_string();
 
-        let mut w = CoverWorker::new();
+        let mut w = CoverWorker::new(true);
         w.set_target("k", &url);
         let mut done = false;
         for _ in 0..300 {
@@ -792,7 +815,7 @@ mod tests {
     #[test]
     fn cover_worker_retries_failed_art() {
         let url = "/definitely-not-real/sharkvis-cover.jpg";
-        let mut w = CoverWorker::new();
+        let mut w = CoverWorker::new(true);
         w.set_target("k", url);
         let mut failed = false;
         for _ in 0..300 {
@@ -840,7 +863,7 @@ mod tests {
         let first = make("first.png", (204, 0, 0));
         let late = dir.join("late.png");
 
-        let mut w = CoverWorker::new();
+        let mut w = CoverWorker::new(true);
         w.set_target("first", first.to_str().unwrap());
         let mut done = false;
         for _ in 0..300 {
@@ -904,7 +927,7 @@ mod tests {
         let color = make("color.png", (204, 0, 0), (0, 80, 204));
         let gray = make("gray.png", (8, 8, 8), (248, 248, 248));
 
-        let mut w = CoverWorker::new();
+        let mut w = CoverWorker::new(true);
         w.set_target("color", color.to_str().unwrap());
         let mut old = None;
         for _ in 0..300 {

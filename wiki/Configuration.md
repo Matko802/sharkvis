@@ -40,7 +40,7 @@ panel save automatically when you close it.
         "scroll_anim": "left",
         "text_align": "center",
         "text_size": 1,
-        "text_style": "big ahh",
+        "text_style": "regular",
         "offset_ms": 0,
         "chars": "▁▂▃▄▅▆▇█"
     },
@@ -97,19 +97,24 @@ panel save automatically when you close it.
   sharkvis visualizer picks up the pair.
 - `mpris`: gradient ends derived from the playing track's album cover
   (the active MPRIS player's `mpris:artUrl`, fetched to
-  `~/.cache/sharkvis/covers/`). When `shark-colors` (sharkshell's
-  Material You color engine) is on `PATH`, sharkvis uses its automatic
-  scheme and takes `primary` / `primaryContainer` as the two ends, so
-  colored covers get a coherent Material tonal ramp and black & white
-  covers get a neutral gray ramp. Without it, sharkvis falls back to
-  built-in hue extraction, with the darkest and lightest cover shades as
-  a black & white ramp for colorless covers. Unreadable art is retried
-  instead of being remembered as missing. Whenever playback is paused or
-  stopped, or there is no usable cover (no art URL, or an image that
-  yields no colors), it uses the jefetch colors — the published pair or
-  the built-in pair when jefetch is not running — with no blend.
-  Switching to a track without art, or pausing, drops back to those
-  fallback colors instead of the previous cover's.
+  `~/.cache/sharkvis/covers/`). The theme follows the terminal
+  background (queried with OSC 11 at startup, falling back to
+  `COLORFGBG`, and to dark when neither is available): dark terminals
+  get a dark Material scheme with light accents and light terminals get
+  a light scheme with dark accents, so the bars stay visible on either.
+  When `shark-colors` (sharkshell's Material You color engine) is on
+  `PATH`, sharkvis uses its automatic scheme and takes `primary` /
+  `primaryContainer` as the two ends, so colored covers get a coherent
+  Material tonal ramp and black & white covers get a neutral gray ramp.
+  Without it, sharkvis falls back to built-in hue extraction, with the
+  darkest and lightest cover shades as a black & white ramp for
+  colorless covers. Unreadable art is retried instead of being
+  remembered as missing. Whenever playback is paused or stopped, or
+  there is no usable cover (no art URL, or an image that yields no
+  colors), it uses the jefetch colors — the published pair or the
+  built-in pair when jefetch is not running — with no blend. Switching
+  to a track without art, or pausing, drops back to those fallback
+  colors instead of the previous cover's.
 
 Gradient ends may also be palette indexes like `38;5;196`. Pairs of
 indexes ramp across the 256-color palette between the two ends (per
@@ -135,7 +140,7 @@ gradient from `gradient_low` (left) to `gradient_high` (right).
 | `chars` | Glyph ramp, low to high, shared by every mode: bar symbols, wave and oscilloscope trace cells, big lyric fill, and loading indicators (tools like jefetch mimic these with `chars=sharkvis`) |
 | `text_align` | `"left"` or `"center"` |
 | `text_size` | `1`–`5` scales the letters, `0` means auto fit. An explicit size keeps its scale and slides the visible window with the currently sung word when taller or wider than the screen |
-| `text_style` | `"big ahh"` block letters (default), `"normal"` plain small terminal text with a 50-line window around the current line and surrounding lines forced grey |
+| `text_style` | `"regular"` block letters (default) or `"vim"` plain terminal text with a typewriter effect and fake vim UI. Legacy `"big ahh"`/`"normal"` map to `"regular"` and `"small"` maps to `"vim"` |
 
 `scroll_anim` controls how lyric lines scroll: `left` (default) slides
 horizontally, `top` slides vertically upward, and `instant` switches lines
@@ -166,7 +171,7 @@ loading status (which provider or fallback step is being tried) and a
 progress bar with the step count. Songs with no lyrics anywhere show a
 dimmed `No Lyrics` line instead.
 
-With `"big ahh"` text, when the displayed lyric line changes, the
+With `"regular"` text, when the displayed lyric line changes, the
 previous line slides out while the new line slides in with smoothstep
 easing over 320 ms: `scroll_anim: "left"` scrolls horizontally left,
 `"top"` scrolls vertically upward, and `"instant"` switches lines
@@ -176,10 +181,20 @@ pulse, and glow with wipe), `braccato` (syllable swipe, wave lift,
 wobble shift, and long-word glow), `expressive` (per-glyph wipe, wobble,
 nudge, and glow), `simple` (wipe only), and `none` (no word animation).
 It only applies to lines with word-level timing and can be cycled in
-settings with the `lyrics animation` row. `"normal"` text switches
-lines instantly, keeps the current line centered, and dims unsung
-letters without per-letter glow, lift, or bounce. Empty placeholder and
-`No Lyrics` rows do not animate.
+settings with the `lyrics animation` row. In `"regular"` text, empty
+placeholder and `No Lyrics` rows do not animate.
+
+`"vim"` text shows the current lyric line in a fake vim buffer:
+line-number gutter, `~` fill rows, and a status bar with the mode,
+`lyrics.txt`, provider, line/column, and `All`. The line is typed at the
+real terminal cursor with human-like variable delays (pauses on spaces,
+punctuation, and occasional hesitations). When the lyric line changes,
+the old line is deleted character by character before the new line is
+typed. Each beat pulse on the audio swaps the mode `INSERT` → `NORMAL`
+→ `VISUAL` and swaps the status bar colors; `VISUAL` highlights the
+typed line in reverse video. Empty lines clear the buffer. `"vim"` mode
+does not use the big-letter slide or word-sync animations. The settings
+row shows `Vim` and `Regular`.
 
 ## Lyrics
 

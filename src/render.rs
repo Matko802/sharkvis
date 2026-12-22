@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -81,7 +81,17 @@ pub struct Renderer {
     lyric_seen: bool,
     pub text_left: bool,
     pub text_size: usize,
-    pub text_small: bool,
+    pub text_vim: bool,
+    pub beat: f64,
+    pub vim_line_no: usize,
+    pub cursor: Option<(u16, u16)>,
+    vim_source: Vec<char>,
+    vim_target: Vec<char>,
+    vim_deleting: bool,
+    vim_next_at: Option<Instant>,
+    vim_rng: u64,
+    vim_mode: usize,
+    vim_last_beat: f64,
     pub loading: bool,
     pub loading_status: String,
     pub loading_step: usize,
@@ -99,6 +109,55 @@ fn put_cell(buf: &mut Buffer, x: usize, y: usize, symbol: &str, fg: Color, modif
             cell.bg = Color::Reset;
             cell.modifier = modifier;
         }
+    }
+}
+
+fn put_cell_bg(
+    buf: &mut Buffer,
+    x: usize,
+    y: usize,
+    symbol: &str,
+    fg: Color,
+    bg: Color,
+    modifier: Modifier,
+) {
+    if let (Ok(xx), Ok(yy)) = (u16::try_from(x), u16::try_from(y)) {
+        if let Some(cell) = buf.cell_mut((xx, yy)) {
+            cell.set_symbol(symbol);
+            cell.set_fg(fg);
+            cell.bg = bg;
+            cell.modifier = modifier;
+        }
+    }
+}
+
+fn contrast_fg(c: Color) -> Color {
+    let (r, g, b) = match c {
+        Color::Rgb(r, g, b) => (r, g, b),
+        Color::Indexed(i) => crate::palette::pal_index_rgb(i),
+        Color::Black => (0, 0, 0),
+        Color::Red => (205, 0, 0),
+        Color::Green => (0, 205, 0),
+        Color::Yellow => (205, 205, 0),
+        Color::Blue => (0, 0, 238),
+        Color::Magenta => (205, 0, 205),
+        Color::Cyan => (0, 205, 205),
+        Color::Gray => (229, 229, 229),
+        Color::DarkGray => (127, 127, 127),
+        Color::LightRed => (255, 0, 0),
+        Color::LightGreen => (0, 255, 0),
+        Color::LightYellow => (255, 255, 0),
+        Color::LightBlue => (92, 92, 255),
+        Color::LightMagenta => (255, 0, 255),
+        Color::LightCyan => (0, 255, 255),
+        Color::White => (255, 255, 255),
+        Color::Reset => (128, 128, 128),
+    };
+    let lum = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
+    if lum > 140.0 {
+        Color::Rgb(12, 12, 12)
+    } else {
+        Color::Rgb(250, 250, 250)
     }
 }
 
@@ -487,7 +546,20 @@ impl Renderer {
             lyric_seen: false,
             text_left: false,
             text_size: 1,
-            text_small: false,
+            text_vim: false,
+            beat: 0.0,
+            vim_line_no: 1,
+            cursor: None,
+            vim_source: Vec::new(),
+            vim_target: Vec::new(),
+            vim_deleting: false,
+            vim_next_at: None,
+            vim_rng: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15),
+            vim_mode: 0,
+            vim_last_beat: 0.0,
             loading: false,
             loading_status: String::new(),
             loading_step: 0,
@@ -669,6 +741,24 @@ impl Renderer {
             }
         }
         let text_changed = self.text != text;
+        if self.text_vim {
+            let target: Vec<char> = entries
+                .iter()
+                .find(|(_, cur, _)| *cur)
+                .or_else(|| entries.first())
+                .map(|(s, _, _)| s.chars().take(512).collect())
+                .unwrap_or_default();
+            self.set_vim_target(target);
+        } else if !self.vim_source.is_empty()
+            || !self.vim_target.is_empty()
+            || self.vim_deleting
+            || self.vim_next_at.is_some()
+        {
+            self.vim_source.clear();
+            self.vim_target.clear();
+            self.vim_deleting = false;
+            self.vim_next_at = None;
+        }
         if self.text != text
             || self.text_dim != dim
             || self.text_cells != cells
@@ -677,7 +767,7 @@ impl Renderer {
             if text_changed
                 && self.mode == RenderMode::Lyrics
                 && self.lyric_seen
-                && !self.text_small
+                && !self.text_vim
                 && !self.text_instant
                 && scrollable_row(&self.text, self.focus)
                 && scrollable_row(&text, focus)
@@ -700,7 +790,135 @@ impl Renderer {
     }
 
     pub fn lyrics_scrolling(&self) -> bool {
-        !self.text_small && !self.text_instant && self.transition.is_some()
+        !self.text_vim && !self.text_instant && self.transition.is_some()
+    }
+
+    pub fn vim_animating(&self) -> bool {
+        if !self.text_vim {
+            return false;
+        }
+        self.vim_deleting
+            || self.vim_source != self.vim_target
+            || self.vim_next_at.is_some()
+            || ((self.beat >= 0.5) != (self.vim_last_beat >= 0.5))
+    }
+
+    fn set_vim_target(&mut self, target: Vec<char>) {
+        if target == self.vim_target {
+            if self.vim_source == self.vim_target {
+                self.vim_deleting = false;
+                self.vim_next_at = None;
+            }
+            return;
+        }
+        self.vim_target = target;
+        if self.vim_source == self.vim_target {
+            self.vim_deleting = false;
+            self.vim_next_at = None;
+        } else if !self.vim_source.is_empty() {
+            if !self.vim_deleting {
+                self.vim_deleting = true;
+                self.vim_next_at = None;
+            }
+        } else {
+            self.vim_deleting = false;
+            self.vim_next_at = None;
+        }
+    }
+
+    fn vim_rand(&mut self) -> u64 {
+        self.vim_rng = self
+            .vim_rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.vim_rng >> 33
+    }
+
+    fn vim_rand_range(&mut self, lo: u64, hi: u64) -> u64 {
+        if hi <= lo {
+            return lo;
+        }
+        lo + self.vim_rand() % (hi - lo + 1)
+    }
+
+    fn vim_typing_delay(&mut self, typed: Option<char>) -> Duration {
+        let mut ms = self.vim_rand_range(28, 79);
+        if let Some(c) = typed {
+            if c == ' ' {
+                ms += 18;
+            }
+            if matches!(
+                c,
+                ',' | '.' | '!' | '?' | ';' | ':' | '-' | '\'' | '"' | '…' | '—' | '–'
+            ) {
+                ms += self.vim_rand_range(110, 190);
+            }
+        }
+        if self.vim_rand() % 23 == 0 {
+            ms += self.vim_rand_range(110, 250);
+        }
+        Duration::from_millis(ms)
+    }
+
+    fn vim_delete_delay(&mut self) -> Duration {
+        let mut ms = self.vim_rand_range(14, 40);
+        if self.vim_rand() % 13 == 0 {
+            ms += 60;
+        }
+        Duration::from_millis(ms)
+    }
+
+    fn advance_vim(&mut self, now: Instant) {
+        if self.vim_source == self.vim_target && !self.vim_deleting {
+            self.vim_next_at = None;
+            return;
+        }
+        let Some(due) = self.vim_next_at else {
+            let ms = if self.vim_deleting && !self.vim_source.is_empty() {
+                self.vim_delete_delay().as_millis() as u64
+            } else {
+                self.vim_rand_range(160, 340)
+            };
+            self.vim_next_at = Some(now + Duration::from_millis(ms));
+            return;
+        };
+        if now < due {
+            return;
+        }
+        if self.vim_deleting {
+            self.vim_source.pop();
+            if self.vim_source.is_empty() {
+                self.vim_deleting = false;
+                if self.vim_source == self.vim_target {
+                    self.vim_next_at = None;
+                    return;
+                }
+                let ms = self.vim_rand_range(160, 340);
+                self.vim_next_at = Some(now + Duration::from_millis(ms));
+                return;
+            }
+            if self.vim_source == self.vim_target {
+                self.vim_deleting = false;
+                self.vim_next_at = None;
+                return;
+            }
+            let d = self.vim_delete_delay();
+            self.vim_next_at = Some(now + d);
+            return;
+        }
+        let idx = self.vim_source.len();
+        if idx < self.vim_target.len() {
+            let c = self.vim_target[idx];
+            self.vim_source.push(c);
+            if self.vim_source == self.vim_target {
+                self.vim_next_at = None;
+                return;
+            }
+            let d = self.vim_typing_delay(Some(c));
+            self.vim_next_at = Some(now + d);
+            return;
+        }
+        self.vim_next_at = None;
     }
 
     pub fn set_wave(&mut self, sample_rate: u32) {
@@ -1362,16 +1580,17 @@ impl Renderer {
     }
 
     fn draw_lyrics_mode(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
+        self.cursor = None;
         if self.loading {
             self.draw_spinner(x_start, region_w, buf);
         } else {
             self.spin_t0 = None;
-            if self.text_small {
-                self.draw_small_text(x_start, region_w, buf);
+            if self.text_vim {
+                self.draw_vim(x_start, region_w, buf);
             } else {
                 self.draw_text(x_start, region_w, buf);
+                self.draw_provider_label(x_start, region_w, buf);
             }
-            self.draw_provider_label(x_start, region_w, buf);
         }
     }
 
@@ -1406,106 +1625,128 @@ impl Renderer {
         }
     }
 
-    fn draw_small_text(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
+    fn draw_vim(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
         let rows = self.rows;
         if rows == 0 || region_w == 0 {
+            self.cursor = None;
             return;
         }
+        let now = Instant::now();
+        self.advance_vim(now);
+        if self.beat >= 0.5 && self.vim_last_beat < 0.5 {
+            self.vim_mode = (self.vim_mode + 1) % 3;
+        }
+        self.vim_last_beat = self.beat;
         self.clear_region(buf, x_start, region_w);
         self.row_colors();
-        self.transition = None;
-        let text = std::mem::take(&mut self.text);
-        let cells = std::mem::take(&mut self.text_cells);
-        let focus = self.focus;
-        self.draw_small_text_content(x_start, region_w, buf, &text, &cells, focus);
-        self.text = text;
-        self.text_cells = cells;
-    }
-
-    fn draw_small_text_content(
-        &mut self,
-        x_start: usize,
-        region_w: usize,
-        buf: &mut Buffer,
-        text: &[char],
-        anim_cells: &[AnimCell],
-        focus: usize,
-    ) {
-        let rows = self.rows;
-        let cols = self.cols;
-        if text.is_empty() {
+        let x_end = (x_start + region_w).min(self.cols);
+        if x_start >= x_end {
+            self.cursor = None;
             return;
         }
-        let mut paras: Vec<(usize, usize)> = Vec::new();
-        let mut start = 0;
-        for (i, c) in text.iter().enumerate() {
-            if *c == '\n' {
-                paras.push((start, i));
-                start = i + 1;
-            }
-        }
-        paras.push((start, text.len()));
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        for (ps, pe) in paras {
-            if ps >= pe {
-                spans.push((ps, ps));
-                continue;
-            }
-            let mut k = ps;
-            while k < pe {
-                let mut cells = 0usize;
-                let mut end = k;
-                while end < pe {
-                    let cw = Self::cell_width(text[end]);
-                    if end > k && cells + cw > region_w {
-                        break;
-                    }
-                    cells += cw;
-                    end += 1;
-                }
-                if end == k {
-                    end = k + 1;
-                }
-                spans.push((k, end));
-                k = end;
-            }
-        }
-        let x_end = (x_start + region_w).min(cols);
-        let cur_span = spans
-            .iter()
-            .position(|&(s, e)| focus >= s && (focus < e || (s == e && focus == s)))
-            .unwrap_or(0);
-        let center = rows.saturating_sub(1) / 2;
-        let first_idx = cur_span as isize - center as isize;
+        let has_status = rows >= 2;
+        let text_rows = if has_status { rows - 1 } else { rows };
+        let line_fg = self.row_col[0];
+        let visual = self.vim_mode == 2;
+        let number = format!("{:>4} ", self.vim_line_no);
+        let gutter_w: usize = number.chars().map(Self::cell_width).sum();
         let mut enc = [0u8; 4];
-        for slot in 0..rows {
-            let idx = first_idx + slot as isize;
-            if idx < 0 || idx >= spans.len() as isize {
-                continue;
+        let mut gx = x_start;
+        for c in number.chars() {
+            let w = Self::cell_width(c);
+            if gx + w > x_end {
+                break;
             }
-            let y = slot;
-            let (s, e) = spans[idx as usize];
-            let line = &text[s..e];
-            let cells: usize = line.iter().map(|&c| Self::cell_width(c)).sum();
-            let x0 = if self.text_left {
-                x_start
+            let sym = c.encode_utf8(&mut enc);
+            put_cell(buf, gx, 0, sym, line_fg, Modifier::DIM);
+            gx += w;
+        }
+        for y in 1..text_rows {
+            put_cell(buf, x_start, y, "~", self.row_col[y], Modifier::DIM);
+        }
+        let x_text_start = (x_start + gutter_w).min(x_end);
+        let avail = x_end.saturating_sub(x_text_start);
+        let typed = self.vim_source.len();
+        let scroll = if avail > 0 && typed >= avail {
+            typed - avail + 1
+        } else {
+            0
+        };
+        let mut cx = x_text_start;
+        for &c in self.vim_source.iter().skip(scroll) {
+            let w = Self::cell_width(c);
+            if cx + w > x_end {
+                break;
+            }
+            let modifier = if visual {
+                Modifier::REVERSED
             } else {
-                x_start + region_w.saturating_sub(cells) / 2
+                Modifier::empty()
             };
-            let mut cx = x0;
-            for (off, c) in line.iter().enumerate() {
-                let w = Self::cell_width(*c);
-                if cx >= x_end {
+            let sym = c.encode_utf8(&mut enc);
+            put_cell(buf, cx, 0, sym, line_fg, modifier);
+            cx += w;
+        }
+        let cursor_x = if avail == 0 {
+            x_text_start.saturating_sub(1)
+        } else {
+            (x_text_start + typed.saturating_sub(scroll)).min(x_end - 1)
+        };
+        self.cursor = Some((cursor_x.min(u16::MAX as usize) as u16, 0));
+        if has_status {
+            let y = rows - 1;
+            let (bar_bg, block_bg) = if self.vim_mode % 2 == 0 {
+                (self.row_col[rows - 1], self.row_col[0])
+            } else {
+                (self.row_col[0], self.row_col[rows - 1])
+            };
+            let bar_fg = contrast_fg(bar_bg);
+            let block_fg = contrast_fg(block_bg);
+            for x in x_start..x_end {
+                put_cell_bg(buf, x, y, " ", bar_fg, bar_bg, Modifier::empty());
+            }
+            let mode = match self.vim_mode {
+                0 => " INSERT ",
+                1 => " NORMAL ",
+                _ => " VISUAL ",
+            };
+            let mut sx = x_start;
+            for c in mode.chars() {
+                let w = Self::cell_width(c);
+                if sx + w > x_end {
                     break;
                 }
-                if cx + w <= x_end {
-                    let cell = anim_cells.get(s + off).copied().unwrap_or_default();
-                    let modifier = cell_modifier(cell);
-                    let fg = self.row_col[y];
-                    let sym = c.encode_utf8(&mut enc);
-                    put_cell(buf, cx, y, sym, fg, modifier);
+                let sym = c.encode_utf8(&mut enc);
+                put_cell_bg(buf, sx, y, sym, block_fg, block_bg, Modifier::BOLD);
+                sx += w;
+            }
+            sx += 1;
+            for c in "lyrics.txt".chars() {
+                let w = Self::cell_width(c);
+                if sx + w > x_end {
+                    break;
                 }
-                cx += w;
+                let sym = c.encode_utf8(&mut enc);
+                put_cell_bg(buf, sx, y, sym, bar_fg, bar_bg, Modifier::empty());
+                sx += w;
+            }
+            let provider = provider_label(self.lyric_provider.trim());
+            let col = typed + 1;
+            let right = if provider.is_empty() {
+                format!("{},{}  All", self.vim_line_no, col)
+            } else {
+                format!("{}  {},{}  All", provider, self.vim_line_no, col)
+            };
+            let right_w: usize = right.chars().map(Self::cell_width).sum();
+            let mut rx = x_end.saturating_sub(right_w).max(x_start);
+            for c in right.chars() {
+                let w = Self::cell_width(c);
+                if rx + w > x_end {
+                    break;
+                }
+                let sym = c.encode_utf8(&mut enc);
+                put_cell_bg(buf, rx, y, sym, bar_fg, bar_bg, Modifier::empty());
+                rx += w;
             }
         }
     }
@@ -2023,6 +2264,7 @@ impl Renderer {
     }
 
     pub fn draw(&mut self, values: &[f64], buf: &mut Buffer) {
+        self.cursor = None;
         let region = self.cols.saturating_sub(self.x_off);
         if region == 0 {
             return;
@@ -2046,6 +2288,7 @@ impl Renderer {
         _per_ch_r: usize,
         buf: &mut Buffer,
     ) {
+        self.cursor = None;
         let region = self.cols.saturating_sub(self.x_off);
         if region == 0 {
             return;
@@ -2122,8 +2365,6 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use ratatui::style::{Color, Modifier};
-
-    use crate::lyric_anim::STATE_TRANSITION;
 
     fn blank(r: &Renderer) -> Buffer {
         Buffer::empty(Rect::new(0, 0, r.cols as u16, r.rows as u16))
@@ -2438,308 +2679,194 @@ mod tests {
         );
     }
 
-    #[test]
-    fn no_lyrics_row_is_not_dimmed() {
-        let mut r = Renderer::new(24, 80, 2, 1, 8);
-        r.grad_lo = 0x000000;
-        r.grad_hi = 0xffffff;
-        r.set_rich(&[("No Lyrics".to_string(), false)]);
-        r.text_small = true;
-        let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        assert!(
-            buf.content.iter().all(|c| !c.modifier.contains(Modifier::DIM)),
-            "inactive lone row must stay bright"
-        );
+    fn vim_step(r: &mut Renderer) {
+        r.vim_next_at = Some(Instant::now() - Duration::from_secs(1));
+        r.advance_vim(Instant::now());
+        if r.vim_source != r.vim_target {
+            r.vim_next_at = Some(Instant::now() + Duration::from_secs(3600));
+        }
+    }
+
+    fn vim_finish(r: &mut Renderer) {
+        for _ in 0..80 {
+            if r.vim_source == r.vim_target && !r.vim_deleting {
+                break;
+            }
+            vim_step(r);
+        }
+        r.vim_next_at = None;
     }
 
     #[test]
-    fn small_text_draws_plain_centered_line() {
+    fn vim_typewriter_reveals_characters_progressively() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
-        r.set_text("Hi there");
-        r.text_small = true;
+        r.text_vim = true;
+        r.set_anim_cells(&[("Hi there".to_string(), true, Vec::new())]);
+        assert!(r.vim_source.is_empty());
+        assert_eq!(r.vim_target, "Hi there".chars().collect::<Vec<_>>());
+        assert!(r.vim_animating());
+        vim_step(&mut r);
+        assert_eq!(r.vim_source, vec!['H']);
+        assert!(r.vim_animating());
         let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        let row = row_text(&buf, 11);
-        assert_eq!(
-            row.find("Hi there"),
-            Some(36),
-            "8-char line centers at col 36 row 11, got {:?}",
-            row
-        );
+        r.draw_vim(0, 80, &mut buf);
+        let row = row_text(&buf, 0);
+        assert!(row.contains('H'));
+        assert!(!row.contains("Hi there"));
+        vim_finish(&mut r);
+        assert_eq!(r.vim_source, "Hi there".chars().collect::<Vec<_>>());
+        assert!(!r.vim_animating());
+        let mut buf = blank(&r);
+        r.draw_vim(0, 80, &mut buf);
+        let row = row_text(&buf, 0);
+        assert_eq!(row.find("Hi there"), Some(5));
+        assert_eq!(r.cursor, Some((13, 0)));
         let block = r.render_glyph(8).to_string();
-        assert!(
-            !buf.content.iter().any(|c| c.symbol() == block),
-            "small mode must not use block glyphs"
-        );
+        assert!(!buf.content.iter().any(|c| c.symbol() == block));
     }
 
     #[test]
-    fn small_text_keeps_current_line_centered_with_short_context() {
+    fn vim_typewriter_human_delays() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
-        r.set_rich(&[
-            ("first".to_string(), true),
-            ("second".to_string(), false),
-            ("third".to_string(), false),
-        ]);
-        r.text_small = true;
-        let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        assert!(row_text(&buf, 11).contains("first"));
-        assert!(row_text(&buf, 12).contains("second"));
-        assert!(row_text(&buf, 13).contains("third"));
-        assert!(row_text(&buf, 10).trim().is_empty());
-        r.set_rich(&[
-            ("first".to_string(), false),
-            ("second".to_string(), false),
-            ("third".to_string(), true),
-        ]);
-        let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        assert!(row_text(&buf, 11).contains("third"));
-        assert!(row_text(&buf, 10).contains("second"));
-        assert!(row_text(&buf, 9).contains("first"));
-        assert!(row_text(&buf, 12).trim().is_empty());
+        r.text_vim = true;
+        r.set_anim_cells(&[("abc".to_string(), true, Vec::new())]);
+        let now = Instant::now();
+        r.advance_vim(now);
+        let due = r.vim_next_at.expect("reaction delay scheduled");
+        let ms = due.duration_since(now).as_millis();
+        assert!((160..=340).contains(&ms), "initial reaction {ms}ms");
+        r.advance_vim(due);
+        assert_eq!(r.vim_source.len(), 1);
+        let due2 = r.vim_next_at.expect("typing delay scheduled");
+        let ms2 = due2.duration_since(due).as_millis();
+        assert!((28..=329).contains(&ms2), "typing delay {ms2}ms");
     }
 
     #[test]
-    fn small_text_greys_context_lines() {
+    fn vim_line_change_deletes_old_line_before_typing_new() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
-        r.grad_lo = 0x000000;
+        r.text_vim = true;
+        r.set_anim_cells(&[("old words".to_string(), true, Vec::new())]);
+        vim_finish(&mut r);
+        let mut old_buf = blank(&r);
+        r.draw_vim(0, 80, &mut old_buf);
+        assert!(row_text(&old_buf, 0).contains("old words"));
+        r.set_anim_cells(&[("new words".to_string(), true, Vec::new())]);
+        assert!(r.vim_deleting);
+        assert_eq!(r.vim_source, "old words".chars().collect::<Vec<_>>());
+        assert!(r.vim_animating());
+        vim_step(&mut r);
+        assert_eq!(r.vim_source.len(), 8);
+        let mut buf = blank(&r);
+        r.draw_vim(0, 80, &mut buf);
+        let row = row_text(&buf, 0);
+        assert!(row.contains("old word"));
+        assert!(!row.contains("new"));
+        vim_finish(&mut r);
+        assert_eq!(r.vim_source, "new words".chars().collect::<Vec<_>>());
+        let mut buf = blank(&r);
+        r.draw_vim(0, 80, &mut buf);
+        let row = row_text(&buf, 0);
+        assert!(row.contains("new words"));
+        assert!(!row.contains("old"));
+    }
+
+    #[test]
+    fn vim_layout_gutter_status_and_cursor() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.text_vim = true;
+        r.vim_line_no = 7;
+        r.lyric_provider = "musixmatch".to_string();
+        r.set_anim_cells(&[("Hi there".to_string(), true, Vec::new())]);
+        vim_finish(&mut r);
+        let mut buf = blank(&r);
+        r.draw_vim(0, 80, &mut buf);
+        let top = row_text(&buf, 0);
+        assert_eq!(top.find("Hi there"), Some(5), "line starts after 5-cell gutter");
+        assert!(top.trim_start().starts_with('7'));
+        assert_eq!(r.cursor, Some((13, 0)));
+        assert_eq!(row_text(&buf, 1).chars().next(), Some('~'));
+        let bar = row_text(&buf, 23);
+        assert!(bar.contains("INSERT"));
+        assert!(bar.contains("lyrics.txt"));
+        assert!(bar.contains("7,9"));
+        assert!(bar.contains("All"));
+        assert!(bar.contains("Musixmatch"));
+    }
+
+    #[test]
+    fn vim_beat_cycles_modes_and_swaps_colors() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.grad_lo = 0;
         r.grad_hi = 0xffffff;
-        r.set_rich(&[
-            ("yesterday".to_string(), false),
-            ("here".to_string(), true),
-            ("tomorrow".to_string(), false),
-        ]);
-        r.text_small = true;
+        r.text_vim = true;
+        r.set_anim_cells(&[("Hi".to_string(), true, Vec::new())]);
+        vim_finish(&mut r);
+        r.beat = 0.0;
         let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        assert!(row_text(&buf, 10).contains("yesterday"));
-        assert!(row_text(&buf, 11).contains("here"));
-        assert!(row_text(&buf, 12).contains("tomorrow"));
-        for y in [10usize, 12] {
-            let mut seen = false;
-            for x in 0..r.cols {
-                let c = &buf[(x as u16, y as u16)];
-                if c.symbol() != " " {
-                    seen = true;
-                    assert_eq!(c.fg, r.row_col[y]);
-                    assert_eq!(c.modifier, Modifier::DIM, "context line is faint");
-                }
-            }
-            assert!(seen);
-        }
-        for x in 0..r.cols {
-            let c = &buf[(x as u16, 11u16)];
-            if c.symbol() != " " {
-                assert_eq!(c.fg, r.row_col[11]);
-                assert_eq!(c.modifier, Modifier::empty(), "current line keeps full style");
-            }
+        r.draw_vim(0, 80, &mut buf);
+        assert_eq!(r.vim_mode, 0);
+        assert!(row_text(&buf, 23).contains("INSERT"));
+        assert_eq!(buf[(40, 23)].bg, r.row_col[23]);
+        r.beat = 0.9;
+        assert!(r.vim_animating());
+        let mut buf = blank(&r);
+        r.draw_vim(0, 80, &mut buf);
+        assert_eq!(r.vim_mode, 1);
+        assert!(row_text(&buf, 23).contains("NORMAL"));
+        assert_eq!(buf[(40, 23)].bg, r.row_col[0]);
+        r.beat = 0.2;
+        assert!(r.vim_animating());
+        let mut buf = blank(&r);
+        r.draw_vim(0, 80, &mut buf);
+        assert_eq!(r.vim_mode, 1, "falling edge must not advance");
+        r.beat = 0.7;
+        let mut buf = blank(&r);
+        r.draw_vim(0, 80, &mut buf);
+        assert_eq!(r.vim_mode, 2);
+        assert!(row_text(&buf, 23).contains("VISUAL"));
+        assert_eq!(buf[(40, 23)].bg, r.row_col[23]);
+        let top = row_text(&buf, 0);
+        let x0 = top.find("Hi").expect("typed line visible");
+        for i in 0..2usize {
+            assert_eq!(buf[((x0 + i) as u16, 0u16)].modifier, Modifier::REVERSED);
         }
     }
 
     #[test]
-    fn small_text_marks_word_progress() {
-        let mut r = Renderer::new(24, 80, 2, 1, 8);
-        r.set_rich_rows(&[("one two three".to_string(), true, 4, 4, 7)]);
-        r.text_small = true;
+    fn vim_empty_line_shows_gutter_tildes_and_status() {
+        let mut r = Renderer::new(6, 30, 2, 1, 8);
+        r.text_vim = true;
+        r.set_anim_cells(&[("".to_string(), true, Vec::new())]);
         let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        let row = row_text(&buf, 11);
-        let x0 = row.find("one two three").expect("line must be visible");
-        assert!(row.contains("one ") && row.contains("two") && row.contains(" three"));
-        for i in 0..13usize {
-            let c = &buf[((x0 + i) as u16, 11u16)];
-            let want = if i < 7 {
-                Modifier::empty()
-            } else {
-                Modifier::DIM
-            };
-            assert_eq!(c.modifier, want, "word progress at {}", i);
-        }
-        assert!(
-            buf.content.iter().all(|c| !c.modifier.contains(Modifier::UNDERLINED)),
-            "lyrics must not underline words"
-        );
+        r.draw_vim(0, 30, &mut buf);
+        assert_eq!(r.cursor, Some((5, 0)));
+        assert_eq!(row_text(&buf, 0).find(|c: char| c.is_ascii_digit()), Some(3));
+        assert_eq!(row_text(&buf, 1).chars().next(), Some('~'));
+        let bar = row_text(&buf, 5);
+        assert!(bar.contains("INSERT"));
+        assert!(bar.contains("1,1"));
     }
 
     #[test]
-    fn small_text_applies_anim_row_states() {
-        let mut r = Renderer::new(24, 80, 2, 1, 8);
-        r.grad_lo = 0x000000;
-        r.grad_hi = 0xffffff;
-        r.set_anim_rows(&[
-            ("yesterday".to_string(), false, vec![0; 9]),
-            ("bright".to_string(), true, vec![1, 2]),
-            ("tomorrow".to_string(), false, vec![0; 8]),
-        ]);
-        r.text_small = true;
-        let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        assert!(row_text(&buf, 10).contains("yesterday"));
-        assert!(row_text(&buf, 11).contains("bright"));
-        assert!(row_text(&buf, 12).contains("tomorrow"));
-        for y in [10usize, 12] {
-            let mut seen = false;
-            for x in 0..r.cols {
-                let c = &buf[(x as u16, y as u16)];
-                if c.symbol() != " " {
-                    seen = true;
-                    assert_eq!(c.modifier, Modifier::DIM, "context line is faint at {}", y);
-                }
-            }
-            assert!(seen);
-        }
-        let row = row_text(&buf, 11);
-        let x0 = row.find("bright").expect("current line must be visible");
-        for i in 0..6usize {
-            let c = &buf[((x0 + i) as u16, 11u16)];
-            let want = if i == 0 {
-                Modifier::DIM
-            } else {
-                Modifier::empty()
-            };
-            assert_eq!(c.modifier, want, "animation state at {}", i);
-        }
-        assert!(
-            buf.content.iter().all(|c| !c.modifier.contains(Modifier::UNDERLINED)),
-            "lyrics must not underline words"
-        );
-    }
-
-    #[test]
-    fn small_text_ignores_cell_glow_and_motion() {
-        let mut r = Renderer::new(24, 80, 2, 1, 8);
-        r.grad_lo = 0x000000;
-        r.grad_hi = 0x000000;
-        let glow = AnimCell {
-            state: STATE_LIT,
-            glow: 0.4,
-            pulse: 0.5,
-            lift: 1.0,
-            active: 1.0,
-            shift: 1.0,
-            ..AnimCell::default()
-        };
+    fn vim_long_line_scrolls_to_keep_cursor_visible() {
+        let mut r = Renderer::new(10, 20, 2, 1, 8);
+        r.text_vim = true;
         r.set_anim_cells(&[(
-            "hit".to_string(),
+            "abcdefghijklmnopqrstuvwxyz".to_string(),
             true,
-            vec![glow, AnimCell::default(), AnimCell::default()],
+            Vec::new(),
         )]);
-        r.text_small = true;
+        vim_finish(&mut r);
         let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        let row = row_text(&buf, 11);
-        let x0 = row.find("hit").expect("line must be visible");
-        for i in 0..3usize {
-            let c = &buf[((x0 + i) as u16, 11u16)];
-            assert_eq!(c.modifier, Modifier::empty());
-            assert_eq!(c.fg, r.row_col[11], "small letters must not brighten");
-        }
-    }
-
-    #[test]
-    fn small_text_keeps_letters_unboosted() {
-        let mut r = Renderer::new(24, 80, 2, 1, 8);
-        r.grad_lo = 0;
-        r.grad_hi = 0;
-        let sung = AnimCell {
-            state: STATE_TRANSITION,
-            pulse: 0.5,
-            glow: 0.4,
-            band: 0.5,
-            ..AnimCell::default()
-        };
-        r.set_anim_cells(&[(
-            "ab".to_string(),
-            true,
-            vec![sung, AnimCell::with_state(STATE_UNLIT)],
-        )]);
-        r.text_small = true;
-        let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        let row = row_text(&buf, 11);
-        let x0 = row.find("ab").expect("line must be visible");
-        let base = r.row_col[11];
-        let next = &buf[((x0 + 1) as u16, 11u16)];
-        assert_eq!(next.fg, base, "unsung letter must not get brighter");
-        assert_eq!(next.modifier, Modifier::DIM);
-        assert_eq!(buf[(x0 as u16, 11u16)].fg, base);
-    }
-
-    #[test]
-    fn active_syllable_leaves_unsung_letters_dim() {
-        let mut r = Renderer::new(24, 80, 2, 1, 8);
-        r.grad_lo = 0;
-        r.grad_hi = 0;
-        let sung = AnimCell::with_state(STATE_LIT);
-        let ahead = AnimCell {
-            state: STATE_UNLIT,
-            active: 1.0,
-            pulse: 0.5,
-            glow: 0.5,
-            band: 0.5,
-            ..AnimCell::default()
-        };
-        r.set_anim_cells(&[("ab".to_string(), true, vec![sung, ahead])]);
-        r.text_small = true;
-        let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        let find = |ch: &str| -> (u16, u16) {
-            for y in 0..r.rows as u16 {
-                for x in 0..r.cols as u16 {
-                    if buf[(x, y)].symbol() == ch {
-                        return (x, y);
-                    }
-                }
-            }
-            panic!("symbol {ch} must be visible");
-        };
-        let (ax, ay) = find("a");
-        let (bx, by) = find("b");
-        assert_eq!(buf[(ax, ay)].modifier, Modifier::empty());
-        assert_eq!(buf[(bx, by)].modifier, Modifier::DIM);
-        assert_eq!(buf[(bx, by)].fg, r.row_col[ay as usize]);
-    }
-
-    #[test]
-    fn line_synced_basic_highlight_is_static() {
-        let mut r = Renderer::new(24, 80, 2, 1, 8);
-        r.grad_lo = 0;
-        r.grad_hi = 0;
-        let len = "plain line".chars().count();
-        r.set_anim_cells(&[
-            ("prev".to_string(), false, Vec::new()),
-            ("plain line".to_string(), true, vec![AnimCell::default(); len]),
-            ("next".to_string(), false, Vec::new()),
-        ]);
-        r.text_small = true;
-        let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        let text_rows: Vec<usize> = (0..r.rows)
-            .filter(|&y| {
-                let t = row_text(&buf, y);
-                !t.trim().is_empty()
-            })
-            .collect();
-        assert_eq!(text_rows.len(), 3, "each lyric line occupies one static row");
-        let cur = text_rows[1];
-        let row = row_text(&buf, cur);
-        let x0 = row.find("plain line").expect("current line must be visible");
-        for i in 0..len {
-            let c = &buf[((x0 + i) as u16, cur as u16)];
-            assert_eq!(c.modifier, Modifier::empty());
-            assert_eq!(c.fg, r.row_col[cur]);
-        }
-        for &y in [text_rows[0], text_rows[2]].iter() {
-            for x in 0..r.cols as u16 {
-                let c = &buf[(x, y as u16)];
-                if c.symbol() != " " {
-                    assert_eq!(c.modifier, Modifier::DIM);
-                }
-            }
-        }
+        r.draw_vim(0, 20, &mut buf);
+        let (cx, cy) = r.cursor.expect("cursor set");
+        assert!(cx < 20);
+        assert_eq!(cy, 0);
+        let top = row_text(&buf, 0);
+        assert!(top.contains('z'));
+        assert!(!top.contains("abc"));
+        assert!(!r.vim_animating());
     }
 
     #[test]
@@ -2777,86 +2904,21 @@ mod tests {
     }
 
     #[test]
-    fn small_text_ignores_active_cell_motion() {
-        let mut r = Renderer::new(24, 80, 2, 1, 8);
-        r.grad_lo = 0;
-        r.grad_hi = 0;
-        r.set_text("A");
-        r.text_small = true;
-        let mut still = blank(&r);
-        r.draw_small_text(0, 80, &mut still);
-        let lifted = AnimCell {
-            state: STATE_LIT,
-            active: 1.0,
-            ..AnimCell::default()
-        };
-        r.set_anim_cells(&[("A".to_string(), true, vec![lifted])]);
-        let mut moving = blank(&r);
-        r.draw_small_text(0, 80, &mut moving);
-        assert_eq!(still, moving, "small letters must not lift or bounce");
-    }
-
-    #[test]
-    fn lyric_change_scrolls_small_text() {
-        let mut r = Renderer::new(24, 80, 2, 1, 8);
-        r.mode = RenderMode::Lyrics;
-        r.text_small = true;
-        r.grad_lo = 0;
-        r.grad_hi = 0;
-        r.set_anim_cells(&[(
-            "old words".to_string(),
-            true,
-            vec![AnimCell::default(); 9],
-        )]);
-        assert!(!r.lyrics_scrolling());
-        let mut old_buf = blank(&r);
-        r.draw_small_text(0, 80, &mut old_buf);
-        assert!((0..r.rows).any(|y| row_text(&old_buf, y).contains("old words")));
-        r.set_anim_cells(&[(
-            "new words".to_string(),
-            true,
-            vec![AnimCell::default(); 9],
-        )]);
-        assert!(!r.lyrics_scrolling(), "normal style switches lines without slide animation");
+    fn vim_empty_target_deletes_line() {
+        let mut r = Renderer::new(10, 40, 2, 1, 8);
+        r.text_vim = true;
+        r.set_anim_cells(&[("bye".to_string(), true, Vec::new())]);
+        vim_finish(&mut r);
+        r.set_anim_cells(&[("".to_string(), true, Vec::new())]);
+        assert!(r.vim_deleting);
+        assert!(r.vim_animating());
+        vim_finish(&mut r);
+        assert!(r.vim_source.is_empty());
+        assert!(!r.vim_deleting);
+        assert!(!r.vim_animating());
         let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        let rows: Vec<String> = (0..r.rows).map(|y| row_text(&buf, y)).collect();
-        assert!(rows.iter().all(|s| !s.contains("old words")));
-        assert!(rows.iter().any(|s| s.contains("new words")));
-    }
-
-    #[test]
-    fn small_text_windows_tall_context_around_current() {
-        let mut r = Renderer::new(24, 80, 2, 1, 8);
-        r.mode = RenderMode::Lyrics;
-        r.text_small = true;
-        r.grad_lo = 0;
-        r.grad_hi = 0;
-        let entries = |cur: usize| -> Vec<(String, bool, Vec<AnimCell>)> {
-            (0..50)
-                .map(|i| {
-                    (
-                        format!("line {:02}", i),
-                        i == cur,
-                        vec![AnimCell::default(); 7],
-                    )
-                })
-                .collect()
-        };
-        r.set_anim_cells(&entries(25));
-        let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        assert!(row_text(&buf, 11).contains("line 25"));
-        assert!(row_text(&buf, 10).contains("line 24"));
-        assert!(row_text(&buf, 12).contains("line 26"));
-        assert!(row_text(&buf, 0).contains("line 14"));
-        r.set_anim_cells(&entries(26));
-        let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        assert!(row_text(&buf, 11).contains("line 26"));
-        assert!(row_text(&buf, 10).contains("line 25"));
-        assert!(row_text(&buf, 12).contains("line 27"));
-        assert!(row_text(&buf, 0).contains("line 15"));
+        r.draw_vim(0, 40, &mut buf);
+        assert!(!row_text(&buf, 0).contains("bye"));
     }
 
     #[test]
@@ -2920,7 +2982,6 @@ mod tests {
     fn lyric_scroll_ignores_empty_and_no_lyrics_rows() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.mode = RenderMode::Lyrics;
-        r.text_small = false;
         r.set_anim_cells(&[("No Lyrics".to_string(), false, Vec::new())]);
         r.set_anim_cells(&[("old".to_string(), true, vec![AnimCell::default(); 3])]);
         assert!(!r.lyrics_scrolling());
@@ -2972,58 +3033,22 @@ mod tests {
     }
 
     #[test]
-    fn small_text_follows_the_row_gradient() {
+    fn vim_text_uses_row_gradient_color() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.grad_idx = Some(("34".to_string(), "36".to_string()));
         r.grad_amt = 2;
-        r.set_rich(&[
-            ("yesterday".to_string(), false),
-            ("here".to_string(), true),
-            ("tomorrow".to_string(), false),
-        ]);
-        r.text_small = true;
+        r.text_vim = true;
+        r.set_anim_cells(&[("here".to_string(), true, Vec::new())]);
+        vim_finish(&mut r);
         let mut buf = blank(&r);
-        r.draw_small_text(0, 80, &mut buf);
-        assert_eq!(r.row_col[10], Color::Cyan);
-        assert_eq!(r.row_col[11], Color::Cyan);
-        assert_eq!(r.row_col[12], Color::Blue);
-        for y in [10usize, 12] {
-            let mut seen = false;
-            for x in 0..r.cols {
-                let c = &buf[(x as u16, y as u16)];
-                if c.symbol() != " " {
-                    seen = true;
-                    assert_eq!(c.fg, r.row_col[y]);
-                    assert_eq!(c.modifier, Modifier::DIM);
-                }
-            }
-            assert!(seen);
+        r.draw_vim(0, 80, &mut buf);
+        let top = row_text(&buf, 0);
+        let x0 = top.find("here").expect("line visible");
+        for i in 0..4usize {
+            let c = &buf[((x0 + i) as u16, 0u16)];
+            assert_eq!(c.fg, r.row_col[0]);
+            assert_eq!(c.modifier, Modifier::empty());
         }
-        for x in 0..r.cols {
-            let c = &buf[(x as u16, 11u16)];
-            if c.symbol() != " " {
-                assert_eq!(c.fg, Color::Cyan);
-                assert_eq!(c.modifier, Modifier::empty());
-            }
-        }
-        assert!(
-            buf.content.iter().all(|c| !matches!(c.fg, Color::Rgb(_, _, _))),
-            "lyrics must use the same two terminal colors as bars"
-        );
-    }
-
-    #[test]
-    fn small_text_empty_clears_region() {
-        let mut r = Renderer::new(24, 80, 2, 1, 8);
-        r.set_text("");
-        r.text_small = true;
-        let mut buf = blank(&r);
-        buf[(10, 5)].set_symbol("X");
-        r.draw_small_text(0, 80, &mut buf);
-        assert_eq!(buf, blank(&r));
-        let mut buf2 = blank(&r);
-        r.draw_small_text(0, 80, &mut buf2);
-        assert_eq!(buf2, blank(&r));
     }
 
     #[test]
@@ -3207,11 +3232,6 @@ mod tests {
         let mut buf2 = blank(&r);
         r.draw_text(0, 80, &mut buf2);
         assert_eq!(buf2, blank(&r));
-        r.text_small = true;
-        let mut buf3 = blank(&r);
-        buf3[(3, 3)].set_symbol("X");
-        r.draw_small_text(0, 80, &mut buf3);
-        assert_eq!(buf3, blank(&r));
     }
 }
 

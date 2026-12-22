@@ -121,7 +121,7 @@ impl Default for Config {
             scroll_anim: "left".to_string(),
             text_align: "center".to_string(),
             text_size: 1,
-            text_style: "big ahh".to_string(),
+            text_style: "regular".to_string(),
             provider_order: crate::lyrics::ALL_PROVIDERS
                 .iter()
                 .map(|name| (*name).to_string())
@@ -596,12 +596,13 @@ pub fn config_load(cfg: &mut Config, path: &str) -> bool {
             }
         }
         if let Some(s) = vis.get("text_style").and_then(|v| v.as_str()) {
-            if s == "big ahh" || s == "normal" {
-                cfg.text_style = s.to_string();
-            } else if s == "big" {
-                cfg.text_style = "big ahh".to_string();
-            } else if s == "small" {
-                cfg.text_style = "normal".to_string();
+            let s = s.trim();
+            match s {
+                "vim" => cfg.text_style = "vim".to_string(),
+                "regular" => cfg.text_style = "regular".to_string(),
+                "big ahh" | "big" | "normal" => cfg.text_style = "regular".to_string(),
+                "small" => cfg.text_style = "vim".to_string(),
+                _ => {}
             }
         }
         if !has_provider_order {
@@ -891,7 +892,7 @@ mod tests {
         assert_eq!(c.scroll_anim, "top");
         assert_eq!(c.text_align, "left");
         assert_eq!(c.text_size, 3);
-        assert_eq!(c.text_style, "normal");
+        assert_eq!(c.text_style, "vim");
         assert_eq!(c.provider_order[0].as_str(), "betterlyrics");
         assert_eq!(c.provider_order[1].as_str(), "lrclib");
         assert_eq!(c.provider_order[2].as_str(), "lyprio");
