@@ -27,7 +27,7 @@ pub const CHARSET_PRESETS: &[(&str, &str)] = &[
     ("braille", "⣀⣄⣤⣦⣶⣷⣿"),
     ("ascii", " .:-=+*#"),
     ("quarters", "▁▃▅▇█"),
-    ("braille-dots", "⠁⠃⠇⠏⠟⠿⡿⣿"),
+    ("braille-dots", "⡀⡄⡆⣆⣦⣶⣷⣿"),
     ("ticks", "▏▎▍▌▋▊▉█"),
     ("circles", "○◔◐◕●"),
     ("squares", "▫▪■"),
