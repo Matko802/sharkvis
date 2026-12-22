@@ -82,6 +82,7 @@ pub struct Renderer {
     pub text_left: bool,
     pub text_size: usize,
     pub text_vim: bool,
+    pub text_input: bool,
     pub beat: f64,
     pub vim_line_no: usize,
     pub cursor: Option<(u16, u16)>,
@@ -554,6 +555,7 @@ impl Renderer {
             text_left: false,
             text_size: 1,
             text_vim: false,
+            text_input: false,
             beat: 0.0,
             vim_line_no: 1,
             cursor: None,
@@ -684,7 +686,7 @@ impl Renderer {
             }
         }
         let text_changed = self.text != text;
-        if self.text_vim {
+        if self.text_vim || self.text_input {
             let cur_idx = entries
                 .iter()
                 .position(|(_, cur, _)| *cur)
@@ -756,6 +758,7 @@ impl Renderer {
                 && self.mode == RenderMode::Lyrics
                 && self.lyric_seen
                 && !self.text_vim
+                && !self.text_input
                 && !self.text_instant
                 && scrollable_row(&self.text, self.focus)
                 && scrollable_row(&text, focus)
@@ -778,11 +781,11 @@ impl Renderer {
     }
 
     pub fn lyrics_scrolling(&self) -> bool {
-        !self.text_vim && !self.text_instant && self.transition.is_some()
+        !self.text_vim && !self.text_input && !self.text_instant && self.transition.is_some()
     }
 
     pub fn vim_animating(&self) -> bool {
-        if !self.text_vim {
+        if !self.text_vim && !self.text_input {
             return false;
         }
         self.vim_source != self.vim_target
@@ -1586,6 +1589,9 @@ impl Renderer {
             self.spin_t0 = None;
             if self.text_vim {
                 self.draw_vim(x_start, region_w, buf);
+            } else if self.text_input {
+                self.draw_input(x_start, region_w, buf);
+                self.draw_provider_label(x_start, region_w, buf);
             } else {
                 self.draw_text(x_start, region_w, buf);
                 self.draw_provider_label(x_start, region_w, buf);
@@ -1634,7 +1640,6 @@ impl Renderer {
         self.advance_vim(now);
         if self.beat >= 0.5 && self.vim_last_beat < 0.5 {
             self.vim_mode = (self.vim_mode + 1) % 3;
-            self.vim_next_line();
         }
         self.vim_last_beat = self.beat;
         self.clear_region(buf, x_start, region_w);
@@ -1798,6 +1803,58 @@ impl Renderer {
         }
     }
 
+    fn draw_input(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
+        let rows = self.rows;
+        if rows == 0 || region_w == 0 {
+            self.cursor = None;
+            return;
+        }
+        let now = Instant::now();
+        self.advance_vim(now);
+        if self.beat >= 0.5 && self.vim_last_beat < 0.5 {
+            self.vim_mode = (self.vim_mode + 1) % 3;
+            self.vim_next_line();
+        }
+        self.vim_last_beat = self.beat;
+        self.clear_region(buf, x_start, region_w);
+        self.row_colors();
+        let x_end = (x_start + region_w).min(self.cols);
+        if x_start >= x_end {
+            self.cursor = None;
+            return;
+        }
+        let target = std::mem::take(&mut self.vim_target);
+        let cells = vec![AnimCell::default(); target.len()];
+        let reveal = self.vim_source.len().min(target.len());
+        let focus = reveal.min(target.len().saturating_sub(1));
+        let found = self.draw_text_content(
+            x_start,
+            region_w,
+            buf,
+            &target,
+            &cells,
+            focus,
+            0,
+            0,
+            reveal,
+        );
+        self.vim_target = target;
+        self.cursor = match found {
+            Some((cx, cy)) => Some((
+                cx.min(u16::MAX as usize) as u16,
+                cy.min(u16::MAX as usize) as u16,
+            )),
+            None => {
+                let cx = (x_start + region_w / 2).min(x_end.saturating_sub(1));
+                let cy = rows / 2;
+                Some((
+                    cx.min(u16::MAX as usize) as u16,
+                    cy.min(u16::MAX as usize) as u16,
+                ))
+            }
+        };
+    }
+
     fn draw_text(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
         let rows = self.rows;
         if rows == 0 || region_w == 0 {
@@ -1811,7 +1868,7 @@ impl Renderer {
             let (p, old_shift, new_shift) =
                 lyric_scroll_shifts(if horizontal { region_w } else { rows }, elapsed);
             if p < 1.0 {
-                self.draw_text_content(
+                let _ = self.draw_text_content(
                     x_start,
                     region_w,
                     buf,
@@ -1820,13 +1877,14 @@ impl Renderer {
                     tr.focus,
                     if horizontal { old_shift } else { 0 },
                     if horizontal { 0 } else { old_shift },
+                    usize::MAX,
                 );
             }
             let text = std::mem::take(&mut self.text);
             let cells = std::mem::take(&mut self.text_cells);
             let focus = self.focus;
             let shift = if p < 1.0 { new_shift } else { 0 };
-            self.draw_text_content(
+            let _ = self.draw_text_content(
                 x_start,
                 region_w,
                 buf,
@@ -1835,6 +1893,7 @@ impl Renderer {
                 focus,
                 if horizontal { shift } else { 0 },
                 if horizontal { 0 } else { shift },
+                usize::MAX,
             );
             self.text = text;
             self.text_cells = cells;
@@ -1845,7 +1904,17 @@ impl Renderer {
             let text = std::mem::take(&mut self.text);
             let cells = std::mem::take(&mut self.text_cells);
             let focus = self.focus;
-            self.draw_text_content(x_start, region_w, buf, &text, &cells, focus, 0, 0);
+            let _ = self.draw_text_content(
+                x_start,
+                region_w,
+                buf,
+                &text,
+                &cells,
+                focus,
+                0,
+                0,
+                usize::MAX,
+            );
             self.text = text;
             self.text_cells = cells;
         }
@@ -1861,18 +1930,20 @@ impl Renderer {
         focus: usize,
         x_shift: i32,
         y_shift: i32,
-    ) {
+        reveal: usize,
+    ) -> Option<(usize, usize)> {
         let rows = self.rows;
         let cols = self.cols;
         let m = text.len();
         if m == 0 {
-            return;
+            return None;
         }
         let ys = self.yscale.max(1);
         let (s, lines) = Self::layout_text(text, region_w, rows, focus, self.text_size, ys);
         if lines.is_empty() {
-            return;
+            return None;
         }
+        let mut cursor: Option<(usize, usize)> = None;
         let sy = s * ys;
         let mut heights = vec![7usize; m];
         for (i, c) in text.iter().enumerate() {
@@ -1945,6 +2016,15 @@ impl Renderer {
             for (k, &ci) in line.iter().enumerate() {
                 let (g, w, h) = &gs[k];
                 let box_w = if k + 1 < line.len() { (w + 1) * s } else { w * s };
+                if reveal != usize::MAX && cursor.is_none() && ci >= reveal {
+                    let cx = x0.clamp(x_start as i32, x_end.saturating_sub(1) as i32).max(0);
+                    let cy = (y0 + (lh * sy).saturating_sub(1)).min(rows.saturating_sub(1));
+                    cursor = Some((cx as usize, cy));
+                }
+                if reveal != usize::MAX && ci >= reveal {
+                    x0 += box_w as i32;
+                    continue;
+                }
                 let cell = cells.get(ci).copied().unwrap_or_default();
                 let modifier = cell_modifier(cell);
                 let boost = if cell.state == STATE_UNLIT
@@ -1982,7 +2062,12 @@ impl Renderer {
                             continue;
                         }
                         let y = yd as usize;
-                        let fg = highlight_color(self.row_col[base_y as usize], boost);
+                        let base_col = if self.text_input {
+                            self.vim_row_color(base_y as usize)
+                        } else {
+                            self.row_col[base_y as usize]
+                        };
+                        let fg = highlight_color(base_col, boost);
                         for px in 0..box_w {
                             let xd = x0 + px as i32 + dx;
                             if xd < x_start as i32 || xd >= x_end as i32 {
@@ -1998,8 +2083,16 @@ impl Renderer {
                 }
                 x0 += box_w as i32;
             }
+            if reveal != usize::MAX && cursor.is_none() && reveal >= m {
+                let cx = (x0 + s as i32)
+                    .clamp(x_start as i32, x_end.saturating_sub(1) as i32)
+                    .max(0);
+                let cy = (y0 + (lh * sy).saturating_sub(1)).min(rows.saturating_sub(1));
+                cursor = Some((cx as usize, cy));
+            }
             y0 += (lh + 1) * sy;
         }
+        cursor
     }
 
     fn draw_bars(
@@ -2945,6 +3038,37 @@ mod tests {
     }
 
     #[test]
+    fn input_mode_types_big_letters_with_cursor() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.mode = RenderMode::Lyrics;
+        r.grad_lo = 0;
+        r.grad_hi = 0xffffff;
+        r.text_input = true;
+        r.set_anim_cells(&[("AB".to_string(), true, Vec::new())]);
+        vim_step(&mut r);
+        assert_eq!(r.vim_source, vec!['A']);
+        let mut partial = blank(&r);
+        r.draw_input(0, 80, &mut partial);
+        let full = r.render_glyph(8).to_string();
+        let lit_partial = partial
+            .content
+            .iter()
+            .filter(|c| c.symbol() == full)
+            .count();
+        assert!(lit_partial > 0);
+        assert!(r.cursor.is_some());
+        vim_finish(&mut r);
+        let mut complete = blank(&r);
+        r.draw_input(0, 80, &mut complete);
+        let lit_complete = complete
+            .content
+            .iter()
+            .filter(|c| c.symbol() == full)
+            .count();
+        assert!(lit_complete > lit_partial);
+    }
+
+    #[test]
     fn vim_empty_line_shows_line_number_and_status() {
         let mut r = Renderer::new(6, 30, 2, 1, 8);
         r.text_vim = true;
@@ -3028,11 +3152,11 @@ mod tests {
     }
 
     #[test]
-    fn vim_beat_advances_to_next_context_line() {
+    fn input_beat_advances_to_next_context_line() {
         let mut r = Renderer::new(10, 40, 2, 1, 8);
         r.grad_lo = 0;
         r.grad_hi = 0xffffff;
-        r.text_vim = true;
+        r.text_input = true;
         r.set_anim_cells(&[
             ("one".to_string(), true, Vec::new()),
             ("two".to_string(), false, Vec::new()),
@@ -3041,19 +3165,16 @@ mod tests {
         vim_finish(&mut r);
         r.beat = 0.0;
         let mut buf = blank(&r);
-        r.draw_vim(0, 40, &mut buf);
-        assert!(row_text(&buf, 0).contains("one"));
+        r.draw_input(0, 40, &mut buf);
+        assert_eq!(r.vim_target, "one".chars().collect::<Vec<_>>());
         r.beat = 0.9;
         let mut buf = blank(&r);
-        r.draw_vim(0, 40, &mut buf);
+        r.draw_input(0, 40, &mut buf);
         assert_eq!(r.vim_active_no, 2);
-        assert!(row_text(&buf, 0).contains("one"));
+        assert_eq!(r.vim_target, "two".chars().collect::<Vec<_>>());
+        assert!(r.vim_source.is_empty());
         vim_finish(&mut r);
-        let mut buf = blank(&r);
-        r.draw_vim(0, 40, &mut buf);
-        assert!(row_text(&buf, 0).contains("one"));
-        assert!(row_text(&buf, 1).contains("two"));
-        assert!(row_text(&buf, 9).contains("2:"));
+        assert_eq!(r.vim_source, "two".chars().collect::<Vec<_>>());
     }
 
     #[test]

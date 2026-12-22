@@ -1252,6 +1252,7 @@ fn main() {
         rnd.text_size = cfg.text_size.min(5) as usize;
         rnd.yscale = auto_yscale;
         rnd.text_vim = cfg.text_style == "vim";
+        rnd.text_input = cfg.text_style == "input";
         rnd.vim_line_no = lyric.current_line_number(&track);
         rnd.loading = need_lyrics && lyric.loading();
         if rnd.loading {
@@ -1290,7 +1291,7 @@ fn main() {
             force_draw = true;
         }
         if rnd.mode == RenderMode::Lyrics {
-            let rows = lyric.display_rows(&track, rnd.text_vim);
+            let rows = lyric.display_rows(&track, rnd.text_input);
             if rows != last_lyric_rows {
                 last_lyric_rows = rows.clone();
                 force_draw = true;

@@ -140,7 +140,7 @@ gradient from `gradient_low` (left) to `gradient_high` (right).
 | `chars` | Glyph ramp, low to high, shared by every mode: bar symbols, wave and oscilloscope trace cells, big lyric fill, and loading indicators (tools like jefetch mimic these with `chars=sharkvis`) |
 | `text_align` | `"left"` or `"center"` |
 | `text_size` | `1`–`5` scales the letters, `0` means auto fit. An explicit size keeps its scale and slides the visible window with the currently sung word when taller or wider than the screen |
-| `text_style` | `"regular"` block letters (default) or `"vim"` plain terminal text with a typewriter effect and fake vim UI. Legacy `"big ahh"`/`"normal"` map to `"regular"` and `"small"` maps to `"vim"` |
+| `text_style` | `"regular"` block letters (default), `"input"`/`"regular_input"` block letters typed with a cursor, or `"vim"` plain terminal text with a typewriter effect and fake vim UI. Legacy `"big ahh"`/`"normal"` map to `"regular"` and `"small"` maps to `"vim"` |
 
 `scroll_anim` controls how lyric lines scroll: `left` (default) slides
 horizontally, `top` slides vertically upward, and `instant` switches lines
@@ -184,6 +184,12 @@ It only applies to lines with word-level timing and can be cycled in
 settings with the `lyrics animation` row. In `"regular"` text, empty
 placeholder and `No Lyrics` rows do not animate.
 
+`"input"` (also accepted as `"regular_input"`) combines the big-letter
+renderer with the vim typewriter: the line layout stays fixed while the
+glyphs appear character by character with the terminal cursor at the
+insertion point. Beat pulses switch the big-letter colors and advance to
+the next lyric line, and word-level timing still gates the reveal.
+
 `"vim"` text types lyric lines into a Helix-style buffer layout:
 right-aligned absolute line-number gutter that counts `1`, `2`, `3` in
 order with the active line numbered as its real line, and a bottom status
@@ -195,11 +201,10 @@ buffer and the new line is typed below it; nothing is ever deleted, and the
 view scrolls to keep the cursor line visible. When word-level timing is
 available, words are typed when they become active so the line appears word
 by word in sync with the regular lyrics timing. Each beat pulse on the audio
-swaps the mode `INS` → `NOR` → `SEL`, swaps both the typed text and status
-bar colors, and moves the cursor to the next lyric line in the buffer.
-`SEL` highlights the active line in reverse video. `"vim"` mode does not use
-the big-letter slide or word-sync animations. The settings row shows `Vim`
-and `Regular`.
+swaps the mode `INS` → `NOR` → `SEL` and swaps both the typed text and status
+bar colors. `SEL` highlights the active line in reverse video. `"vim"` mode
+does not use the big-letter slide or word-sync animations. The settings row
+cycles `Regular`, `Regular Input`, and `Vim`.
 
 ## Lyrics
 

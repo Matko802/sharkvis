@@ -726,10 +726,10 @@ impl SettingsUi {
                 }
             }
             S_STYLE => {
-                cfg.text_style = if cfg.text_style == "vim" {
-                    "regular".to_string()
-                } else {
-                    "vim".to_string()
+                cfg.text_style = match cfg.text_style.as_str() {
+                    "regular" => "input".to_string(),
+                    "input" => "vim".to_string(),
+                    _ => "regular".to_string(),
                 };
                 *changed |= CH_LAYOUT;
             }
@@ -1515,13 +1515,11 @@ fn format_value(cfg: &Config, id: usize) -> String {
             None => String::new(),
         },
         S_OFFSET => format!("{:+}ms", cfg.lyric_offset_ms),
-        S_STYLE => {
-            if cfg.text_style == "vim" {
-                "Vim".to_string()
-            } else {
-                "Regular".to_string()
-            }
-        }
+        S_STYLE => match cfg.text_style.as_str() {
+            "vim" => "Vim".to_string(),
+            "input" => "Regular Input".to_string(),
+            _ => "Regular".to_string(),
+        },
         S_ALIGN => cfg.text_align.clone(),
         S_WORD => {
             if cfg.prefer_word_synced {
