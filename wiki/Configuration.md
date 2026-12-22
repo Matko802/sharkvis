@@ -205,20 +205,17 @@ and `Regular`.
 ## Lyrics
 
 Local `.lrc` files under `folder` win first (fuzzy matched on artist
-plus title). Then configured providers are tried in the `provider_order`
-from settings, including YouTube subtitles/lyrics via `yt-dlp` (from the
-player URL when available, else a duration-guarded search), alongside
-[lrclib.net](https://lrclib.net),
+plus title). Then configured providers are tried strictly in the
+`provider_order` from settings, including YouTube subtitles/lyrics via
+`yt-dlp` (from the player URL when available, else a duration-guarded
+search), alongside [lrclib.net](https://lrclib.net),
 [Musixmatch](https://www.musixmatch.com), and the rest of the Metrolist
-provider set. Automatic fetching follows Metrolist: `lyprio`, `lrcred`,
-and `lrclib` are tried first, the remaining configured providers follow
-in order, and `youtube` is always last. Usable results are compared with
-Metrolist's `prefersLyrics` rules: with word sync enabled (the default),
-word-synced beats line-synced beats unsynced; otherwise synced beats
-unsynced, then configured provider order breaks ties. Fetching stops once
-the preferred timing (`word-synced` with word sync on, else
-`line-synced`) is found. YouTube is always kept last in `provider_order`
-and cannot be reordered in settings.
+provider set. The first provider in that order returning usable lyrics
+wins; later providers never override an earlier match based on timing
+quality. `prefer_word_synced` controls word-level display and animation
+when the winning lyrics have word timing. Every provider, including
+`youtube`, can be reordered freely from position 1 to 11 in settings,
+and position 1 is always most preferred.
 
 LRCLIB search uses the raw title, optional artist, optional album, and
 integer-second track duration; candidates are filtered for title,
@@ -244,8 +241,8 @@ forces a fresh check.
 |-----|-------|
 | `folder` | Where your local `.lrc` files live |
 | `lyrics_anim` | Word-synced animation style: `apple` (default), `braccato`, `expressive`, `simple`, or `none` |
-| `prefer_word_synced` | Prefer word-synced results during automatic selection and word-level animation (default `true`) |
-| `provider_order` | Ordered list of lyric providers. Default: `lyprio`, `betterlyrics`, `lrcred`, `unison`, `lrclib`, `kugou`, `paxsenix`, `limusic`, `simpmusic`, `musixmatch`, `youtube`. Missing providers are appended in that canonical order and `youtube` is always forced last. In settings, expand the `lyrics order` row with Enter or a click to show provider rows, reorder them with ←/→, then collapse the row again with Enter, a click, or ← |
+| `prefer_word_synced` | Enable word-level display and animation when lyrics include word timing (default `true`) |
+| `provider_order` | Ordered list of lyric providers, most preferred first. Default: `lyprio`, `betterlyrics`, `lrcred`, `unison`, `lrclib`, `kugou`, `paxsenix`, `limusic`, `simpmusic`, `musixmatch`, `youtube`. Missing providers are appended in that canonical order. All 11 providers, including `youtube`, can be reordered freely from position 1 to 11. In settings, expand the `lyrics order` row with Enter or a click to show provider rows, reorder them with ←/→, then collapse the row again with Enter, a click, or ← |
 | `offset_ms` | Nudge sync, `-10000`–`10000` |
 | `players` | Whitelist MPRIS players, first playing match wins (`playerctld` preferred). Empty means any |
 

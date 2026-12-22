@@ -7,8 +7,8 @@ use serde_json::Value;
 use crate::crypto::{base64_decode, hex_lower, hmac_sha256};
 use crate::lyrics::{
     decode_entities, distribute_plain, finalize_lines, levenshtein, normalize_name,
-    parse_inline_words, parse_lrc, parse_ttml, ranked_video_ids, sanitize_query, url_encode,
-    FetchOpts, LyricLine, LyricWord,
+    parse_inline_words, parse_lrc, parse_ttml, parse_ttml_plain, ranked_video_ids, sanitize_query,
+    url_encode, FetchOpts, LyricLine, LyricWord,
 };
 use crate::mpris::cmd_out;
 
@@ -231,12 +231,9 @@ fn parse_mlx_json(text: &str) -> Vec<LyricLine> {
             continue;
         }
         let start_ms = line.get("startMs").and_then(lyprio_json_i64);
-        let Some(t) = start_ms.map(|ms| ms as f64 / 1000.0) else {
-            continue;
-        };
-        let end = line
-            .get("endMs")
-            .and_then(lyprio_json_i64)
+        let t = start_ms.unwrap_or(0) as f64 / 1000.0;
+        let end = start_ms
+            .and_then(|_| line.get("endMs").and_then(lyprio_json_i64))
             .map(|ms| ms as f64 / 1000.0)
             .filter(|e| *e > t);
         let mut words = Vec::new();
@@ -317,47 +314,93 @@ fn parse_mlx(text: &str) -> Vec<LyricLine> {
     let mut in_lyrics = false;
     for raw in text.lines() {
         let line = raw.trim();
-        if line.eq_ignore_ascii_case("[lyrics]") {
-            in_lyrics = true;
+        if line.is_empty() || line.starts_with("//") {
             continue;
         }
-        if line.eq_ignore_ascii_case("[romanLyrics]")
-            || line.eq_ignore_ascii_case("[translatedLyrics]")
-            || line.eq_ignore_ascii_case("[roman_lyrics]")
-            || line.eq_ignore_ascii_case("[translated_lyrics]")
-        {
-            in_lyrics = false;
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = &line[1..line.len() - 1];
+            if section.eq_ignore_ascii_case("lyrics") {
+                in_lyrics = true;
+                continue;
+            }
+            if [
+                "meta",
+                "song",
+                "agents",
+                "agentcolors",
+                "romanlyrics",
+                "roman_lyrics",
+                "translatedlyrics",
+                "translated_lyrics",
+                "colors",
+                "songparts",
+                "song_parts",
+            ]
+            .iter()
+            .any(|name| section.eq_ignore_ascii_case(name))
+            {
+                in_lyrics = false;
+                continue;
+            }
+        }
+        if !in_lyrics {
             continue;
         }
-        if !in_lyrics || !line.starts_with('[') {
-            continue;
+        if line.starts_with('[') {
+            let Some(close) = line.find(']') else {
+                continue;
+            };
+            let tag = &line[1..close];
+            let tag_lower = tag.to_ascii_lowercase();
+            if tag_lower.starts_with("part")
+                || tag_lower.starts_with("songpart")
+                || tag_lower.starts_with("bg:")
+            {
+                continue;
+            }
+            let timing = tag.split('|').next().unwrap_or(tag);
+            let (start, end_tag) = match timing.split_once('~') {
+                Some((a, b)) => (a, Some(b)),
+                None => (timing, None),
+            };
+            if let Some(t) = tag_time(start) {
+                let end = end_tag.and_then(tag_time).filter(|e| *e > t);
+                let (mut body, background) = strip_legacy_markers(&line[close + 1..]);
+                if background {
+                    continue;
+                }
+                if let Some(pos) = body.find("[bg:") {
+                    body.truncate(pos);
+                }
+                let (display, words) = parse_word_tags(&body, Some(t), end);
+                if !display.is_empty() {
+                    out.push(LyricLine { t, end, text: display, words });
+                }
+                continue;
+            }
+            if ["ar:", "al:", "ti:", "au:", "by:", "re:", "ve:", "length:", "offset:"]
+                .iter()
+                .any(|prefix| tag_lower.starts_with(prefix))
+            {
+                continue;
+            }
         }
-        let Some(close) = line.find(']') else {
-            continue;
-        };
-        let tag = &line[1..close];
-        if tag.starts_with("part") || tag.starts_with("songpart") {
-            continue;
-        }
-        let timing = tag.split('|').next().unwrap_or(tag);
-        let (start, end_tag) = match timing.split_once('~') {
-            Some((a, b)) => (a, Some(b)),
-            None => (timing, None),
-        };
-        let Some(t) = tag_time(start) else {
-            continue;
-        };
-        let end = end_tag.and_then(tag_time).filter(|e| *e > t);
-        let (mut body, background) = strip_legacy_markers(&line[close + 1..]);
+        let (mut body, background) = strip_legacy_markers(line);
         if background {
             continue;
         }
         if let Some(pos) = body.find("[bg:") {
             body.truncate(pos);
         }
-        let (display, words) = parse_word_tags(&body, Some(t), end);
+        let (display, words) = parse_word_tags(&body, None, None);
         if !display.is_empty() {
-            out.push(LyricLine { t, end, text: display, words });
+            let t = words.first().map(|w| w.t).unwrap_or(0.0);
+            out.push(LyricLine {
+                t,
+                end: None,
+                text: display,
+                words,
+            });
         }
     }
     out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
@@ -1304,6 +1347,7 @@ fn now_epoch_secs() -> u64 {
 fn lyprio_request_body(
     artist: &str,
     title: &str,
+    album: &str,
     duration: f64,
     video_id: &str,
     all_sources: bool,
@@ -1313,6 +1357,10 @@ fn lyprio_request_body(
         json_escape(title),
         json_escape(artist)
     );
+    let album = album.trim();
+    if !album.is_empty() {
+        body.push_str(&format!(",\"album\":\"{}\"", json_escape(album)));
+    }
     if duration > 0.0 {
         body.push_str(&format!(",\"duration\":{}", duration as i64));
     }
@@ -1715,13 +1763,31 @@ fn remove_lyprio_intro_header(
     lines
 }
 
+fn parse_lrc_like_metrolist(text: &str) -> Vec<LyricLine> {
+    let mut lines = parse_lrc(text);
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('[') {
+            continue;
+        }
+        lines.push(LyricLine {
+            t: 0.0,
+            end: None,
+            text: line.to_string(),
+            words: Vec::new(),
+        });
+    }
+    lines.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    lines
+}
+
 fn lyprio_result_to_lines(
     format: &str,
     sync_type: &str,
     lyrics: &str,
     title: &str,
     artist: &str,
-    duration: f64,
+    _duration: f64,
 ) -> Option<(Vec<LyricLine>, bool)> {
     let content = lyrics.trim();
     if content.is_empty() {
@@ -1735,7 +1801,10 @@ fn lyprio_result_to_lines(
             (parse_mlx(content), false)
         }
         "ttml" => {
-            let lines = parse_ttml(content);
+            let mut lines = parse_ttml(content);
+            if lines.is_empty() {
+                lines = parse_ttml_plain(content);
+            }
             if lines.is_empty() {
                 return None;
             }
@@ -1745,12 +1814,12 @@ fn lyprio_result_to_lines(
             let lines = if sync_quality(sync_type) == 2 {
                 let enhanced = parse_elrc(content);
                 if enhanced.is_empty() {
-                    parse_lrc(content)
+                    parse_lrc_like_metrolist(content)
                 } else {
                     enhanced
                 }
             } else {
-                parse_lrc(content)
+                parse_lrc_like_metrolist(content)
             };
             if lines.is_empty() {
                 return None;
@@ -1758,13 +1827,16 @@ fn lyprio_result_to_lines(
             (lines, false)
         }
         "plain" => {
-            let texts = content
+            let lines: Vec<LyricLine> = content
                 .lines()
-                .map(|line| line.trim())
-                .filter(|line| !line.is_empty())
-                .map(|line| line.to_string())
-                .collect::<Vec<_>>();
-            let lines = distribute_plain(texts, duration).unwrap_or_default();
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| LyricLine {
+                    t: 0.0,
+                    end: None,
+                    text: line.trim_end().to_string(),
+                    words: Vec::new(),
+                })
+                .collect();
             if lines.is_empty() {
                 return None;
             }
@@ -2130,11 +2202,12 @@ fn lyprio_request_search(
     key: &[u8],
     artist: &str,
     title: &str,
+    album: &str,
     duration: f64,
     video_id: &str,
     all_sources: bool,
 ) -> LyprioSearchResult {
-    let body = lyprio_request_body(artist, title, duration, video_id, all_sources);
+    let body = lyprio_request_body(artist, title, album, duration, video_id, all_sources);
     let mut contacted = false;
     if !lyprio_v2_unsupported(now_epoch_secs()) {
         match lyprio_request_v2(base, key, &body, artist, title, duration) {
@@ -2169,10 +2242,19 @@ fn fetch_lyprio(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> P
         return none(false);
     }
     let video_id = opts.video_id.trim();
-    let first = lyprio_request_search(base, &key, artist, title, duration, video_id, false);
+    let first = lyprio_request_search(
+        base,
+        &key,
+        artist,
+        title,
+        &opts.album,
+        duration,
+        video_id,
+        false,
+    );
     let mut contacted = first.contacted;
     let result = if first.complete && first.lines.is_none() {
-        lyprio_request_search(base, &key, artist, title, duration, video_id, true)
+        lyprio_request_search(base, &key, artist, title, &opts.album, duration, video_id, true)
     } else {
         first
     };
@@ -3830,11 +3912,11 @@ plain: |
     #[test]
     fn lyprio_request_body_matches_protocol_fields() {
         assert_eq!(
-            lyprio_request_body("Artist", "Title", 213.4, "dQw4w9WgXcQ", false),
-            r#"{"title":"Title","artist":"Artist","duration":213,"videoId":"dQw4w9WgXcQ"}"#
+            lyprio_request_body("Artist", "Title", " Album ", 213.4, "dQw4w9WgXcQ", false),
+            r#"{"title":"Title","artist":"Artist","album":"Album","duration":213,"videoId":"dQw4w9WgXcQ"}"#
         );
         assert_eq!(
-            lyprio_request_body("Artist", "Title", 0.0, "  ", true),
+            lyprio_request_body("Artist", "Title", "   ", 0.0, "  ", true),
             r#"{"title":"Title","artist":"Artist","allSources":true}"#
         );
     }
@@ -3948,6 +4030,59 @@ plain: |
         .unwrap();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "First line");
+    }
+
+    #[test]
+    fn lyprio_matches_metrolist_plain_and_untimed_formats() {
+        let (lines, plain) = lyprio_result_to_lines(
+            "plain",
+            "none",
+            "Only line\n",
+            "Title",
+            "Artist",
+            5.0,
+        )
+        .unwrap();
+        assert!(plain);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Only line");
+        assert_eq!(lines[0].t, 0.0);
+
+        let (lines, _) = lyprio_result_to_lines(
+            "lrc",
+            "line",
+            "[00:05.00]First line\nplain line\n",
+            "Title",
+            "Artist",
+            10.0,
+        )
+        .unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "plain line");
+        assert_eq!(lines[0].t, 0.0);
+        assert_eq!(lines[1].text, "First line");
+
+        let ttml = r#"<tt><body><div><p>One &amp; <span>two</span></p><p>Three</p></div></body></tt>"#;
+        let (lines, _) = lyprio_result_to_lines("ttml", "none", ttml, "Title", "Artist", 10.0)
+            .unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "One & two");
+        assert_eq!(lines[1].text, "Three");
+
+        let mlx = "[meta]\nmlx_version=1.0\n[lyrics]\nHello\nWorld\n";
+        let lines = parse_mlx(mlx);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "Hello");
+        assert_eq!(lines[0].t, 0.0);
+        assert_eq!(lines[1].text, "World");
+
+        let json = r#"{"version":2,"lines":[{"endMs":1000,"text":"Untimed","words":[{"text":"Untimed","startMs":0,"endMs":500}]}]}"#;
+        let lines = parse_mlx(json);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Untimed");
+        assert_eq!(lines[0].t, 0.0);
+        assert_eq!(lines[0].end, None);
+        assert_eq!(lines[0].words.len(), 1);
     }
 
     #[test]

@@ -957,6 +957,27 @@ mod tests {
     }
 
     #[test]
+    fn jsonc_load_preserves_youtube_provider_position() {
+        let text = r#"{
+            "lyrics": {"provider_order": ["youtube", "lrclib", "lyrio"]}
+        }"#;
+        let path =
+            std::env::temp_dir().join(format!("sharkvis-order-{}.jsonc", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        let mut c = Config::default();
+        assert!(config_load(&mut c, path.to_str().unwrap()));
+        assert_eq!(c.provider_order[0].as_str(), "youtube");
+        assert_eq!(c.provider_order[1].as_str(), "lrclib");
+        assert_eq!(c.provider_order[2].as_str(), "lyprio");
+        assert_eq!(
+            c.provider_order.last().map(String::as_str),
+            Some("musixmatch")
+        );
+        assert_eq!(c.provider_order.len(), crate::lyrics::ALL_PROVIDERS.len());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn jsonc_roundtrip_preserves_values() {
         let mut c = Config::default();
         c.gradient_low = "red".to_string();

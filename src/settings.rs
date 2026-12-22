@@ -702,20 +702,11 @@ impl SettingsUi {
                 }
             }
             id if is_provider_id(id) => {
-                let Some(name) = provider_name(id) else {
-                    return;
-                };
-                if name == "youtube" {
-                    return;
-                }
                 let Some(pos) = provider_position(cfg, id) else {
                     return;
                 };
                 let target = pos as i64 + dir;
                 if target >= 0 && (target as usize) < cfg.provider_order.len() {
-                    if cfg.provider_order[target as usize] == "youtube" {
-                        return;
-                    }
                     cfg.provider_order.swap(pos, target as usize);
                     *changed |= CH_LAYOUT;
                 }
@@ -1884,22 +1875,34 @@ mod tests {
         SettingsUi::adjust(&mut cfg, first, -1, &mut changed);
         assert_eq!(cfg.provider_order[0].as_str(), "lyprio");
         let youtube = provider_id("youtube").unwrap();
+        SettingsUi::adjust(&mut cfg, youtube, -1, &mut changed);
+        assert_eq!(cfg.provider_order[9].as_str(), "youtube");
+        assert_eq!(cfg.provider_order[10].as_str(), "musixmatch");
+        for _ in 0..9 {
+            SettingsUi::adjust(&mut cfg, youtube, -1, &mut changed);
+        }
+        assert_eq!(cfg.provider_order[0].as_str(), "youtube");
+        assert_eq!(format_value(&cfg, youtube), "#1");
         let before = cfg.provider_order.clone();
         SettingsUi::adjust(&mut cfg, youtube, -1, &mut changed);
         assert_eq!(cfg.provider_order, before);
-        let musixmatch = provider_id("musixmatch").unwrap();
-        let before = cfg.provider_order.clone();
-        SettingsUi::adjust(&mut cfg, musixmatch, 1, &mut changed);
-        assert_eq!(cfg.provider_order, before);
+        SettingsUi::adjust(&mut cfg, youtube, 1, &mut changed);
+        assert_eq!(cfg.provider_order[1].as_str(), "youtube");
+        assert_eq!(cfg.provider_order[0].as_str(), "lyprio");
         assert!(!SettingsUi::visible_rows(&cfg).iter().any(|id| is_provider_id(*id)));
         let rows = SettingsUi::visible_rows_with(&cfg, true);
         let provider_rows: Vec<usize> = rows
             .into_iter()
             .filter(|id| is_provider_id(*id))
             .collect();
+        let expected: Vec<usize> = cfg
+            .provider_order
+            .iter()
+            .filter_map(|name| provider_id(name))
+            .collect();
+        assert_eq!(provider_rows, expected);
         assert_eq!(provider_rows[0], first);
-        assert_eq!(provider_rows[1], second);
-        assert_eq!(provider_rows.last().copied(), Some(youtube));
+        assert_eq!(provider_rows[1], youtube);
         assert_eq!(provider_rows.len(), crate::lyrics::ALL_PROVIDERS.len());
     }
 

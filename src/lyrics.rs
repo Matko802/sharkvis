@@ -1149,6 +1149,45 @@ pub(crate) fn parse_ttml(text: &str) -> Vec<LyricLine> {
     out
 }
 
+fn xml_text_content(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(lt) = rest.find('<') {
+        if lt > 0 {
+            out.push_str(&decode_entities(&rest[..lt]));
+        }
+        let Some(gt) = xml_tag_end(rest, lt) else {
+            break;
+        };
+        rest = &rest[gt + 1..];
+    }
+    out.push_str(&decode_entities(rest));
+    out
+}
+
+pub(crate) fn parse_ttml_plain(text: &str) -> Vec<LyricLine> {
+    let mut out = Vec::new();
+    let mut search = 0;
+    while let Some((_, _, end)) = find_xml_open(text, search, "p") {
+        let Some((body, after)) = xml_element_inner(text, end + 1, "p") else {
+            search = end + 1;
+            continue;
+        };
+        search = after;
+        let content = xml_text_content(body);
+        let line = content.trim();
+        if !line.is_empty() {
+            out.push(LyricLine {
+                t: 0.0,
+                end: None,
+                text: line.to_string(),
+                words: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
 pub(crate) fn normalize_name(s: &str) -> String {
     canonicalize(&s.to_lowercase())
         .chars()
@@ -1812,37 +1851,25 @@ pub(crate) fn normalize_provider_order(names: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for name in names {
         if let Some(provider) = normalize_provider(name) {
-            if provider != "youtube" && !out.iter().any(|existing| existing.as_str() == provider) {
+            if !out.iter().any(|existing| existing.as_str() == provider) {
                 out.push(provider.to_string());
             }
         }
     }
     for provider in ALL_PROVIDERS {
-        if provider != "youtube" && !out.iter().any(|existing| existing.as_str() == provider) {
+        if !out.iter().any(|existing| existing.as_str() == provider) {
             out.push(provider.to_string());
         }
     }
-    out.push("youtube".to_string());
     out
 }
 
 pub(crate) fn provider_names(order: &[String]) -> Vec<&'static str> {
     let raw: Vec<&str> = order.iter().map(|name| name.as_str()).collect();
-    let normalized = normalize_provider_order(&raw);
-    let mut out: Vec<&'static str> = Vec::new();
-    for name in ["lyprio", "lrcred", "lrclib"] {
-        if normalized.iter().any(|provider| provider.as_str() == name) {
-            out.push(name);
-        }
-    }
-    for name in &normalized {
-        if let Some(provider) = normalize_provider(name) {
-            if !out.contains(&provider) {
-                out.push(provider);
-            }
-        }
-    }
-    out
+    normalize_provider_order(&raw)
+        .iter()
+        .filter_map(|name| normalize_provider(name))
+        .collect()
 }
 
 pub(crate) fn timing_kind(lines: &[LyricLine]) -> u8 {
@@ -2033,25 +2060,6 @@ fn fetch_youtube(
     lines_outcome(None, contacted)
 }
 
-fn prefers_candidate(
-    candidate_timing: u8,
-    candidate_priority: usize,
-    current_timing: u8,
-    current_priority: usize,
-    prefer_word_synced: bool,
-) -> bool {
-    if prefer_word_synced && candidate_timing != current_timing {
-        return candidate_timing > current_timing;
-    }
-    if (candidate_timing == 0) != (current_timing == 0) {
-        return candidate_timing != 0;
-    }
-    if candidate_priority != current_priority {
-        return candidate_priority < current_priority;
-    }
-    candidate_timing > current_timing
-}
-
 fn fetch_auto(
     artist: &str,
     title: &str,
@@ -2064,9 +2072,7 @@ fn fetch_auto(
 ) -> (Vec<LyricLine>, bool, String) {
     let mut contacted = false;
     let providers = provider_names(&opts.provider_order);
-    let preferred_timing = if opts.prefer_word_synced { 2 } else { 1 };
-    let mut best: Option<(Vec<LyricLine>, String, u8, usize)> = None;
-    for (priority, name) in providers.iter().copied().enumerate() {
+    for name in providers {
         prog.stage(stage_label(name));
         let out = if name == "youtube" {
             fetch_youtube(artist, title, duration, url, art_url, cache_path)
@@ -2084,33 +2090,11 @@ fn fetch_auto(
         contacted |= out.contacted;
         if let Some(lines) = out.lines {
             if usable_lines(&lines, duration) {
-                let timing = timing_kind(&lines);
-                let take = match &best {
-                    None => true,
-                    Some((_, _, current_timing, current_priority)) => prefers_candidate(
-                        timing,
-                        priority,
-                        *current_timing,
-                        *current_priority,
-                        opts.prefer_word_synced,
-                    ),
-                };
-                if take {
-                    best = Some((lines, name.to_string(), timing, priority));
-                }
+                return (lines, true, name.to_string());
             }
         }
-        if best
-            .as_ref()
-            .is_some_and(|(_, _, timing, _)| *timing >= preferred_timing)
-        {
-            break;
-        }
     }
-    match best {
-        Some((lines, provider, _, _)) => (lines, true, provider),
-        None => (Vec::new(), contacted, String::new()),
-    }
+    (Vec::new(), contacted, String::new())
 }
 
 fn valid_video_id(id: &str) -> Option<String> {
@@ -3841,13 +3825,32 @@ mod port_tests {
                 "youtube",
             ]
         );
-        let reordered = super::normalize_provider_order(&["simpmusic", "lyrio", "lrclib"]);
+        let reordered = super::normalize_provider_order(&[
+            "simpmusic",
+            "lrclib",
+            "lyrio",
+            "youtube",
+            "betterlyrics",
+        ]);
         assert_eq!(
-            &reordered[..4],
-            ["simpmusic", "lyprio", "lrclib", "betterlyrics"]
+            &reordered[..5],
+            ["simpmusic", "lrclib", "lyprio", "youtube", "betterlyrics"]
         );
-        assert_eq!(reordered.last().map(String::as_str), Some("youtube"));
         assert_eq!(reordered.len(), super::ALL_PROVIDERS.len());
+        let mut order = reordered.clone();
+        order.swap(0, 10);
+        assert_eq!(
+            &super::provider_names(&order)[..4],
+            ["musixmatch", "lrclib", "lyprio", "youtube"]
+        );
+        assert_eq!(super::provider_names(&reordered)[0], "simpmusic");
+        assert_eq!(super::normalize_provider("lyrio"), Some("lyprio"));
+        let with_youtube = super::normalize_provider_order(&["youtube", "lyprio"]);
+        assert_eq!(&with_youtube[..2], ["youtube", "lyprio"]);
+        assert_eq!(
+            with_youtube.last().map(String::as_str),
+            Some("musixmatch")
+        );
     }
 
     #[test]
