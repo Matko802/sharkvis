@@ -200,6 +200,24 @@ fn cell_motion(cell: AnimCell, em_h: f32, box_w: f32) -> (i32, i32) {
     (dx, dy)
 }
 
+fn particle_hash(ci: usize, gx: usize, gy: usize, salt: u32) -> u32 {
+    let mut x = (ci as u32).wrapping_mul(0x9E37_79B1)
+        ^ (gx as u32).wrapping_mul(0x85EB_CA6B)
+        ^ (gy as u32).wrapping_mul(0xC2B2_AE35)
+        ^ salt;
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    x
+}
+
+fn particle_unit(ci: usize, gx: usize, gy: usize, salt: u32) -> f32 {
+    let h = particle_hash(ci, gx, gy, salt);
+    (h >> 8) as f32 / 16_777_216.0
+}
+
 fn highlight_color(base: Color, t: f32) -> Color {
     if t <= 0.001 {
         return base;
@@ -1918,6 +1936,7 @@ impl Renderer {
                 || c.shift.abs() > 0.02
                 || c.wobble > 0.01
                 || c.nudge > 0.001
+                || c.particle > 0.01
         });
         let max_cell = cells
             .iter()
@@ -1927,6 +1946,7 @@ impl Renderer {
                     + 0.05 * c.active.max(0.0)
                     + 0.02 * c.wobble.max(0.0)
                     + c.nudge.max(0.0)
+                    + 0.45 * c.particle.max(0.0)
             })
             .fold(0.0f32, f32::max);
         let mut max_h = 7usize;
@@ -2012,22 +2032,51 @@ impl Renderer {
                         if base_y < 0 || base_y >= rows as i32 {
                             continue;
                         }
-                        let yd = base_y + dy;
-                        if yd < 0 || yd >= rows as i32 {
-                            continue;
-                        }
-                        let y = yd as usize;
                         let base_col = self.row_col[base_y as usize];
-                        let fg = highlight_color(base_col, boost);
+                        let base_fg = highlight_color(base_col, boost);
                         for px in 0..box_w {
-                            let xd = x0 + px as i32 + dx;
-                            if xd < x_start as i32 || xd >= x_end as i32 {
-                                continue;
-                            }
                             let py = gr * sy + pr;
                             let on = Self::glyph_draw_on(g, px, py, *w, lh, s, sy);
-                            if on {
-                                put_cell(buf, xd as usize, y, full, fg, modifier);
+                            if !on {
+                                continue;
+                            }
+                            if cell.particle > 0.001 {
+                                let gx = px / s.max(1);
+                                let q = 1.0 - cell.particle.clamp(0.0, 1.0);
+                                let appear = particle_unit(ci, gx, gr, 0x1357_9BDF) * 0.62;
+                                if q < appear {
+                                    continue;
+                                }
+                                let span = (1.0 - appear).max(0.001);
+                                let local = ((q - appear) / span).clamp(0.0, 1.0);
+                                let remain = (1.0 - local) * (1.0 - local);
+                                let dir_x = particle_unit(ci, gx, gr, 0x2468_ACE1) * 2.0 - 1.0;
+                                let dir_y = particle_unit(ci, gx, gr, 0x9753_1ECA) * 2.0 - 1.0;
+                                let off_x = (dir_x * remain * 4.0).round() as i32 * s as i32;
+                                let off_y = (dir_y * remain * 3.0).round() as i32 * sy as i32;
+                                let xd = x0 + px as i32 + dx + off_x;
+                                let yd = base_y + dy + off_y;
+                                if xd < x_start as i32
+                                    || xd >= x_end as i32
+                                    || yd < 0
+                                    || yd >= rows as i32
+                                {
+                                    continue;
+                                }
+                                let pboost = (boost + remain * 0.35).clamp(0.0, 0.88);
+                                let fg = highlight_color(base_col, pboost);
+                                put_cell(buf, xd as usize, yd as usize, full, fg, modifier);
+                            } else {
+                                let xd = x0 + px as i32 + dx;
+                                let yd = base_y + dy;
+                                if xd < x_start as i32
+                                    || xd >= x_end as i32
+                                    || yd < 0
+                                    || yd >= rows as i32
+                                {
+                                    continue;
+                                }
+                                put_cell(buf, xd as usize, yd as usize, full, base_fg, modifier);
                             }
                         }
                     }
@@ -3144,6 +3193,39 @@ mod tests {
         let mut moving = blank(&r);
         r.draw_text(0, 80, &mut moving);
         assert!(first_row(&moving) < rest, "active syllable must lift upward");
+    }
+
+    #[test]
+    fn pixel_particles_scatter_and_thin_glyph_pixels() {
+        let mut r = Renderer::new(40, 80, 2, 1, 8);
+        r.grad_lo = 0xffffff;
+        r.grad_hi = 0xffffff;
+        r.text_size = 1;
+        r.set_anim_cells(&[("A".to_string(), true, vec![AnimCell::default()])]);
+        let full = r.render_glyph(8).to_string();
+        let mut solid = blank(&r);
+        r.draw_text(0, 80, &mut solid);
+        let solid_pixels = solid
+            .content
+            .iter()
+            .filter(|c| c.symbol() == full)
+            .count();
+        assert!(solid_pixels > 0);
+        let particle = AnimCell {
+            state: STATE_LIT,
+            glow: 0.36,
+            particle: 1.0,
+            ..AnimCell::default()
+        };
+        r.set_anim_cells(&[("A".to_string(), true, vec![particle])]);
+        let mut dusty = blank(&r);
+        r.draw_text(0, 80, &mut dusty);
+        let dust_pixels = dusty
+            .content
+            .iter()
+            .filter(|c| c.symbol() == full)
+            .count();
+        assert!(dust_pixels < solid_pixels);
     }
 
     #[test]

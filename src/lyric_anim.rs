@@ -47,6 +47,7 @@ pub(crate) struct AnimCell {
     pub wobble: f32,
     pub nudge: f32,
     pub word_glow: f32,
+    pub particle: f32,
 }
 
 impl Default for AnimCell {
@@ -64,6 +65,7 @@ impl Default for AnimCell {
             wobble: 0.0,
             nudge: 0.0,
             word_glow: 0.0,
+            particle: 0.0,
         }
     }
 }
@@ -1429,6 +1431,7 @@ fn expressive_cells(
                 wobble,
                 nudge,
                 word_glow,
+                particle: 0.0,
             };
         }
     }
@@ -1596,41 +1599,26 @@ fn omarchy_cells(
             let w_end = word.word_end_ms.max(w_start + 100);
             let is_sung = pos_ms >= w_end;
             let is_active = pos_ms >= w_start && !is_sung;
-            let duration = (w_end - w_start).max(100) as f32;
-            let progress = if is_sung {
-                1.0
-            } else if pos_ms < w_start {
-                0.0
-            } else {
-                ((pos_ms - w_start) as f32 / duration).clamp(0.0, 1.0)
-            };
-            let count = (end - start).max(1) as f32;
-            let filled = progress * count;
-            for ci in start..end {
-                let idx = (ci - start) as f32;
-                let f = (filled - idx).clamp(0.0, 1.0);
-                let (state, band) = if is_sung || f >= 1.0 {
-                    (STATE_LIT, 0.0)
-                } else if f <= 0.0 {
-                    (STATE_UNLIT, 0.0)
-                } else {
-                    (STATE_TRANSITION, (std::f32::consts::PI * f).sin())
-                };
-                let glow = if is_active {
-                    if f >= 1.0 {
-                        0.36
-                    } else {
-                        0.36 * f
-                    }
-                } else {
-                    0.0
-                };
-                cells[ci] = AnimCell {
-                    state,
-                    glow,
-                    band,
-                    ..AnimCell::default()
-                };
+            if is_sung {
+                for ci in start..end {
+                    cells[ci] = AnimCell::with_state(STATE_LIT);
+                }
+            } else if is_active {
+                let duration = (w_end - w_start).max(100) as f32;
+                let progress = ((pos_ms - w_start) as f32 / duration).clamp(0.0, 1.0);
+                let count = (end - start).max(1) as f32;
+                for ci in start..end {
+                    let idx = (ci - start) as f32;
+                    let delay = idx / count * 0.25;
+                    let local = ((progress - delay) / 0.75).clamp(0.0, 1.0);
+                    let particle = (1.0 - braccato_ease_out(local)).clamp(0.0, 1.0);
+                    cells[ci] = AnimCell {
+                        state: STATE_LIT,
+                        glow: 0.36,
+                        particle,
+                        ..AnimCell::default()
+                    };
+                }
             }
             prev_end_ms = Some(w_end);
         }
@@ -1810,6 +1798,7 @@ impl LineAnim {
                         wobble: 0.0,
                         nudge: 0.0,
                         word_glow: 0.0,
+                        particle: 0.0,
                     };
                 }
                 continue;
@@ -1871,6 +1860,7 @@ impl LineAnim {
                     wobble: 0.0,
                     nudge: 0.0,
                     word_glow: 0.0,
+                    particle: 0.0,
                 };
             }
         }
@@ -2193,7 +2183,7 @@ mod tests {
     }
 
     #[test]
-    fn omarchy_style_fills_active_word_with_accent_and_settles() {
+    fn omarchy_style_assembles_active_word_from_pixel_particles() {
         let l = line(
             "one two",
             vec![
@@ -2203,21 +2193,25 @@ mod tests {
         );
         let before = line_cells_style(&l, 0.5, AnimStyle::Omarchy);
         assert!(before.iter().all(|c| c.state == STATE_UNLIT));
+        assert!(before.iter().all(|c| c.particle == 0.0));
+
+        let start = line_cells_style(&l, 1.0, AnimStyle::Omarchy);
+        assert!(start[0..3].iter().all(|c| c.state == STATE_LIT && c.glow > 0.0));
+        assert!(start[0..3].iter().all(|c| c.particle > 0.99));
 
         let active = line_cells_style(&l, 1.3, AnimStyle::Omarchy);
-        assert_eq!(active[0].state, STATE_LIT);
-        assert!(active[0].glow > 0.0);
-        assert_eq!(active[1].state, STATE_TRANSITION);
-        assert!(active[1].band > 0.9);
-        assert!(active[1].glow > 0.0);
-        assert_eq!(active[2].state, STATE_UNLIT);
+        assert!(active[0..3].iter().all(|c| c.state == STATE_LIT && c.glow > 0.0));
+        assert!(active[0..3].iter().any(|c| c.particle > 0.0 && c.particle < 1.0));
+        assert!(active[0].particle < active[2].particle);
         assert_eq!(active[4].state, STATE_UNLIT);
+        assert_eq!(active[4].particle, 0.0);
         assert!(active.iter().all(|c| {
             c.grow == 0.0
                 && c.lift == 0.0
                 && c.pulse == 0.0
                 && c.active == 0.0
                 && c.shift == 0.0
+                && c.band == 0.0
                 && !c.heavy
                 && c.wobble == 0.0
                 && c.nudge == 0.0
@@ -2225,14 +2219,11 @@ mod tests {
         }));
 
         let next = line_cells_style(&l, 1.8, AnimStyle::Omarchy);
-        assert!(next[0..3].iter().all(|c| c.state == STATE_LIT && c.glow == 0.0));
-        assert_eq!(next[4].state, STATE_TRANSITION);
-        assert!(next[4].glow > 0.0);
-        assert_eq!(next[5].state, STATE_UNLIT);
-        assert_eq!(next[6].state, STATE_UNLIT);
+        assert!(next[0..3].iter().all(|c| c.state == STATE_LIT && c.glow == 0.0 && c.particle == 0.0));
+        assert!(next[4..7].iter().all(|c| c.state == STATE_LIT && c.glow > 0.0 && c.particle < 1.0));
 
         let done = line_cells_style(&l, 2.5, AnimStyle::Omarchy);
         assert!(done.iter().all(|c| c.state == STATE_LIT));
-        assert!(done.iter().all(|c| c.glow == 0.0 && c.band == 0.0));
+        assert!(done.iter().all(|c| c.glow == 0.0 && c.particle == 0.0));
     }
 }

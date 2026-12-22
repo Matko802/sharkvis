@@ -179,7 +179,7 @@ without that animation. `lyrics_anim` controls the word-synced lyric
 animation style: `apple` (default heavy-word lift, pulse, and glow with
 wipe), `braccato` (syllable swipe, wave lift, wobble shift, and long-word
 glow), `expressive` (per-glyph wipe, wobble, nudge, and glow), `omarchy`
-(accented word-by-word fill with sung words bright and upcoming words
+(pixelated particle assembly for the active word, with upcoming words
 dim), `simple` (wipe only), and `none` (no word animation).
 It only applies to lines with word-level timing and can be cycled in
 settings with the `lyrics animation` row. In `"regular"` text, empty
