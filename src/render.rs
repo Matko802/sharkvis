@@ -95,6 +95,10 @@ pub struct Renderer {
     vim_rng: u64,
     vim_mode: usize,
     vim_last_beat: f64,
+    vim_context: Vec<String>,
+    vim_active_idx: usize,
+    vim_active_no: usize,
+    vim_last_actual: usize,
     pub loading: bool,
     pub loading_status: String,
     pub loading_step: usize,
@@ -566,6 +570,10 @@ impl Renderer {
                 .unwrap_or(0x9E37_79B9_7F4A_7C15),
             vim_mode: 0,
             vim_last_beat: 0.0,
+            vim_context: Vec::new(),
+            vim_active_idx: 0,
+            vim_active_no: 1,
+            vim_last_actual: 1,
             loading: false,
             loading_status: String::new(),
             loading_step: 0,
@@ -677,23 +685,64 @@ impl Renderer {
         }
         let text_changed = self.text != text;
         if self.text_vim {
-            let target: Vec<char> = entries
+            let cur_idx = entries
                 .iter()
-                .find(|(_, cur, _)| *cur)
-                .or_else(|| entries.first())
+                .position(|(_, cur, _)| *cur)
+                .unwrap_or(0);
+            let actual = self.vim_line_no.max(1);
+            if !self.vim_line_seen {
+                self.vim_active_no = actual;
+                self.vim_active_idx = cur_idx;
+                self.vim_last_actual = actual;
+            } else {
+                if actual != self.vim_last_actual {
+                    if actual < self.vim_last_actual || self.vim_active_no < actual {
+                        self.vim_active_no = actual;
+                    }
+                    self.vim_last_actual = actual;
+                }
+                let found = entries.iter().enumerate().find_map(|(i, _)| {
+                    let abs = actual as isize + i as isize - cur_idx as isize;
+                    if abs > 0 && abs as usize == self.vim_active_no {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(i) = found {
+                    self.vim_active_idx = i;
+                } else {
+                    self.vim_active_no = actual;
+                    self.vim_active_idx = cur_idx;
+                }
+            }
+            if self.vim_active_idx >= entries.len() {
+                self.vim_active_idx = cur_idx.min(entries.len().saturating_sub(1));
+            }
+            self.vim_context.clear();
+            self.vim_context
+                .extend(entries.iter().map(|(s, _, _)| s.clone()));
+            let target: Vec<char> = entries
+                .get(self.vim_active_idx)
                 .map(|(s, _, _)| s.chars().take(512).collect())
                 .unwrap_or_default();
-            self.set_vim_target(target);
+            let active_no = self.vim_active_no;
+            self.set_vim_target(target, active_no);
         } else if !self.vim_lines.is_empty()
             || !self.vim_source.is_empty()
             || !self.vim_target.is_empty()
+            || !self.vim_context.is_empty()
             || self.vim_line_seen
             || self.vim_next_at.is_some()
         {
+            self.vim_context.clear();
             self.vim_lines.clear();
             self.vim_source.clear();
             self.vim_target.clear();
             self.vim_reveal = usize::MAX;
+            self.vim_active_idx = 0;
+            self.vim_active_no = 1;
+            self.vim_last_actual = 1;
             self.vim_line_cur = 1;
             self.vim_line_seen = false;
             self.vim_next_at = None;
@@ -742,6 +791,11 @@ impl Renderer {
     }
 
     pub fn set_vim_reveal(&mut self, reveal: usize) {
+        let reveal = if self.vim_active_no > self.vim_line_no {
+            usize::MAX
+        } else {
+            reveal
+        };
         if self.vim_reveal == reveal {
             return;
         }
@@ -751,10 +805,12 @@ impl Renderer {
         }
     }
 
-    fn set_vim_target(&mut self, target: Vec<char>) {
-        let line_changed = self.vim_line_no != self.vim_line_cur;
+    fn set_vim_target(&mut self, target: Vec<char>, line_no: usize) {
+        let line_no = line_no.max(1);
+        let line_changed = line_no != self.vim_line_cur;
         let target_changed = target != self.vim_target;
         if !target_changed && !line_changed {
+            self.vim_line_seen = true;
             return;
         }
         if self.vim_line_seen && !self.vim_source.is_empty() {
@@ -765,9 +821,34 @@ impl Renderer {
             self.vim_target = target;
         }
         self.vim_reveal = usize::MAX;
-        self.vim_line_cur = self.vim_line_no;
+        self.vim_line_cur = line_no;
         self.vim_line_seen = true;
         self.vim_next_at = None;
+    }
+
+    fn vim_next_line(&mut self) {
+        if self.vim_context.is_empty() {
+            return;
+        }
+        let next = self.vim_active_idx + 1;
+        if next >= self.vim_context.len() {
+            return;
+        }
+        self.vim_active_idx = next;
+        self.vim_active_no = self.vim_active_no.saturating_add(1).max(1);
+        let target: Vec<char> = self.vim_context[next].chars().take(512).collect();
+        let line_no = self.vim_active_no;
+        self.set_vim_target(target, line_no);
+    }
+
+    fn vim_row_color(&self, y: usize) -> Color {
+        let last = self.rows.saturating_sub(1);
+        let idx = y.min(last);
+        if self.vim_mode % 2 == 1 {
+            self.row_col[last - idx]
+        } else {
+            self.row_col[idx]
+        }
     }
 
     fn vim_rand(&mut self) -> u64 {
@@ -1553,6 +1634,7 @@ impl Renderer {
         self.advance_vim(now);
         if self.beat >= 0.5 && self.vim_last_beat < 0.5 {
             self.vim_mode = (self.vim_mode + 1) % 3;
+            self.vim_next_line();
         }
         self.vim_last_beat = self.beat;
         self.clear_region(buf, x_start, region_w);
@@ -1568,11 +1650,12 @@ impl Renderer {
             self.cursor = None;
             return;
         }
+        let active_no = self.vim_active_no.max(1);
         let total = self.vim_lines.len() + 1;
         let start = total.saturating_sub(text_rows);
         let current_idx = total - 1;
         let current_row = current_idx - start;
-        let num_w = self.vim_line_no.max(1).to_string().len().max(3);
+        let num_w = active_no.to_string().len().max(3);
         let gutter_w = 2 + num_w + 2;
         let x_text_start = (x_start + gutter_w).min(x_end);
         let avail = x_end.saturating_sub(x_text_start);
@@ -1603,9 +1686,10 @@ impl Renderer {
                 break;
             }
             let distance = current_idx - idx;
-            let abs_no = self.vim_line_no.saturating_sub(distance).max(1);
-            let display_no = if distance > 0 { distance } else { abs_no };
+            let abs_no = active_no.saturating_sub(distance).max(1);
+            let display_no = abs_no;
             let number = format!("{:>width$}", display_no, width = num_w);
+            let line_fg = self.vim_row_color(r);
             let mut gx = x_start + 2;
             for c in number.chars() {
                 let w = Self::cell_width(c);
@@ -1618,10 +1702,9 @@ impl Renderer {
                 } else {
                     Modifier::DIM
                 };
-                put_cell(buf, gx, r, sym, self.row_col[r], modifier);
+                put_cell(buf, gx, r, sym, line_fg, modifier);
                 gx += w;
             }
-            let line_fg = self.row_col[r];
             let is_current = idx == current_idx;
             let (line, line_scroll) = if is_current {
                 (&self.vim_source, scroll)
@@ -1696,7 +1779,7 @@ impl Renderer {
                 sx += w;
             }
             let provider = provider_label(self.lyric_provider.trim());
-            let mut right = format!(" 1 sel  {}:{} ", self.vim_line_no, typed + 1);
+            let mut right = format!(" 1 sel  {}:{} ", active_no, typed + 1);
             if !provider.is_empty() {
                 right.push_str(&provider);
                 right.push(' ');
@@ -2900,7 +2983,7 @@ mod tests {
     }
 
     #[test]
-    fn vim_relative_numbers_stay_stable_across_modes() {
+    fn vim_absolute_numbers_stay_stable_across_modes() {
         let mut r = Renderer::new(10, 40, 2, 1, 8);
         r.text_vim = true;
         r.vim_line_no = 7;
@@ -2916,10 +2999,82 @@ mod tests {
             let prev = row_text(&buf, 0);
             let cur = row_text(&buf, 1);
             assert_eq!(prev.find("first"), Some(7));
-            assert!(prev[..7].trim().ends_with('1'));
+            assert!(prev[..7].trim().ends_with('7'));
             assert_eq!(cur.find("second"), Some(7));
             assert!(cur[..7].trim().ends_with('8'));
         }
+    }
+
+    #[test]
+    fn vim_line_numbers_run_in_order() {
+        let mut r = Renderer::new(10, 40, 2, 1, 8);
+        r.text_vim = true;
+        for (i, text) in ["one", "two", "three"].iter().enumerate() {
+            r.vim_line_no = i + 1;
+            r.set_anim_cells(&[(text.to_string(), true, Vec::new())]);
+            vim_finish(&mut r);
+        }
+        let mut buf = blank(&r);
+        r.draw_vim(0, 40, &mut buf);
+        let first = row_text(&buf, 0);
+        let second = row_text(&buf, 1);
+        let active = row_text(&buf, 2);
+        assert!(first[..7].trim().ends_with('1'));
+        assert!(second[..7].trim().ends_with('2'));
+        assert!(active[..7].trim().ends_with('3'));
+        assert!(first.contains("one"));
+        assert!(second.contains("two"));
+        assert!(active.contains("three"));
+    }
+
+    #[test]
+    fn vim_beat_advances_to_next_context_line() {
+        let mut r = Renderer::new(10, 40, 2, 1, 8);
+        r.grad_lo = 0;
+        r.grad_hi = 0xffffff;
+        r.text_vim = true;
+        r.set_anim_cells(&[
+            ("one".to_string(), true, Vec::new()),
+            ("two".to_string(), false, Vec::new()),
+            ("three".to_string(), false, Vec::new()),
+        ]);
+        vim_finish(&mut r);
+        r.beat = 0.0;
+        let mut buf = blank(&r);
+        r.draw_vim(0, 40, &mut buf);
+        assert!(row_text(&buf, 0).contains("one"));
+        r.beat = 0.9;
+        let mut buf = blank(&r);
+        r.draw_vim(0, 40, &mut buf);
+        assert_eq!(r.vim_active_no, 2);
+        assert!(row_text(&buf, 0).contains("one"));
+        vim_finish(&mut r);
+        let mut buf = blank(&r);
+        r.draw_vim(0, 40, &mut buf);
+        assert!(row_text(&buf, 0).contains("one"));
+        assert!(row_text(&buf, 1).contains("two"));
+        assert!(row_text(&buf, 9).contains("2:"));
+    }
+
+    #[test]
+    fn vim_beat_switches_typed_text_colors() {
+        let mut r = Renderer::new(10, 40, 2, 1, 8);
+        r.grad_lo = 0;
+        r.grad_hi = 0xffffff;
+        r.text_vim = true;
+        r.set_anim_cells(&[("Hi".to_string(), true, Vec::new())]);
+        vim_finish(&mut r);
+        r.beat = 0.0;
+        let mut first = blank(&r);
+        r.draw_vim(0, 40, &mut first);
+        let x0 = row_text(&first, 0).find("Hi").unwrap();
+        let fg0 = first[(x0 as u16, 0u16)].fg;
+        r.beat = 0.9;
+        let mut second = blank(&r);
+        r.draw_vim(0, 40, &mut second);
+        let x1 = row_text(&second, 0).find("Hi").unwrap();
+        let fg1 = second[(x1 as u16, 0u16)].fg;
+        assert_ne!(fg0, fg1);
     }
 
     #[test]

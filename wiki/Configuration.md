@@ -185,21 +185,20 @@ settings with the `lyrics animation` row. In `"regular"` text, empty
 placeholder and `No Lyrics` rows do not animate.
 
 `"vim"` text types lyric lines into a Helix-style buffer layout:
-right-aligned line-number gutter with relative numbers around the
-current line (current line absolute), and a bottom status bar with mode
-(`INS`/`NOR`/`SEL`), `lyrics.txt`, `[+]`, `1 sel`, cursor line/column,
-and provider. Line numbers stay relative to the current line even while
-beat swaps cycle the mode, so the gutter does not flicker. Lines
-are typed fast at the real terminal cursor with variable delays (pauses
-on spaces, punctuation, and occasional hesitations). When the lyric line
-changes, the previous line stays in the buffer and the new line is typed
-below it; nothing is ever deleted, and the view scrolls to keep the
-cursor line visible. When word-level timing is available, words are typed
-when they become active so the line appears word by word in sync with
-the regular lyrics timing. Each beat pulse on the audio swaps the mode
-`INS` → `NOR` → `SEL` and swaps the status bar colors; `SEL` highlights
-the typed line in reverse video. `"vim"` mode does not use the
-big-letter slide or word-sync animations. The settings row shows `Vim`
+right-aligned absolute line-number gutter that counts `1`, `2`, `3` in
+order with the active line numbered as its real line, and a bottom status
+bar with mode (`INS`/`NOR`/`SEL`), `lyrics.txt`, `[+]`, `1 sel`, cursor
+line/column, and provider. Lines are typed fast at the real terminal cursor
+with variable delays (pauses on spaces, punctuation, and occasional
+hesitations). When the lyric line changes, the previous line stays in the
+buffer and the new line is typed below it; nothing is ever deleted, and the
+view scrolls to keep the cursor line visible. When word-level timing is
+available, words are typed when they become active so the line appears word
+by word in sync with the regular lyrics timing. Each beat pulse on the audio
+swaps the mode `INS` → `NOR` → `SEL`, swaps both the typed text and status
+bar colors, and moves the cursor to the next lyric line in the buffer.
+`SEL` highlights the active line in reverse video. `"vim"` mode does not use
+the big-letter slide or word-sync animations. The settings row shows `Vim`
 and `Regular`.
 
 ## Lyrics
