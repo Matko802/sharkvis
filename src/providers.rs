@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::crypto::{base64_decode, hex_lower, hmac_sha256};
 use crate::lyrics::{
-    decode_entities, distribute_plain, finalize_lines, levenshtein, normalize_name,
+    artist_aliases, decode_entities, distribute_plain, finalize_lines, levenshtein, normalize_name,
     parse_inline_words, parse_lrc, parse_ttml, parse_ttml_plain, ranked_video_ids, sanitize_query,
     url_encode, FetchOpts, LyricLine, LyricWord,
 };
@@ -18,6 +18,40 @@ pub(crate) struct ProviderOutcome {
 }
 
 fn none(contacted: bool) -> ProviderOutcome {
+    ProviderOutcome {
+        lines: None,
+        contacted,
+    }
+}
+
+fn fetch_with_aliases<F>(
+    artist: &str,
+    title: &str,
+    duration: f64,
+    mut fetch: F,
+) -> ProviderOutcome
+where
+    F: FnMut(&str) -> ProviderOutcome,
+{
+    let first = fetch(artist);
+    if first.lines.is_some() {
+        return first;
+    }
+    let mut contacted = first.contacted;
+    let want = normalize_name(artist);
+    for alias in artist_aliases(artist, title, duration) {
+        if normalize_name(&alias) == want {
+            continue;
+        }
+        let out = fetch(&alias);
+        contacted |= out.contacted;
+        if out.lines.is_some() {
+            return ProviderOutcome {
+                lines: out.lines,
+                contacted,
+            };
+        }
+    }
     ProviderOutcome {
         lines: None,
         contacted,
@@ -2284,12 +2318,14 @@ fn fetch_lyprio(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> P
     );
     let mut contacted = best.contacted;
     let mut best_quality = lyprio_result_quality(&best);
+    let mut aliases: Option<Vec<String>> = None;
     if best.lines.is_none() || (opts.prefer_word_synced && best_quality < 2) {
-        for alias in crate::lyrics::lyprio_artist_aliases(artist, title, duration) {
+        let list = aliases.get_or_insert_with(|| artist_aliases(artist, title, duration));
+        for alias in list.iter() {
             let alt = lyprio_search_all_sources(
                 base,
                 &key,
-                &alias,
+                alias,
                 title,
                 &opts.album,
                 duration,
@@ -2307,24 +2343,31 @@ fn fetch_lyprio(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> P
         }
     }
     if best.lines.is_none() {
-        for (album, dur) in [("", duration), ("", 0.0)] {
-            let loose = lyprio_search_all_sources(
-                base,
-                &key,
-                artist,
-                title,
-                album,
-                dur,
-                video_id,
-            );
-            contacted |= loose.contacted;
-            let quality = lyprio_result_quality(&loose);
-            if quality > best_quality || (loose.lines.is_some() && best.lines.is_none()) {
-                best = loose;
-                best_quality = quality;
-                if best.lines.is_some() {
-                    break;
+        let list = aliases.get_or_insert_with(|| artist_aliases(artist, title, duration));
+        let artists = std::iter::once(artist.to_string()).chain(list.iter().cloned());
+        for name in artists {
+            for (album, dur) in [("", duration), ("", 0.0)] {
+                let loose = lyprio_search_all_sources(
+                    base,
+                    &key,
+                    &name,
+                    title,
+                    album,
+                    dur,
+                    video_id,
+                );
+                contacted |= loose.contacted;
+                let quality = lyprio_result_quality(&loose);
+                if quality > best_quality || (loose.lines.is_some() && best.lines.is_none()) {
+                    best = loose;
+                    best_quality = quality;
+                    if best.lines.is_some() {
+                        break;
+                    }
                 }
+            }
+            if best.lines.is_some() {
+                break;
             }
         }
     }
@@ -2335,6 +2378,12 @@ fn fetch_lyprio(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> P
 }
 
 fn fetch_betterlyrics(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
+    fetch_with_aliases(artist, title, duration, |artist| {
+        fetch_betterlyrics_once(artist, title, duration)
+    })
+}
+
+fn fetch_betterlyrics_once(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
     let mut url = format!(
         "https://lyrics-api.boidu.dev/getLyrics?s={}&a={}",
         url_encode(title),
@@ -2366,23 +2415,231 @@ fn fetch_lrcred(
     artist: &str,
     title: &str,
     duration: f64,
+    album: &str,
     single_attempt: bool,
 ) -> ProviderOutcome {
-    let first = lrcred_lookup(artist, title, duration);
+    fetch_with_aliases(artist, title, duration, |artist| {
+        fetch_lrcred_once(artist, title, duration, album, single_attempt)
+    })
+}
+
+fn fetch_lrcred_once(
+    artist: &str,
+    title: &str,
+    duration: f64,
+    album: &str,
+    single_attempt: bool,
+) -> ProviderOutcome {
+    let first = lrcred_lookup(artist, title, duration, album);
     if first.lines.is_some() || single_attempt {
         return first;
     }
-    let clean = sanitize_query(title);
-    if !clean.is_empty() && clean != title {
-        let retry = lrcred_lookup(artist, &clean, 0.0);
+    let clean = lrcred_clean_title(title);
+    if !clean.is_empty() && (clean != title || duration > 0.0) {
+        let retry = lrcred_lookup(artist, &clean, 0.0, album);
         if retry.lines.is_some() {
-            return retry;
+            return ProviderOutcome {
+                lines: retry.lines,
+                contacted: first.contacted || retry.contacted,
+            };
         }
     }
     first
 }
 
-fn lrcred_lookup(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
+fn lrcred_clean_title(title: &str) -> String {
+    let cleaned = clean_standalone_decorators(&clean_bracketed_decorators(title));
+    if !cleaned.trim().is_empty() {
+        return cleaned;
+    }
+    sanitize_query(title)
+}
+
+fn lrcred_clean_base_title(value: &str) -> String {
+    lr_clean_core_title(&strip_feat_and_decorators(value))
+}
+
+const LRCRED_MODIFIERS: [&str; 25] = [
+    "slowed",
+    "reverb",
+    "remix",
+    "mixed",
+    "dj mix",
+    "mashup",
+    "cover",
+    "tribute",
+    "karaoke",
+    "instrumental",
+    "acoustic",
+    "sped up",
+    "speed up",
+    "live",
+    "edit",
+    "versión",
+    "version",
+    "bpm",
+    "guitar",
+    "piano",
+    "lofi",
+    "lo-fi",
+    "nightcore",
+    "club mix",
+    "extended mix",
+];
+
+fn lrcred_text_has_modifier(text: &str, modifier: &str) -> bool {
+    contains_bounded_phrase(&lr_normalize_title(text), &lr_normalize_title(modifier))
+}
+
+fn lrcred_artists_overlap(target: &str, candidate: &str) -> bool {
+    let target_tokens = split_artist_tokens(target);
+    let candidate_tokens = split_artist_tokens(candidate);
+    target_tokens.iter().any(|ta| {
+        candidate_tokens
+            .iter()
+            .any(|ia| ia == ta || ia.contains(ta.as_str()) || ta.contains(ia.as_str()))
+    })
+}
+
+fn lrcred_best_result<'a>(
+    results: &'a [Value],
+    title: &str,
+    artist: &str,
+    duration: f64,
+    album: &str,
+) -> Option<&'a Value> {
+    let target_full_title = normalize_name(title);
+    let target_base_title = lrcred_clean_base_title(title);
+    let target_artist = normalize_name(artist);
+    let target_album = normalize_name(album);
+
+    let target_modifiers: Vec<&str> = LRCRED_MODIFIERS
+        .iter()
+        .copied()
+        .filter(|kw| {
+            lrcred_text_has_modifier(title, kw)
+                || (!album.is_empty() && lrcred_text_has_modifier(album, kw))
+        })
+        .collect();
+
+    let mut best: Option<(&Value, f64)> = None;
+    for item in results {
+        let item_duration = item.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        if duration > 0.0 && item_duration > 0.0 && (item_duration - duration).abs() > 2.0 {
+            continue;
+        }
+        let track_name = item
+            .get("track_name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let artist_name = item
+            .get("artist_name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let album_name = item
+            .get("album_name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let item_full_title = normalize_name(track_name);
+        let item_base_title = lrcred_clean_base_title(track_name);
+        let item_artist = normalize_name(artist_name);
+        let item_album = normalize_name(album_name);
+
+        let mut score = 0.0;
+        if !target_full_title.is_empty()
+            && !item_full_title.is_empty()
+            && target_full_title == item_full_title
+        {
+            score += 50.0;
+        } else if !target_base_title.is_empty() && !item_base_title.is_empty() {
+            if target_base_title == item_base_title {
+                score += 35.0;
+            } else if item_base_title.contains(&target_base_title)
+                || target_base_title.contains(&item_base_title)
+            {
+                score += 15.0;
+            } else {
+                score -= 40.0;
+            }
+        }
+
+        if !target_artist.is_empty() && !item_artist.is_empty() {
+            if target_artist == item_artist {
+                score += 30.0;
+            } else if item_artist.contains(&target_artist)
+                || target_artist.contains(&item_artist)
+            {
+                score += 15.0;
+            } else if lrcred_artists_overlap(artist, artist_name) {
+                score += 10.0;
+            } else {
+                continue;
+            }
+        }
+
+        if !target_album.is_empty() && !item_album.is_empty() {
+            if target_album == item_album {
+                score += 35.0;
+            } else if item_album.contains(&target_album)
+                || target_album.contains(&item_album)
+            {
+                score += 20.0;
+            }
+            let target_single = target_album.contains("single");
+            let item_single = item_album.contains("single");
+            if !target_single && item_single {
+                score -= 15.0;
+            } else if target_single && item_single {
+                score += 10.0;
+            }
+        }
+
+        if duration > 0.0 && item_duration > 0.0 {
+            let diff = (item_duration - duration).abs();
+            if diff == 0.0 {
+                score += 25.0;
+            } else if diff <= 1.0 {
+                score += 20.0;
+            } else if diff <= 2.0 {
+                score += 15.0;
+            }
+        }
+
+        match item
+            .get("timing_type")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_lowercase()
+            .as_str()
+        {
+            "word" => score += 15.0,
+            "line" => score += 8.0,
+            _ => score -= 10.0,
+        }
+
+        for kw in LRCRED_MODIFIERS {
+            if lrcred_text_has_modifier(track_name, kw)
+                || (!album_name.is_empty() && lrcred_text_has_modifier(album_name, kw))
+            {
+                if !target_modifiers.contains(&kw) {
+                    score -= 30.0;
+                }
+            }
+        }
+
+        if best.as_ref().is_none_or(|(_, best_score)| score > *best_score) {
+            best = Some((item, score));
+        }
+    }
+    best.filter(|(_, score)| *score > 0.0).map(|(item, _)| item)
+}
+
+fn lrcred_lookup(
+    artist: &str,
+    title: &str,
+    duration: f64,
+    album: &str,
+) -> ProviderOutcome {
     let url = format!(
         "https://lrc.red/api/v1?q={}",
         url_encode(format!("{} {}", title, artist).trim())
@@ -2399,33 +2656,7 @@ fn lrcred_lookup(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
     let Some(results) = v.get("results").and_then(|r| r.as_array()) else {
         return none(true);
     };
-    let want_title = normalize_name(title);
-    let want_artist = normalize_name(artist);
-    let mut best: Option<(&Value, f64)> = None;
-    for r in results {
-        let d = r.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0);
-        if duration > 0.0 && d > 0.0 && (d - duration).abs() > 3.0 {
-            continue;
-        }
-        let name = normalize_name(r.get("track_name").and_then(|x| x.as_str()).unwrap_or(""));
-        let art = normalize_name(r.get("artist_name").and_then(|x| x.as_str()).unwrap_or(""));
-        let mut score = 0.0;
-        if !want_title.is_empty() && name == want_title {
-            score += 50.0;
-        } else if !name.is_empty() && (name.contains(&want_title) || want_title.contains(&name)) {
-            score += 20.0;
-        }
-        if !want_artist.is_empty() && art == want_artist {
-            score += 40.0;
-        }
-        if duration > 0.0 && d > 0.0 {
-            score -= (d - duration).abs();
-        }
-        if best.as_ref().is_none_or(|(_, bs)| score > *bs) {
-            best = Some((r, score));
-        }
-    }
-    let Some((hit, _)) = best else {
+    let Some(hit) = lrcred_best_result(results, title, artist, duration, album) else {
         return none(true);
     };
     let Some(url) = hit.get("lyricsUrl").and_then(|x| x.as_str()) else {
@@ -2475,11 +2706,13 @@ fn unison_request(url: &str, duration: f64) -> Option<(Vec<LyricLine>, bool)> {
 }
 
 fn fetch_unison(artist: &str, title: &str, duration: f64, video_id: &str) -> ProviderOutcome {
+    let mut contacted = false;
     if !video_id.trim().is_empty() {
         let url = format!(
             "https://unison.boidu.dev/lyrics?v={}",
             url_encode(video_id.trim())
         );
+        contacted = true;
         if let Some((lines, _)) = unison_request(&url, duration) {
             return ProviderOutcome {
                 lines: Some(lines),
@@ -2487,6 +2720,16 @@ fn fetch_unison(artist: &str, title: &str, duration: f64, video_id: &str) -> Pro
             };
         }
     }
+    let meta = fetch_with_aliases(artist, title, duration, |artist| {
+        unison_lookup(artist, title, duration)
+    });
+    ProviderOutcome {
+        lines: meta.lines,
+        contacted: contacted || meta.contacted,
+    }
+}
+
+fn unison_lookup(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
     let mut url = format!(
         "https://unison.boidu.dev/lyrics?song={}",
         url_encode(title)
@@ -2748,6 +2991,18 @@ fn fetch_lrclib(
     album: &str,
     single_attempt: bool,
 ) -> ProviderOutcome {
+    fetch_with_aliases(artist, title, duration, |artist| {
+        fetch_lrclib_once(artist, title, duration, album, single_attempt)
+    })
+}
+
+fn fetch_lrclib_once(
+    artist: &str,
+    title: &str,
+    duration: f64,
+    album: &str,
+    single_attempt: bool,
+) -> ProviderOutcome {
     let known_duration = {
         let ms = (duration * 1000.0) as i64;
         (ms > 0).then_some(ms)
@@ -2809,7 +3064,35 @@ fn kugou_title(title: &str) -> String {
     s.trim().to_string()
 }
 
+fn kugou_pick_candidate<'a>(cands: &'a [Value], duration: f64) -> Option<&'a Value> {
+    if duration <= 0.0 {
+        return cands.first();
+    }
+    let mut best: Option<(&Value, f64)> = None;
+    for c in cands {
+        let d = c.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let diff = if d > 10000.0 {
+            (d / 1000.0 - duration).abs()
+        } else {
+            (d - duration).abs()
+        };
+        if diff > 8.0 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(_, bd)| diff < *bd) {
+            best = Some((c, diff));
+        }
+    }
+    best.map(|(cand, _)| cand)
+}
+
 fn fetch_kugou(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
+    fetch_with_aliases(artist, title, duration, |artist| {
+        fetch_kugou_once(artist, title, duration)
+    })
+}
+
+fn fetch_kugou_once(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
     let keyword = format!("{} - {}", kugou_title(title), artist.replace(", ", "、"))
         .trim()
         .to_string();
@@ -2835,22 +3118,7 @@ fn fetch_kugou(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
     let Some(cands) = v.get("candidates").and_then(|c| c.as_array()) else {
         return none(true);
     };
-    let mut best: Option<(&Value, f64)> = None;
-    for c in cands {
-        let d = c.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0);
-        let diff = if d > 10000.0 {
-            (d / 1000.0 - duration).abs()
-        } else {
-            (d - duration).abs()
-        };
-        if duration > 0.0 && diff > 8.0 {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(_, bd)| diff < *bd) {
-            best = Some((c, diff));
-        }
-    }
-    let Some((cand, _)) = best.or_else(|| cands.first().map(|c| (c, 0.0))) else {
+    let Some(cand) = kugou_pick_candidate(cands, duration) else {
         return none(true);
     };
     let Some(id) = cand.get("id").and_then(|x| x.as_i64()) else {
@@ -2939,17 +3207,9 @@ fn find_jwt(s: &str) -> Option<String> {
     None
 }
 
-fn fetch_limusic(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> ProviderOutcome {
-    let raw_id = opts.video_id.trim();
-    let candidates = if provider_video_id(raw_id).is_some() {
-        vec![raw_id.to_string()]
-    } else if !artist.trim().is_empty() && !title.trim().is_empty() {
-        ranked_video_ids(artist, title, duration)
-    } else {
-        return none(false);
-    };
+fn limusic_try_ids(ids: &[String]) -> (Option<Vec<LyricLine>>, bool) {
     let mut contacted = false;
-    for video_id in candidates {
+    for video_id in ids {
         let url = format!("https://lyrics.limusic.app/v1/lyrics/{}", video_id);
         let Some((status, body)) = get(
             &url,
@@ -2967,9 +3227,33 @@ fn fetch_limusic(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> 
         if !(200..300).contains(&status) {
             continue;
         }
-        if let Some(lines) = parse_limusic(&body, &video_id) {
+        if let Some(lines) = parse_limusic(&body, video_id) {
+            return (Some(lines), contacted);
+        }
+    }
+    (None, contacted)
+}
+
+fn fetch_limusic(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> ProviderOutcome {
+    let raw_id = opts.video_id.trim();
+    let mut contacted = false;
+    if provider_video_id(raw_id).is_some() {
+        let (lines, hit) = limusic_try_ids(&[raw_id.to_string()]);
+        contacted |= hit;
+        if lines.is_some() {
             return ProviderOutcome {
-                lines: Some(lines),
+                lines,
+                contacted: true,
+            };
+        }
+    }
+    if !artist.trim().is_empty() && !title.trim().is_empty() {
+        let ids = ranked_video_ids(artist, title, duration);
+        let (lines, hit) = limusic_try_ids(&ids);
+        contacted |= hit;
+        if lines.is_some() {
+            return ProviderOutcome {
+                lines,
                 contacted: true,
             };
         }
@@ -3099,17 +3383,9 @@ fn parse_simpmusic(body: &str, duration: f64) -> Option<Vec<LyricLine>> {
     Some(lines)
 }
 
-fn fetch_simpmusic(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> ProviderOutcome {
-    let raw_id = opts.video_id.trim();
-    let candidates = if provider_video_id(raw_id).is_some() {
-        vec![raw_id.to_string()]
-    } else if !artist.trim().is_empty() && !title.trim().is_empty() {
-        ranked_video_ids(artist, title, duration)
-    } else {
-        return none(false);
-    };
+fn simpmusic_try_ids(ids: &[String], duration: f64) -> (Option<Vec<LyricLine>>, bool) {
     let mut contacted = false;
-    for video_id in candidates {
+    for video_id in ids {
         let url = format!("https://api-lyrics.simpmusic.org/v1/{}", video_id);
         let Some((status, body)) = get(
             &url,
@@ -3125,8 +3401,32 @@ fn fetch_simpmusic(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -
             continue;
         }
         if let Some(lines) = parse_simpmusic(&body, duration) {
+            return (Some(lines), contacted);
+        }
+    }
+    (None, contacted)
+}
+
+fn fetch_simpmusic(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> ProviderOutcome {
+    let raw_id = opts.video_id.trim();
+    let mut contacted = false;
+    if provider_video_id(raw_id).is_some() {
+        let (lines, hit) = simpmusic_try_ids(&[raw_id.to_string()], duration);
+        contacted |= hit;
+        if lines.is_some() {
             return ProviderOutcome {
-                lines: Some(lines),
+                lines,
+                contacted: true,
+            };
+        }
+    }
+    if !artist.trim().is_empty() && !title.trim().is_empty() {
+        let ids = ranked_video_ids(artist, title, duration);
+        let (lines, hit) = simpmusic_try_ids(&ids, duration);
+        contacted |= hit;
+        if lines.is_some() {
+            return ProviderOutcome {
+                lines,
                 contacted: true,
             };
         }
@@ -3314,15 +3614,196 @@ fn parse_limusic(body: &str, video_id: &str) -> Option<Vec<LyricLine>> {
     Some(out)
 }
 
-fn fetch_paxsenix(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
+fn fetch_paxsenix(
+    artist: &str,
+    title: &str,
+    duration: f64,
+    album: &str,
+) -> ProviderOutcome {
+    fetch_with_aliases(artist, title, duration, |artist| {
+        fetch_paxsenix_once(artist, title, duration, album)
+    })
+}
+
+fn paxsenix_clean_title(title: &str) -> String {
+    let mut cleaned = strip_feat_and_decorators(title);
+    cleaned = sanitize_query(&cleaned);
+    let lower = cleaned.to_ascii_lowercase();
+    for suffix in [
+        " - official music video",
+        " - official video",
+        " - official audio",
+        " - official lyric video",
+        " - lyric video",
+        " - lyrics video",
+        " - visualizer",
+        " - audio",
+        " - video",
+    ] {
+        if lower.ends_with(suffix) {
+            cleaned.truncate(cleaned.len() - suffix.len());
+            break;
+        }
+    }
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        title.trim().to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn paxsenix_clean_artist(artist: &str) -> String {
+    split_artist_tokens(artist)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| normalize_name(artist))
+}
+
+fn paxsenix_similarity(a: &str, b: &str) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if a == b {
+        return 1.0;
+    }
+    let distance = levenshtein(a, b);
+    let max_len = a.chars().count().max(b.chars().count());
+    if max_len == 0 {
+        return 1.0;
+    }
+    1.0 - distance as f64 / max_len as f64
+}
+
+fn paxsenix_tokens_match(a: &str, b: &str) -> bool {
+    a == b
+        || a.contains(b)
+        || b.contains(a)
+        || paxsenix_similarity(a, b) >= 0.82
+}
+
+fn paxsenix_artist_score(target: &[String], result: &[String]) -> f64 {
+    if target.is_empty() || result.is_empty() {
+        return 0.0;
+    }
+    let matched_target = target
+        .iter()
+        .filter(|t| result.iter().any(|r| paxsenix_tokens_match(t, r)))
+        .count();
+    let matched_result = result
+        .iter()
+        .filter(|r| target.iter().any(|t| paxsenix_tokens_match(t, r)))
+        .count();
+    (matched_target as f64 / target.len() as f64)
+        .max(matched_result as f64 / result.len() as f64)
+}
+
+fn paxsenix_score_result(
+    attr: &Value,
+    title: &str,
+    artist: &str,
+    duration: f64,
+    album: &str,
+) -> f64 {
+    let result_name_raw = attr.get("name").and_then(|x| x.as_str()).unwrap_or("");
+    let result_title = normalize_name(result_name_raw);
+    let target_title = normalize_name(title);
+    let result_artist_raw = attr
+        .get("artistName")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let result_artists = split_artist_tokens(result_artist_raw);
+    let target_artists = split_artist_tokens(artist);
+    let target_album = normalize_name(album);
+    let result_duration = attr
+        .get("durationInMillis")
+        .and_then(|x| x.as_f64())
+        .unwrap_or(0.0);
+
+    let mut score = 0.0;
+    if duration > 0.0 && result_duration > 0.0 {
+        let delta = (result_duration - duration * 1000.0).abs();
+        score += if delta <= 2_000.0 {
+            30.0
+        } else if delta <= 5_000.0 {
+            20.0
+        } else if delta <= 10_000.0 {
+            5.0
+        } else {
+            -30.0
+        };
+    }
+
+    if !target_title.is_empty() && !result_title.is_empty() {
+        let sim = paxsenix_similarity(&target_title, &result_title);
+        score += if result_title == target_title {
+            90.0
+        } else if result_title.contains(&target_title) || target_title.contains(&result_title) {
+            60.0 + sim * 20.0
+        } else if sim >= 0.75 {
+            sim * 70.0
+        } else {
+            sim * 30.0
+        };
+        if is_disqualified_variant(title, result_name_raw) {
+            score -= 60.0;
+        }
+    }
+
+    let artist_overlap = paxsenix_artist_score(&target_artists, &result_artists);
+    score += artist_overlap * 60.0;
+    if artist_overlap == 0.0 {
+        score -= 40.0;
+    }
+
+    if !target_album.is_empty() {
+        if let Some(result_album) = attr.get("albumName").and_then(|x| x.as_str()) {
+            let result_album = normalize_name(result_album);
+            if !result_album.is_empty()
+                && paxsenix_similarity(&target_album, &result_album) >= 0.8
+            {
+                score += 15.0;
+            }
+        }
+    }
+    score
+}
+
+fn fetch_paxsenix_once(
+    artist: &str,
+    title: &str,
+    duration: f64,
+    album: &str,
+) -> ProviderOutcome {
     let Some(token) = apple_token() else {
         return none(false);
     };
-    let query = format!("{} {}", title, artist).trim().to_string();
-    let url = format!(
-        "https://amp-api.music.apple.com/v1/catalog/us/search?term={}&types=songs&limit=25&l=en-US&platform=web&format%5Bresources%5D=map&include%5Bsongs%5D=artists&extend=artistUrl",
-        url_encode(&query)
-    );
+    let clean_title = paxsenix_clean_title(title);
+    let clean_artist = paxsenix_clean_artist(artist);
+    let mut queries: Vec<String> = Vec::new();
+    let combined = format!("{} {}", clean_title, clean_artist).trim().to_string();
+    if !combined.is_empty() {
+        queries.push(combined);
+    }
+    let title_only = clean_title.trim().to_string();
+    if !title_only.is_empty() && !queries.contains(&title_only) {
+        queries.push(title_only);
+    }
+    let album_trimmed = album.trim();
+    if !album_trimmed.is_empty() {
+        let with_album = format!("{} {} {}", clean_title, clean_artist, album_trimmed)
+            .trim()
+            .to_string();
+        if !with_album.is_empty() && !queries.contains(&with_album) {
+            queries.push(with_album);
+        }
+    }
+    if queries.is_empty() {
+        return none(false);
+    }
     let auth = format!("Bearer {}", token);
     let headers = [
         ("Authorization", auth.as_str()),
@@ -3335,86 +3816,71 @@ fn fetch_paxsenix(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
         ("Accept", "application/json"),
         ("x-apple-renewal", "true"),
     ];
-    let Some((status, body)) = get(&url, &headers) else {
-        return none(false);
-    };
-    if status == 401 {
-        if let Ok(mut guard) = APPLE_TOKEN.lock() {
-            *guard = None;
-        }
-        return none(true);
-    }
-    if !(200..300).contains(&status) {
-        return none(true);
-    }
-    let Ok(v) = serde_json::from_str::<Value>(&body) else {
-        return none(true);
-    };
-    let Some(data) = v
-        .get("results")
-        .and_then(|r| r.get("songs"))
-        .and_then(|s| s.get("data"))
-        .and_then(|d| d.as_array())
-    else {
-        return none(true);
-    };
-    let resources = v
-        .get("resources")
-        .and_then(|r| r.get("songs"))
-        .and_then(|s| s.as_object());
-    let want_title = normalize_name(title);
-    let mut cands: Vec<(String, f64)> = Vec::new();
-    for song in data {
-        let Some(id) = song.get("id").and_then(|x| x.as_str()) else {
+    let mut contacted = false;
+    let mut scores: HashMap<String, f64> = HashMap::new();
+    for query in &queries {
+        let url = format!(
+            "https://amp-api.music.apple.com/v1/catalog/us/search?term={}&types=songs&limit=25&l=en-US&platform=web&format%5Bresources%5D=map&include%5Bsongs%5D=artists&extend=artistUrl",
+            url_encode(query)
+        );
+        let Some((status, body)) = get(&url, &headers) else {
             continue;
         };
-        let Some(attr) = resources
-            .and_then(|m| m.get(id))
-            .and_then(|r| r.get("attributes"))
+        contacted = true;
+        if status == 401 {
+            if let Ok(mut guard) = APPLE_TOKEN.lock() {
+                *guard = None;
+            }
+            return none(true);
+        }
+        if !(200..300).contains(&status) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&body) else {
+            continue;
+        };
+        let Some(data) = v
+            .get("results")
+            .and_then(|r| r.get("songs"))
+            .and_then(|s| s.get("data"))
+            .and_then(|d| d.as_array())
         else {
             continue;
         };
-        let name = normalize_name(attr.get("name").and_then(|x| x.as_str()).unwrap_or(""));
-        let art = normalize_name(
-            attr.get("artistName")
-                .and_then(|x| x.as_str())
-                .unwrap_or(""),
-        );
-        let d = attr
-            .get("durationInMillis")
-            .and_then(|x| x.as_f64())
-            .unwrap_or(0.0);
-        let mut score = 0.0;
-        if name == want_title {
-            score += 90.0;
-        } else if !name.is_empty() && (name.contains(&want_title) || want_title.contains(&name)) {
-            score += 50.0;
-        }
-        let want_artist = normalize_name(artist);
-        if !want_artist.is_empty() && art == want_artist {
-            score += 40.0;
-        }
-        if duration > 0.0 && d > 0.0 {
-            let delta = (d / 1000.0 - duration).abs();
-            score += if delta <= 2.0 {
-                30.0
-            } else if delta <= 5.0 {
-                15.0
-            } else if delta <= 10.0 {
-                5.0
-            } else {
-                -30.0
+        let resources = v
+            .get("resources")
+            .and_then(|r| r.get("songs"))
+            .and_then(|s| s.as_object());
+        for song in data {
+            let Some(id) = song.get("id").and_then(|x| x.as_str()) else {
+                continue;
             };
-        }
-        if score >= 40.0 {
-            cands.push((id.to_string(), score));
+            let Some(attr) = resources
+                .and_then(|m| m.get(id))
+                .and_then(|r| r.get("attributes"))
+            else {
+                continue;
+            };
+            let score = paxsenix_score_result(attr, title, artist, duration, album);
+            if score >= 40.0 {
+                let entry = scores.entry(id.to_string()).or_insert(f64::NEG_INFINITY);
+                if score > *entry {
+                    *entry = score;
+                }
+            }
         }
     }
+    if !contacted {
+        return none(false);
+    }
+    let mut cands: Vec<(String, f64)> = scores.into_iter().collect();
     cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut best: Option<Vec<LyricLine>> = None;
-    let contacted = true;
-    for (id, _) in cands.iter().take(5) {
-        let url = format!("https://lyrics.paxsenix.org/apple-music/lyrics?id={}", url_encode(id));
+    for (id, _) in cands.iter().take(10) {
+        let url = format!(
+            "https://lyrics.paxsenix.org/apple-music/lyrics?id={}",
+            url_encode(id)
+        );
         let Some((status, body)) = get(&url, &[("User-Agent", "Metrolist")]) else {
             continue;
         };
@@ -3429,7 +3895,7 @@ fn fetch_paxsenix(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
     }
     ProviderOutcome {
         lines: best,
-        contacted,
+        contacted: true,
     }
 }
 
@@ -3569,28 +4035,40 @@ pub(crate) fn fetch_provider(
     match name {
         "lyprio" | "lyrio" => fetch_lyprio(artist, title, duration, opts),
         "betterlyrics" => fetch_betterlyrics(artist, title, duration),
-        "lrcred" => fetch_lrcred(artist, title, duration, single_attempt),
+        "lrcred" => fetch_lrcred(
+            artist,
+            title,
+            duration,
+            &opts.album,
+            single_attempt,
+        ),
         "unison" => fetch_unison(artist, title, duration, &opts.video_id),
         "simpmusic" => fetch_simpmusic(artist, title, duration, opts),
         "lrclib" => fetch_lrclib(artist, title, duration, &opts.album, single_attempt),
         "kugou" => fetch_kugou(artist, title, duration),
-        "paxsenix" => fetch_paxsenix(artist, title, duration),
+        "paxsenix" => fetch_paxsenix(artist, title, duration, &opts.album),
         "limusic" => fetch_limusic(artist, title, duration, opts),
-        "musixmatch" => ProviderOutcome {
-            lines: crate::musixmatch::fetch_musixmatch(artist, title, duration),
-            contacted: true,
-        },
+        "musixmatch" => fetch_with_aliases(artist, title, duration, |artist| {
+            ProviderOutcome {
+                lines: crate::musixmatch::fetch_musixmatch(artist, title, duration),
+                contacted: true,
+            }
+        }),
         _ => none(false),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::{
         lyprio_artists_match, lyprio_endpoint, lyprio_request_body, lyprio_result_names_artist,
         lyprio_result_to_lines, lyprio_retry_delay_ms, lyprio_valid_base_url, mlx_song_artist,
-        parse_elrc, parse_limusic, parse_lyricsfile, parse_mlx, parse_paxsenix, parse_simpmusic,
-        tag_time, FetchOpts, DEFAULT_LYPRIO_KEY, DEFAULT_LYPRIO_URL,
+        kugou_pick_candidate, lrcred_best_result, lrcred_clean_title, parse_elrc, parse_limusic,
+        parse_lyricsfile, parse_mlx, parse_paxsenix, parse_simpmusic, paxsenix_clean_artist,
+        paxsenix_clean_title, paxsenix_score_result, tag_time, FetchOpts, DEFAULT_LYPRIO_KEY,
+        DEFAULT_LYPRIO_URL,
     };
 
     #[test]
@@ -4223,5 +4701,64 @@ plain: |
         assert!(lyprio_artists_match("The Beatles", "Beatles"));
         assert!(!lyprio_artists_match("Coldplay", "Some Other"));
         assert!(lyprio_artists_match("YOASOBI", "幾田りら"));
+    }
+
+    #[test]
+    fn lrcred_match_uses_artist_tokens_album_and_duration() {
+        let results: Vec<Value> = serde_json::from_str(
+            r#"[
+              {"track_name":"イガク","artist_name":"Other Artist","album_name":"イガク","duration":121.0,"timing_type":"word","lyricsUrl":"/wrong"},
+              {"track_name":"イガク","artist_name":"原口沙輔","album_name":"イガク","duration":121.0,"timing_type":"word","lyricsUrl":"/right"},
+              {"track_name":"イガク","artist_name":"原口沙輔","album_name":"イガク","duration":140.0,"timing_type":"word","lyricsUrl":"/slow"}
+            ]"#,
+        )
+        .unwrap();
+        let best = lrcred_best_result(&results, "イガク", "原口沙輔", 121.0, "イガク").unwrap();
+        assert_eq!(best["lyricsUrl"], "/right");
+        assert!(lrcred_best_result(&results, "イガク", "Sasuke Haraguchi", 121.0, "イガク").is_none());
+        assert!(lrcred_best_result(&results[2..], "イガク", "原口沙輔", 121.0, "").is_none());
+        assert_eq!(lrcred_clean_title("Song (Official Video)"), "Song");
+    }
+
+    #[test]
+    fn kugou_rejects_duration_mismatched_candidates() {
+        let cands: Vec<Value> = serde_json::from_str(
+            r#"[{"id":1,"accesskey":"a","duration":130000},{"id":2,"accesskey":"b","duration":220000}]"#,
+        )
+        .unwrap();
+        assert!(kugou_pick_candidate(&cands, 121.0).is_none());
+        assert_eq!(kugou_pick_candidate(&cands, 0.0).unwrap()["id"], 1);
+        let close: Vec<Value> = serde_json::from_str(
+            r#"[{"id":1,"accesskey":"a","duration":130000},{"id":2,"accesskey":"b","duration":122000}]"#,
+        )
+        .unwrap();
+        assert_eq!(kugou_pick_candidate(&close, 121.0).unwrap()["id"], 2);
+    }
+
+    #[test]
+    fn paxsenix_cleans_queries_and_scores_matching_artist() {
+        let attr: Value = serde_json::from_str(
+            r#"{"name":"イガク","artistName":"原口沙輔","albumName":"イガク","durationInMillis":121000}"#,
+        )
+        .unwrap();
+        let good = paxsenix_score_result(&attr, "イガク", "原口沙輔", 121.0, "イガク");
+        let wrong_artist =
+            paxsenix_score_result(&attr, "イガク", "Some Other Artist", 121.0, "イガク");
+        assert!(good > wrong_artist);
+        assert!(good >= 40.0);
+        let remix: Value = serde_json::from_str(
+            r#"{"name":"イガク (Remix)","artistName":"原口沙輔","albumName":"イガク","durationInMillis":121000}"#,
+        )
+        .unwrap();
+        assert!(
+            paxsenix_score_result(&remix, "イガク", "原口沙輔", 121.0, "イガク")
+                < good
+        );
+        assert_eq!(paxsenix_clean_title("イガク (Official Video)"), "イガク");
+        assert_eq!(paxsenix_clean_title("Song feat. Guest"), "Song");
+        assert_eq!(
+            paxsenix_clean_artist("Sasuke Haraguchi feat. Guest"),
+            "sasuke haraguchi"
+        );
     }
 }

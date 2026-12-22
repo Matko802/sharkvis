@@ -1,5 +1,6 @@
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::lyric_anim::AnimStyle;
@@ -1376,7 +1377,7 @@ fn parse_cached_provider(text: &str) -> String {
 }
 
 const CACHE_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
-const CACHE_REVISION: &str = "v5";
+const CACHE_REVISION: &str = "v6";
 
 fn prune_lyrics_cache(dir: &std::path::Path, max_bytes: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1491,6 +1492,7 @@ fn dedup_rolling(lines: Vec<LyricLine>) -> Vec<LyricLine> {
     out
 }
 
+#[derive(Clone)]
 struct VideoHit {
     id: String,
     title: String,
@@ -1537,7 +1539,7 @@ fn has_disqualified_variant(text: &str, query: &str) -> bool {
         .any(|p| phrase_in(&norm, p) && !phrase_in(&q, p))
 }
 
-fn search_video_hits(artist: &str, title: &str) -> Vec<VideoHit> {
+fn search_video_hits_uncached(artist: &str, title: &str) -> Vec<VideoHit> {
     let query = format!("ytsearch5:{} {}", artist.trim(), title.trim());
     let Some(body) = cmd_out(
         "yt-dlp",
@@ -1590,6 +1592,31 @@ fn search_video_hits(artist: &str, title: &str) -> Vec<VideoHit> {
     out
 }
 
+fn search_video_hits(artist: &str, title: &str) -> Vec<VideoHit> {
+    static CACHE: LazyLock<Mutex<HashMap<String, (Instant, Vec<VideoHit>)>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = format!(
+        "{}\u{1f}{}",
+        artist.trim().to_lowercase(),
+        title.trim().to_lowercase()
+    );
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((when, hits)) = guard.get(&key) {
+            if when.elapsed() < Duration::from_secs(600) {
+                return hits.clone();
+            }
+        }
+    }
+    let hits = search_video_hits_uncached(artist, title);
+    if let Ok(mut guard) = CACHE.lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, (Instant::now(), hits.clone()));
+    }
+    hits
+}
+
 fn artist_alias_candidates(
     artist: &str,
     title: &str,
@@ -1640,8 +1667,48 @@ fn artist_alias_candidates(
     out
 }
 
-pub(crate) fn lyprio_artist_aliases(artist: &str, title: &str, duration: f64) -> Vec<String> {
+pub(crate) fn artist_aliases(artist: &str, title: &str, duration: f64) -> Vec<String> {
+    if artist.trim().is_empty() || title.trim().is_empty() {
+        return Vec::new();
+    }
     artist_alias_candidates(artist, title, duration, &search_video_hits(artist, title))
+}
+
+fn title_score_for_hit(
+    q_title: &str,
+    q_full: &str,
+    h_title: &str,
+    h_clean: &str,
+) -> Option<i64> {
+    if (q_title.is_empty() && q_full.is_empty()) || h_title.is_empty() {
+        return None;
+    }
+    if !q_title.is_empty() && (h_title == q_title || h_clean == q_title) {
+        return Some(70);
+    }
+    if !q_full.is_empty() && (h_title == q_full || h_clean == q_full) {
+        return Some(65);
+    }
+    if !q_title.is_empty() && (h_title.contains(q_title) || h_clean.contains(q_title)) {
+        return Some(52);
+    }
+    if !q_full.is_empty() && h_title.contains(q_full) {
+        return Some(48);
+    }
+    if !h_clean.is_empty() && q_title.contains(h_clean) {
+        return Some(42);
+    }
+    let base = if q_title.is_empty() { q_full } else { q_title };
+    let words: Vec<&str> = base.split(' ').filter(|w| w.chars().count() > 2).collect();
+    if words.is_empty() {
+        return None;
+    }
+    let h_words: HashSet<&str> = h_clean.split(' ').collect();
+    let common = words.iter().filter(|w| h_words.contains(*w)).count();
+    if common * 10 < words.len() * 7 {
+        return None;
+    }
+    Some(30 + (common as i64 * 10 / words.len() as i64))
 }
 
 fn hit_score(artist: &str, title: &str, duration: f64, hit: &VideoHit) -> Option<i64> {
@@ -1661,32 +1728,7 @@ fn hit_score(artist: &str, title: &str, duration: f64, hit: &VideoHit) -> Option
     let q_full = normalize_name(title);
     let h_title = normalize_name(&hit.title);
     let h_clean = normalize_name(&sanitize_query(&hit.title));
-    if (q_title.is_empty() && q_full.is_empty()) || h_title.is_empty() {
-        return None;
-    }
-    let title_score = if !q_title.is_empty() && (h_title == q_title || h_clean == q_title) {
-        70
-    } else if !q_full.is_empty() && (h_title == q_full || h_clean == q_full) {
-        65
-    } else if !q_title.is_empty() && (h_title.contains(&q_title) || h_clean.contains(&q_title)) {
-        52
-    } else if !q_full.is_empty() && h_title.contains(&q_full) {
-        48
-    } else if !h_clean.is_empty() && q_title.contains(&h_clean) {
-        42
-    } else {
-        let base = if q_title.is_empty() { &q_full } else { &q_title };
-        let words: Vec<&str> = base.split(' ').filter(|w| w.chars().count() > 2).collect();
-        if words.is_empty() {
-            return None;
-        }
-        let h_words: HashSet<&str> = h_clean.split(' ').collect();
-        let common = words.iter().filter(|w| h_words.contains(*w)).count();
-        if common * 10 < words.len() * 7 {
-            return None;
-        }
-        30 + (common as i64 * 10 / words.len() as i64)
-    };
+    let title_score = title_score_for_hit(&q_title, &q_full, &h_title, &h_clean)?;
     let mut score = title_score;
     let a = normalize_name(artist);
     if !a.is_empty() {
@@ -1711,6 +1753,46 @@ fn hit_score(artist: &str, title: &str, duration: f64, hit: &VideoHit) -> Option
     Some(score)
 }
 
+fn hit_score_relaxed(artist: &str, title: &str, duration: f64, hit: &VideoHit) -> Option<i64> {
+    if !hit
+        .channel
+        .chars()
+        .any(|c| c.is_alphabetic() && !c.is_ascii())
+    {
+        return None;
+    }
+    let query_all = format!("{} {}", title, artist);
+    if has_disqualified_variant(&hit.title, &query_all)
+        || has_disqualified_variant(&hit.channel, &query_all)
+    {
+        return None;
+    }
+    if duration >= 30.0 && hit.duration > 0.0 {
+        let lo = (duration - 45.0).max(15.0);
+        if hit.duration < lo || hit.duration > duration + 90.0 {
+            return None;
+        }
+    }
+    let q_title = normalize_name(&sanitize_query(title));
+    let q_full = normalize_name(title);
+    let h_title = normalize_name(&hit.title);
+    let h_clean = normalize_name(&sanitize_query(&hit.title));
+    let title_score = title_score_for_hit(&q_title, &q_full, &h_title, &h_clean)?;
+    if title_score < 52 {
+        return None;
+    }
+    let mut score = title_score;
+    if duration >= 30.0 && hit.duration > 0.0 {
+        let diff = (hit.duration - duration).abs();
+        if diff <= 10.0 {
+            score += 15;
+        } else if diff <= 30.0 {
+            score += 8;
+        }
+    }
+    Some(score)
+}
+
 fn fetch_subs(url: &str, cache_path: &str) -> Vec<LyricLine> {
     if !url.contains("youtube.com/watch") && !url.contains("youtu.be/") {
         return Vec::new();
@@ -1719,13 +1801,24 @@ fn fetch_subs(url: &str, cache_path: &str) -> Vec<LyricLine> {
 }
 
 pub(crate) fn ranked_video_ids(artist: &str, title: &str, duration: f64) -> Vec<String> {
-    let mut scored: Vec<(i64, usize, VideoHit)> = search_video_hits(artist, title)
-        .into_iter()
+    let hits = search_video_hits(artist, title);
+    let mut scored: Vec<(i64, usize, VideoHit)> = hits
+        .iter()
         .enumerate()
         .filter_map(|(i, hit)| {
-            hit_score(artist, title, duration, &hit).map(|score| (score, i, hit))
+            hit_score(artist, title, duration, hit).map(|score| (score, i, hit.clone()))
         })
         .collect();
+    if scored.is_empty() {
+        scored = hits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, hit)| {
+                hit_score_relaxed(artist, title, duration, hit)
+                    .map(|score| (score, i, hit.clone()))
+            })
+            .collect();
+    }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     scored
         .into_iter()
@@ -2136,7 +2229,7 @@ fn fetch_auto(
                 artist,
                 title,
                 duration,
-                matches!(name, "lrcred" | "lrclib"),
+                false,
                 opts,
             )
         };
@@ -3841,6 +3934,25 @@ mod port_tests {
             &wrong_artist
         )
         .is_none());
+    }
+
+    #[test]
+    fn relaxed_video_ranking_allows_native_uploader_channel() {
+        let native = super::VideoHit {
+            id: "F38EuG2dAyM".to_string(),
+            title: "イガク - 重音テト".to_string(),
+            channel: "原口沙輔".to_string(),
+            duration: 121.0,
+        };
+        let ascii = super::VideoHit {
+            id: "wrong000000".to_string(),
+            title: "イガク - 重音テト".to_string(),
+            channel: "Some Channel".to_string(),
+            duration: 121.0,
+        };
+        assert!(super::hit_score("Sasuke Haraguchi", "イガク", 121.0, &native).is_none());
+        assert!(super::hit_score_relaxed("Sasuke Haraguchi", "イガク", 121.0, &native).is_some());
+        assert!(super::hit_score_relaxed("Sasuke Haraguchi", "イガク", 121.0, &ascii).is_none());
     }
 
     #[test]
