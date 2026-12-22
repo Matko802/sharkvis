@@ -1291,7 +1291,7 @@ fn main() {
             force_draw = true;
         }
         if rnd.mode == RenderMode::Lyrics {
-            let rows = lyric.display_rows(&track, rnd.text_input);
+            let rows = lyric.display_rows(&track, false);
             if rows != last_lyric_rows {
                 last_lyric_rows = rows.clone();
                 force_draw = true;

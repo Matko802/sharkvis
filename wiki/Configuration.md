@@ -184,11 +184,12 @@ It only applies to lines with word-level timing and can be cycled in
 settings with the `lyrics animation` row. In `"regular"` text, empty
 placeholder and `No Lyrics` rows do not animate.
 
-`"input"` (also accepted as `"regular_input"`) combines the big-letter
-renderer with the vim typewriter: the line layout stays fixed while the
-glyphs appear character by character with the terminal cursor at the
-insertion point. Beat pulses switch the big-letter colors and advance to
-the next lyric line, and word-level timing still gates the reveal.
+`"input"` (also accepted as `"regular_input"`) renders the fake vim
+editor buffer as big block-letter text art: the current lyric line is
+typed glyph by glyph with the terminal cursor at the insertion point,
+previous lines remain in the gutter-numbered buffer, and the usual vim
+status bar is shown. Lyrics stay synced to the song (beat pulses only
+switch the mode and colors), and word-level timing still gates the reveal.
 
 `"vim"` text types lyric lines into a Helix-style buffer layout:
 right-aligned absolute line-number gutter that counts `1`, `2`, `3` in

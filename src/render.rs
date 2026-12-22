@@ -90,6 +90,7 @@ pub struct Renderer {
     vim_target: Vec<char>,
     vim_reveal: usize,
     vim_lines: Vec<Vec<char>>,
+    vim_line_nos: Vec<usize>,
     vim_line_cur: usize,
     vim_line_seen: bool,
     vim_next_at: Option<Instant>,
@@ -563,6 +564,7 @@ impl Renderer {
             vim_target: Vec::new(),
             vim_reveal: usize::MAX,
             vim_lines: Vec::new(),
+            vim_line_nos: Vec::new(),
             vim_line_cur: 1,
             vim_line_seen: false,
             vim_next_at: None,
@@ -739,6 +741,7 @@ impl Renderer {
         {
             self.vim_context.clear();
             self.vim_lines.clear();
+            self.vim_line_nos.clear();
             self.vim_source.clear();
             self.vim_target.clear();
             self.vim_reveal = usize::MAX;
@@ -816,8 +819,18 @@ impl Renderer {
             self.vim_line_seen = true;
             return;
         }
-        if self.vim_line_seen && !self.vim_source.is_empty() {
-            self.vim_lines.push(std::mem::take(&mut self.vim_source));
+        if line_changed && self.vim_line_seen {
+            if line_no > self.vim_line_cur {
+                if !self.vim_source.is_empty() {
+                    self.vim_lines.push(std::mem::take(&mut self.vim_source));
+                    self.vim_line_nos.push(self.vim_line_cur);
+                }
+            } else {
+                while self.vim_line_nos.last().is_some_and(|&n| n >= line_no) {
+                    self.vim_line_nos.pop();
+                    self.vim_lines.pop();
+                }
+            }
         }
         self.vim_source.clear();
         if target_changed {
@@ -827,21 +840,6 @@ impl Renderer {
         self.vim_line_cur = line_no;
         self.vim_line_seen = true;
         self.vim_next_at = None;
-    }
-
-    fn vim_next_line(&mut self) {
-        if self.vim_context.is_empty() {
-            return;
-        }
-        let next = self.vim_active_idx + 1;
-        if next >= self.vim_context.len() {
-            return;
-        }
-        self.vim_active_idx = next;
-        self.vim_active_no = self.vim_active_no.saturating_add(1).max(1);
-        let target: Vec<char> = self.vim_context[next].chars().take(512).collect();
-        let line_no = self.vim_active_no;
-        self.set_vim_target(target, line_no);
     }
 
     fn vim_row_color(&self, y: usize) -> Color {
@@ -1590,11 +1588,8 @@ impl Renderer {
             self.draw_spinner(x_start, region_w, buf);
         } else {
             self.spin_t0 = None;
-            if self.text_vim {
+            if self.text_vim || self.text_input {
                 self.draw_vim(x_start, region_w, buf);
-            } else if self.text_input {
-                self.draw_input(x_start, region_w, buf);
-                self.draw_provider_label(x_start, region_w, buf);
             } else {
                 self.draw_text(x_start, region_w, buf);
                 self.draw_provider_label(x_start, region_w, buf);
@@ -1660,90 +1655,195 @@ impl Renderer {
         }
         let active_no = self.vim_active_no.max(1);
         let total = self.vim_lines.len() + 1;
-        let start = total.saturating_sub(text_rows);
         let current_idx = total - 1;
-        let current_row = current_idx - start;
         let num_w = active_no.to_string().len().max(3);
         let gutter_w = 2 + num_w + 2;
         let x_text_start = (x_start + gutter_w).min(x_end);
         let avail = x_end.saturating_sub(x_text_start);
         let typed = self.vim_source.len();
-        let typed_width: usize = self
-            .vim_source
-            .iter()
-            .map(|&c| Self::cell_width(c))
-            .sum();
-        let mut scroll = 0usize;
-        if avail > 0 && typed_width >= avail {
-            let need = typed_width - avail + 1;
-            let mut acc = 0usize;
-            while scroll < self.vim_source.len() && acc < need {
-                acc += Self::cell_width(self.vim_source[scroll]);
-                scroll += 1;
-            }
-        }
-        let cursor_col: usize = self.vim_source[scroll..]
-            .iter()
-            .map(|&c| Self::cell_width(c))
-            .sum();
         let visual = self.vim_mode == 2;
         let mut enc = [0u8; 4];
-        for r in 0..text_rows {
-            let idx = start + r;
-            if idx >= total {
-                break;
+        let mut cursor_pos: Option<(usize, usize)> = None;
+        if self.text_input {
+            let line_h = 7usize;
+            let stride = line_h + 1;
+            let visible = (text_rows / stride).max(1).min(total);
+            let start = total.saturating_sub(visible);
+            let full = self.render_glyph(8).to_string();
+            let active_slots: Vec<usize> = self
+                .vim_source
+                .iter()
+                .map(|&c| Self::glyph_wh(c).0 + 1)
+                .collect();
+            let mut active_scroll = 0usize;
+            let mut rem: usize = active_slots.iter().sum();
+            let max_w = avail.saturating_sub(1);
+            while active_scroll < self.vim_source.len() && rem > max_w {
+                rem = rem.saturating_sub(active_slots[active_scroll]);
+                active_scroll += 1;
             }
-            let distance = current_idx - idx;
-            let abs_no = active_no.saturating_sub(distance).max(1);
-            let display_no = abs_no;
-            let number = format!("{:>width$}", display_no, width = num_w);
-            let line_fg = self.vim_row_color(r);
-            let mut gx = x_start + 2;
-            for c in number.chars() {
-                let w = Self::cell_width(c);
-                if gx + w > x_end {
+            for r in 0..visible {
+                let idx = start + r;
+                if idx >= total {
                     break;
                 }
-                let sym = c.encode_utf8(&mut enc);
-                let modifier = if idx == current_idx {
-                    Modifier::BOLD
-                } else {
-                    Modifier::DIM
-                };
-                put_cell(buf, gx, r, sym, line_fg, modifier);
-                gx += w;
-            }
-            let is_current = idx == current_idx;
-            let (line, line_scroll) = if is_current {
-                (&self.vim_source, scroll)
-            } else {
-                (&self.vim_lines[idx], 0)
-            };
-            let mut cx = x_text_start;
-            for &c in line.iter().skip(line_scroll) {
-                let w = Self::cell_width(c);
-                if cx + w > x_end {
+                let line_y = r * stride;
+                if line_y >= text_rows {
                     break;
                 }
-                let modifier = if visual && is_current {
-                    Modifier::REVERSED
+                let is_current = idx == current_idx;
+                let abs_no = if is_current {
+                    active_no
                 } else {
-                    Modifier::empty()
+                    self.vim_line_nos.get(idx).copied().unwrap_or_else(|| {
+                        active_no.saturating_sub(current_idx - idx).max(1)
+                    })
                 };
-                let sym = c.encode_utf8(&mut enc);
-                put_cell(buf, cx, r, sym, line_fg, modifier);
-                cx += w;
+                let number = format!("{:>width$}", abs_no, width = num_w);
+                let line_fg = self.vim_row_color(line_y);
+                let mut gx = x_start + 2;
+                for c in number.chars() {
+                    let w = Self::cell_width(c);
+                    if gx + w > x_end {
+                        break;
+                    }
+                    let sym = c.encode_utf8(&mut enc);
+                    let modifier = if is_current {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::DIM
+                    };
+                    put_cell(buf, gx, line_y, sym, line_fg, modifier);
+                    gx += w;
+                }
+                let line: &[char] = if is_current {
+                    &self.vim_source
+                } else {
+                    &self.vim_lines[idx]
+                };
+                let line_scroll = if is_current { active_scroll } else { 0 };
+                let mut cx = x_text_start;
+                for &c in line.iter().skip(line_scroll) {
+                    let (g, w, h) = Self::resolve_glyph(c);
+                    let lh = h.min(7);
+                    if avail == 0 || cx + w > x_end {
+                        break;
+                    }
+                    let modifier = if visual && is_current {
+                        Modifier::REVERSED
+                    } else {
+                        Modifier::empty()
+                    };
+                    let max_rows = text_rows.saturating_sub(line_y).min(lh);
+                    for gy in 0..max_rows {
+                        let color = self.vim_row_color(line_y + gy);
+                        for px in 0..w {
+                            if cx + px >= x_end {
+                                break;
+                            }
+                            if Self::glyph_draw_on(&g, px, gy, w, lh, 1, 1) {
+                                put_cell(buf, cx + px, line_y + gy, &full, color, modifier);
+                            }
+                        }
+                    }
+                    cx += w + 1;
+                }
+                if is_current {
+                    let cursor_x = if avail == 0 {
+                        x_text_start.saturating_sub(1)
+                    } else {
+                        cx.min(x_end - 1)
+                    };
+                    let cursor_y = (line_y + line_h.saturating_sub(1))
+                        .min(text_rows.saturating_sub(1));
+                    cursor_pos = Some((cursor_x, cursor_y));
+                }
             }
-        }
-        let cursor_x = if avail == 0 {
-            x_text_start.saturating_sub(1)
         } else {
-            (x_text_start + cursor_col).min(x_end - 1)
-        };
-        self.cursor = Some((
-            cursor_x.min(u16::MAX as usize) as u16,
-            current_row.min(u16::MAX as usize) as u16,
-        ));
+            let start = total.saturating_sub(text_rows);
+            let current_row = current_idx - start;
+            let typed_width: usize = self
+                .vim_source
+                .iter()
+                .map(|&c| Self::cell_width(c))
+                .sum();
+            let mut scroll = 0usize;
+            if avail > 0 && typed_width >= avail {
+                let need = typed_width - avail + 1;
+                let mut acc = 0usize;
+                while scroll < self.vim_source.len() && acc < need {
+                    acc += Self::cell_width(self.vim_source[scroll]);
+                    scroll += 1;
+                }
+            }
+            let cursor_col: usize = self.vim_source[scroll..]
+                .iter()
+                .map(|&c| Self::cell_width(c))
+                .sum();
+            for r in 0..text_rows {
+                let idx = start + r;
+                if idx >= total {
+                    break;
+                }
+                let abs_no = if idx == current_idx {
+                    active_no
+                } else {
+                    self.vim_line_nos.get(idx).copied().unwrap_or_else(|| {
+                        active_no.saturating_sub(current_idx - idx).max(1)
+                    })
+                };
+                let number = format!("{:>width$}", abs_no, width = num_w);
+                let line_fg = self.vim_row_color(r);
+                let mut gx = x_start + 2;
+                for c in number.chars() {
+                    let w = Self::cell_width(c);
+                    if gx + w > x_end {
+                        break;
+                    }
+                    let sym = c.encode_utf8(&mut enc);
+                    let modifier = if idx == current_idx {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::DIM
+                    };
+                    put_cell(buf, gx, r, sym, line_fg, modifier);
+                    gx += w;
+                }
+                let is_current = idx == current_idx;
+                let (line, line_scroll) = if is_current {
+                    (&self.vim_source, scroll)
+                } else {
+                    (&self.vim_lines[idx], 0)
+                };
+                let mut cx = x_text_start;
+                for &c in line.iter().skip(line_scroll) {
+                    let w = Self::cell_width(c);
+                    if cx + w > x_end {
+                        break;
+                    }
+                    let modifier = if visual && is_current {
+                        Modifier::REVERSED
+                    } else {
+                        Modifier::empty()
+                    };
+                    let sym = c.encode_utf8(&mut enc);
+                    put_cell(buf, cx, r, sym, line_fg, modifier);
+                    cx += w;
+                }
+            }
+            let cursor_x = if avail == 0 {
+                x_text_start.saturating_sub(1)
+            } else {
+                (x_text_start + cursor_col).min(x_end - 1)
+            };
+            cursor_pos = Some((cursor_x, current_row));
+        }
+        self.cursor = cursor_pos.map(|(x, y)| {
+            (
+                x.min(u16::MAX as usize) as u16,
+                y.min(u16::MAX as usize) as u16,
+            )
+        });
         if has_status {
             let y = rows - 1;
             let (bar_bg, block_bg) = match self.vim_mode {
@@ -1808,58 +1908,6 @@ impl Renderer {
                 rx += w;
             }
         }
-    }
-
-    fn draw_input(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
-        let rows = self.rows;
-        if rows == 0 || region_w == 0 {
-            self.cursor = None;
-            return;
-        }
-        let now = Instant::now();
-        self.advance_vim(now);
-        if self.beat >= 0.5 && self.vim_last_beat < 0.5 {
-            self.vim_mode = (self.vim_mode + 1) % 3;
-            self.vim_next_line();
-        }
-        self.vim_last_beat = self.beat;
-        self.clear_region(buf, x_start, region_w);
-        self.row_colors();
-        let x_end = (x_start + region_w).min(self.cols);
-        if x_start >= x_end {
-            self.cursor = None;
-            return;
-        }
-        let target = std::mem::take(&mut self.vim_target);
-        let cells = vec![AnimCell::default(); target.len()];
-        let reveal = self.vim_source.len().min(target.len());
-        let focus = reveal.min(target.len().saturating_sub(1));
-        let found = self.draw_text_content(
-            x_start,
-            region_w,
-            buf,
-            &target,
-            &cells,
-            focus,
-            0,
-            0,
-            reveal,
-        );
-        self.vim_target = target;
-        self.cursor = match found {
-            Some((cx, cy)) => Some((
-                cx.min(u16::MAX as usize) as u16,
-                cy.min(u16::MAX as usize) as u16,
-            )),
-            None => {
-                let cx = (x_start + region_w / 2).min(x_end.saturating_sub(1));
-                let cy = rows / 2;
-                Some((
-                    cx.min(u16::MAX as usize) as u16,
-                    cy.min(u16::MAX as usize) as u16,
-                ))
-            }
-        };
     }
 
     fn draw_text(&mut self, x_start: usize, region_w: usize, buf: &mut Buffer) {
@@ -3046,7 +3094,7 @@ mod tests {
     }
 
     #[test]
-    fn input_mode_types_big_letters_with_cursor() {
+    fn input_mode_types_big_art_in_vim_editor_with_cursor() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.mode = RenderMode::Lyrics;
         r.grad_lo = 0;
@@ -3056,7 +3104,7 @@ mod tests {
         vim_step(&mut r);
         assert_eq!(r.vim_source, vec!['A']);
         let mut partial = blank(&r);
-        r.draw_input(0, 80, &mut partial);
+        r.draw_vim(0, 80, &mut partial);
         let full = r.render_glyph(8).to_string();
         let lit_partial = partial
             .content
@@ -3065,9 +3113,11 @@ mod tests {
             .count();
         assert!(lit_partial > 0);
         assert!(r.cursor.is_some());
+        assert!(row_text(&partial, 23).contains("INS"));
+        assert!(row_text(&partial, 23).contains("lyrics.txt"));
         vim_finish(&mut r);
         let mut complete = blank(&r);
-        r.draw_input(0, 80, &mut complete);
+        r.draw_vim(0, 80, &mut complete);
         let lit_complete = complete
             .content
             .iter()
@@ -3160,8 +3210,8 @@ mod tests {
     }
 
     #[test]
-    fn input_beat_advances_to_next_context_line() {
-        let mut r = Renderer::new(10, 40, 2, 1, 8);
+    fn input_beat_does_not_advance_lyrics() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
         r.grad_lo = 0;
         r.grad_hi = 0xffffff;
         r.text_input = true;
@@ -3173,16 +3223,16 @@ mod tests {
         vim_finish(&mut r);
         r.beat = 0.0;
         let mut buf = blank(&r);
-        r.draw_input(0, 40, &mut buf);
-        assert_eq!(r.vim_target, "one".chars().collect::<Vec<_>>());
+        r.draw_vim(0, 80, &mut buf);
+        assert_eq!(r.vim_active_no, 1);
+        assert_eq!(r.vim_source, "one".chars().collect::<Vec<_>>());
         r.beat = 0.9;
         let mut buf = blank(&r);
-        r.draw_input(0, 40, &mut buf);
-        assert_eq!(r.vim_active_no, 2);
-        assert_eq!(r.vim_target, "two".chars().collect::<Vec<_>>());
-        assert!(r.vim_source.is_empty());
-        vim_finish(&mut r);
-        assert_eq!(r.vim_source, "two".chars().collect::<Vec<_>>());
+        r.draw_vim(0, 80, &mut buf);
+        assert_eq!(r.vim_mode, 1);
+        assert_eq!(r.vim_active_no, 1);
+        assert_eq!(r.vim_target, "one".chars().collect::<Vec<_>>());
+        assert_eq!(r.vim_source, "one".chars().collect::<Vec<_>>());
     }
 
     #[test]
