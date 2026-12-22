@@ -847,10 +847,13 @@ impl Renderer {
     fn vim_row_color(&self, y: usize) -> Color {
         let last = self.rows.saturating_sub(1);
         let idx = y.min(last);
-        if self.vim_mode % 2 == 1 {
-            self.row_col[last - idx]
-        } else {
-            self.row_col[idx]
+        match self.vim_mode {
+            0 => self.row_col[idx],
+            1 => self.row_col[last - idx],
+            _ => {
+                let shift = (self.rows / 3).max(1);
+                self.row_col[(idx + shift) % self.rows]
+            }
         }
     }
 
@@ -1743,10 +1746,14 @@ impl Renderer {
         ));
         if has_status {
             let y = rows - 1;
-            let (bar_bg, block_bg) = if self.vim_mode % 2 == 0 {
-                (self.row_col[rows - 1], self.row_col[0])
-            } else {
-                (self.row_col[0], self.row_col[rows - 1])
+            let (bar_bg, block_bg) = match self.vim_mode {
+                0 => (self.row_col[rows - 1], self.row_col[0]),
+                1 => (self.row_col[0], self.row_col[rows - 1]),
+                _ => {
+                    let a = (rows / 3).max(1).min(rows - 1);
+                    let b = (rows - 1).saturating_sub(a);
+                    (self.row_col[a], self.row_col[b])
+                }
             };
             let bar_fg = contrast_fg(bar_bg);
             let block_fg = contrast_fg(block_bg);
@@ -3029,7 +3036,8 @@ mod tests {
         r.draw_vim(0, 80, &mut buf);
         assert_eq!(r.vim_mode, 2);
         assert!(row_text(&buf, 23).contains("SEL"));
-        assert_eq!(buf[(40, 23)].bg, r.row_col[23]);
+        let a = (24usize / 3).max(1);
+        assert_eq!(buf[(40, 23)].bg, r.row_col[a]);
         let top = row_text(&buf, 0);
         let x0 = top.find("Hi").expect("typed line visible");
         for i in 0..2usize {
