@@ -1376,7 +1376,7 @@ fn parse_cached_provider(text: &str) -> String {
 }
 
 const CACHE_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
-const CACHE_REVISION: &str = "v4";
+const CACHE_REVISION: &str = "v5";
 
 fn prune_lyrics_cache(dir: &std::path::Path, max_bytes: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1588,6 +1588,60 @@ fn search_video_hits(artist: &str, title: &str) -> Vec<VideoHit> {
         });
     }
     out
+}
+
+fn artist_alias_candidates(
+    artist: &str,
+    title: &str,
+    duration: f64,
+    hits: &[VideoHit],
+) -> Vec<String> {
+    let query = format!("{} {}", title, artist);
+    let q_artist = normalize_name(artist);
+    let q_title = normalize_name(&sanitize_query(title));
+    let q_title_full = normalize_name(title);
+    let mut out: Vec<String> = Vec::new();
+    for hit in hits {
+        if has_disqualified_variant(&hit.title, &query)
+            || has_disqualified_variant(&hit.channel, &query)
+        {
+            continue;
+        }
+        if duration >= 30.0 && hit.duration > 0.0 && (hit.duration - duration).abs() > 30.0 {
+            continue;
+        }
+        let h_title = normalize_name(&hit.title);
+        let h_clean = normalize_name(&sanitize_query(&hit.title));
+        let title_matches = (!q_title.is_empty()
+            && (h_title.contains(&q_title) || h_clean.contains(&q_title)))
+            || (!q_title_full.is_empty() && h_title.contains(&q_title_full));
+        if !title_matches {
+            continue;
+        }
+        let channel = hit.channel.trim();
+        let channel = channel
+            .strip_suffix(" - Topic")
+            .or_else(|| channel.strip_suffix("- Topic"))
+            .unwrap_or(channel)
+            .trim();
+        let norm = normalize_name(channel);
+        if norm.is_empty()
+            || norm == q_artist
+            || !channel.chars().any(|c| !c.is_ascii())
+            || out.iter().any(|name| normalize_name(name) == norm)
+        {
+            continue;
+        }
+        out.push(channel.to_string());
+        if out.len() >= 3 {
+            break;
+        }
+    }
+    out
+}
+
+pub(crate) fn lyprio_artist_aliases(artist: &str, title: &str, duration: f64) -> Vec<String> {
+    artist_alias_candidates(artist, title, duration, &search_video_hits(artist, title))
 }
 
 fn hit_score(artist: &str, title: &str, duration: f64, hit: &VideoHit) -> Option<i64> {
@@ -3787,6 +3841,34 @@ mod port_tests {
             &wrong_artist
         )
         .is_none());
+    }
+
+    #[test]
+    fn lyprio_alias_candidates_use_matching_upload_channel() {
+        let hits = vec![
+            super::VideoHit {
+                id: "F38EuG2dAyM".to_string(),
+                title: "イガク - 重音テト".to_string(),
+                channel: "原口沙輔".to_string(),
+                duration: 121.0,
+            },
+            super::VideoHit {
+                id: "eC4LW0echxA".to_string(),
+                title: "'イガク(IGAKU) / 原口沙輔(Sasuke Haraguchi)' COVER".to_string(),
+                channel: "タイココちゃんねる".to_string(),
+                duration: 121.0,
+            },
+            super::VideoHit {
+                id: "FygofawvB04".to_string(),
+                title: "[AU] (REPRINT) イガク- 沙輔".to_string(),
+                channel: "Fighting Machine the 5th".to_string(),
+                duration: 124.0,
+            },
+        ];
+        assert_eq!(
+            super::artist_alias_candidates("Sasuke Haraguchi", "イガク", 121.0, &hits),
+            vec!["原口沙輔".to_string()]
+        );
     }
 
     #[test]

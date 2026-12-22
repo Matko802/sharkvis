@@ -2230,6 +2230,37 @@ fn lyprio_endpoint(opts: &FetchOpts) -> (&str, &str) {
     }
 }
 
+fn lyprio_result_quality(result: &LyprioSearchResult) -> u8 {
+    result
+        .lines
+        .as_ref()
+        .map(|(lines, _)| crate::lyrics::timing_kind(lines))
+        .unwrap_or(0)
+}
+
+fn lyprio_search_all_sources(
+    base: &str,
+    key: &[u8],
+    artist: &str,
+    title: &str,
+    album: &str,
+    duration: f64,
+    video_id: &str,
+) -> LyprioSearchResult {
+    let first = lyprio_request_search(
+        base, key, artist, title, album, duration, video_id, false,
+    );
+    let mut contacted = first.contacted;
+    let mut result = if first.complete && first.lines.is_none() {
+        lyprio_request_search(base, key, artist, title, album, duration, video_id, true)
+    } else {
+        first
+    };
+    contacted |= result.contacted;
+    result.contacted = contacted;
+    result
+}
+
 fn fetch_lyprio(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> ProviderOutcome {
     let (base, key_text) = lyprio_endpoint(opts);
     if !lyprio_valid_base_url(base) {
@@ -2242,7 +2273,7 @@ fn fetch_lyprio(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> P
         return none(false);
     }
     let video_id = opts.video_id.trim();
-    let first = lyprio_request_search(
+    let mut best = lyprio_search_all_sources(
         base,
         &key,
         artist,
@@ -2250,17 +2281,55 @@ fn fetch_lyprio(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -> P
         &opts.album,
         duration,
         video_id,
-        false,
     );
-    let mut contacted = first.contacted;
-    let result = if first.complete && first.lines.is_none() {
-        lyprio_request_search(base, &key, artist, title, &opts.album, duration, video_id, true)
-    } else {
-        first
-    };
-    contacted |= result.contacted;
+    let mut contacted = best.contacted;
+    let mut best_quality = lyprio_result_quality(&best);
+    if best.lines.is_none() || (opts.prefer_word_synced && best_quality < 2) {
+        for alias in crate::lyrics::lyprio_artist_aliases(artist, title, duration) {
+            let alt = lyprio_search_all_sources(
+                base,
+                &key,
+                &alias,
+                title,
+                &opts.album,
+                duration,
+                video_id,
+            );
+            contacted |= alt.contacted;
+            let quality = lyprio_result_quality(&alt);
+            if quality > best_quality || (alt.lines.is_some() && best.lines.is_none()) {
+                best = alt;
+                best_quality = quality;
+                if best_quality >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    if best.lines.is_none() {
+        for (album, dur) in [("", duration), ("", 0.0)] {
+            let loose = lyprio_search_all_sources(
+                base,
+                &key,
+                artist,
+                title,
+                album,
+                dur,
+                video_id,
+            );
+            contacted |= loose.contacted;
+            let quality = lyprio_result_quality(&loose);
+            if quality > best_quality || (loose.lines.is_some() && best.lines.is_none()) {
+                best = loose;
+                best_quality = quality;
+                if best.lines.is_some() {
+                    break;
+                }
+            }
+        }
+    }
     ProviderOutcome {
-        lines: result.lines.as_ref().map(|(lines, _)| lines.clone()),
+        lines: best.lines.map(|(lines, _)| lines),
         contacted,
     }
 }
