@@ -663,7 +663,8 @@ impl SettingsUi {
                 }
             }
             S_LYRICS_ANIM => {
-                const STYLES: [&str; 5] = ["apple", "braccato", "expressive", "simple", "none"];
+                const STYLES: [&str; 6] =
+                    ["apple", "braccato", "expressive", "omarchy", "simple", "none"];
                 let idx = STYLES
                     .iter()
                     .position(|s| *s == cfg.lyrics_anim)
@@ -2000,6 +2001,9 @@ mod tests {
         SettingsUi::adjust(&mut cfg, S_LYRICS_ANIM, 1, &mut changed);
         assert_eq!(cfg.lyrics_anim, "expressive");
         assert_eq!(format_value(&cfg, S_LYRICS_ANIM), "Expressive");
+        SettingsUi::adjust(&mut cfg, S_LYRICS_ANIM, 1, &mut changed);
+        assert_eq!(cfg.lyrics_anim, "omarchy");
+        assert_eq!(format_value(&cfg, S_LYRICS_ANIM), "Omarchy");
         SettingsUi::adjust(&mut cfg, S_LYRICS_ANIM, 1, &mut changed);
         assert_eq!(cfg.lyrics_anim, "simple");
         assert_eq!(format_value(&cfg, S_LYRICS_ANIM), "Simple");

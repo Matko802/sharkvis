@@ -521,7 +521,7 @@ pub fn config_load(cfg: &mut Config, path: &str) -> bool {
             let s = s.trim().to_ascii_lowercase();
             if matches!(
                 s.as_str(),
-                "apple" | "braccato" | "expressive" | "simple" | "none"
+                "apple" | "braccato" | "expressive" | "omarchy" | "simple" | "none"
             ) {
                 cfg.lyrics_anim = s;
             }
@@ -909,6 +909,20 @@ mod tests {
         assert_eq!(c.lyprio_url, "https://x");
         assert_eq!(c.lyprio_key, "k");
         assert_eq!(c.mpris_players, "a,b");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn lyrics_anim_accepts_omarchy() {
+        let text = r#"{
+            "lyrics": {"lyrics_anim": "OMARCHY"}
+        }"#;
+        let path = std::env::temp_dir()
+            .join(format!("sharkvis-omarchy-anim-{}.jsonc", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        let mut c = Config::default();
+        assert!(config_load(&mut c, &path.to_string_lossy()));
+        assert_eq!(c.lyrics_anim, "omarchy");
         let _ = std::fs::remove_file(&path);
     }
 

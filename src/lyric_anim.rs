@@ -9,6 +9,7 @@ pub(crate) enum AnimStyle {
     Apple,
     Braccato,
     Expressive,
+    Omarchy,
     Simple,
     None,
 }
@@ -20,6 +21,8 @@ impl AnimStyle {
             AnimStyle::Braccato
         } else if s.eq_ignore_ascii_case("expressive") {
             AnimStyle::Expressive
+        } else if s.eq_ignore_ascii_case("omarchy") {
+            AnimStyle::Omarchy
         } else if s.eq_ignore_ascii_case("simple") {
             AnimStyle::Simple
         } else if s.eq_ignore_ascii_case("none") {
@@ -1571,6 +1574,76 @@ fn braccato_cells(
     cells
 }
 
+fn omarchy_cells(
+    main: &[char],
+    reconstructed: &[ReconstructedWord],
+    pos_ms: i64,
+) -> Vec<AnimCell> {
+    let n = main.len();
+    let mut cells = vec![AnimCell::with_state(STATE_UNLIT); n];
+    let mut cursor = 0usize;
+    let mut prev_end_ms: Option<i64> = None;
+    for word in reconstructed {
+        let start = word.start_index.min(n);
+        let end = word.end_index.min(n).max(start);
+        if start > cursor && prev_end_ms.is_some_and(|t| pos_ms >= t) {
+            for gap_ci in cursor..start {
+                cells[gap_ci] = AnimCell::with_state(STATE_LIT);
+            }
+        }
+        if start < end {
+            let w_start = word.word_start_ms;
+            let w_end = word.word_end_ms.max(w_start + 100);
+            let is_sung = pos_ms >= w_end;
+            let is_active = pos_ms >= w_start && !is_sung;
+            let duration = (w_end - w_start).max(100) as f32;
+            let progress = if is_sung {
+                1.0
+            } else if pos_ms < w_start {
+                0.0
+            } else {
+                ((pos_ms - w_start) as f32 / duration).clamp(0.0, 1.0)
+            };
+            let count = (end - start).max(1) as f32;
+            let filled = progress * count;
+            for ci in start..end {
+                let idx = (ci - start) as f32;
+                let f = (filled - idx).clamp(0.0, 1.0);
+                let (state, band) = if is_sung || f >= 1.0 {
+                    (STATE_LIT, 0.0)
+                } else if f <= 0.0 {
+                    (STATE_UNLIT, 0.0)
+                } else {
+                    (STATE_TRANSITION, (std::f32::consts::PI * f).sin())
+                };
+                let glow = if is_active {
+                    if f >= 1.0 {
+                        0.36
+                    } else {
+                        0.36 * f
+                    }
+                } else {
+                    0.0
+                };
+                cells[ci] = AnimCell {
+                    state,
+                    glow,
+                    band,
+                    ..AnimCell::default()
+                };
+            }
+            prev_end_ms = Some(w_end);
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < n && prev_end_ms.is_some_and(|t| pos_ms >= t) {
+        for ci in cursor..n {
+            cells[ci] = AnimCell::with_state(STATE_LIT);
+        }
+    }
+    cells
+}
+
 #[cfg(test)]
 pub(crate) fn line_cells(line: &LyricLine, pos: f64) -> Vec<AnimCell> {
     line_cells_style(line, pos, AnimStyle::Apple)
@@ -1605,7 +1678,10 @@ pub(crate) fn prepare_line(line: &LyricLine, style: AnimStyle) -> LineAnim {
     }
     anim.aligned = align_syllables(&line.words, &anim.main);
     anim.reconstructed = reconstruct_words(&anim.aligned, &anim.main);
-    if style == AnimStyle::Expressive || style == AnimStyle::Braccato {
+    if style == AnimStyle::Expressive
+        || style == AnimStyle::Braccato
+        || style == AnimStyle::Omarchy
+    {
         return anim;
     }
     let mut metas = build_initial_metas(&anim.main);
@@ -1654,6 +1730,9 @@ impl LineAnim {
         }
         if style == AnimStyle::Braccato {
             return braccato_cells(&self.aligned, &self.reconstructed, n, pos_ms);
+        }
+        if style == AnimStyle::Omarchy {
+            return omarchy_cells(&self.main, &self.reconstructed, pos_ms);
         }
         let aligned = &self.aligned;
         let start_x = &self.start_x;
@@ -2023,6 +2102,7 @@ mod tests {
         assert_eq!(AnimStyle::from_str("apple"), AnimStyle::Apple);
         assert_eq!(AnimStyle::from_str("BRACCATO"), AnimStyle::Braccato);
         assert_eq!(AnimStyle::from_str(" expressive "), AnimStyle::Expressive);
+        assert_eq!(AnimStyle::from_str("OMARCHY"), AnimStyle::Omarchy);
         assert_eq!(AnimStyle::from_str("simple"), AnimStyle::Simple);
         assert_eq!(AnimStyle::from_str("NONE"), AnimStyle::None);
         assert_eq!(AnimStyle::from_str("unknown"), AnimStyle::Apple);
@@ -2110,5 +2190,49 @@ mod tests {
         let glowing = line_cells_style(&long, 1.5, AnimStyle::Braccato);
         assert!(glowing.iter().any(|c| c.word_glow > 0.0));
         assert!(glowing[0..5].iter().all(|c| c.word_glow > 0.0));
+    }
+
+    #[test]
+    fn omarchy_style_fills_active_word_with_accent_and_settles() {
+        let l = line(
+            "one two",
+            vec![
+                word(1.0, 1.6, "one", true),
+                word(1.6, 2.4, "two", false),
+            ],
+        );
+        let before = line_cells_style(&l, 0.5, AnimStyle::Omarchy);
+        assert!(before.iter().all(|c| c.state == STATE_UNLIT));
+
+        let active = line_cells_style(&l, 1.3, AnimStyle::Omarchy);
+        assert_eq!(active[0].state, STATE_LIT);
+        assert!(active[0].glow > 0.0);
+        assert_eq!(active[1].state, STATE_TRANSITION);
+        assert!(active[1].band > 0.9);
+        assert!(active[1].glow > 0.0);
+        assert_eq!(active[2].state, STATE_UNLIT);
+        assert_eq!(active[4].state, STATE_UNLIT);
+        assert!(active.iter().all(|c| {
+            c.grow == 0.0
+                && c.lift == 0.0
+                && c.pulse == 0.0
+                && c.active == 0.0
+                && c.shift == 0.0
+                && !c.heavy
+                && c.wobble == 0.0
+                && c.nudge == 0.0
+                && c.word_glow == 0.0
+        }));
+
+        let next = line_cells_style(&l, 1.8, AnimStyle::Omarchy);
+        assert!(next[0..3].iter().all(|c| c.state == STATE_LIT && c.glow == 0.0));
+        assert_eq!(next[4].state, STATE_TRANSITION);
+        assert!(next[4].glow > 0.0);
+        assert_eq!(next[5].state, STATE_UNLIT);
+        assert_eq!(next[6].state, STATE_UNLIT);
+
+        let done = line_cells_style(&l, 2.5, AnimStyle::Omarchy);
+        assert!(done.iter().all(|c| c.state == STATE_LIT));
+        assert!(done.iter().all(|c| c.glow == 0.0 && c.band == 0.0));
     }
 }
