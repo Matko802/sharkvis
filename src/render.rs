@@ -1665,99 +1665,183 @@ impl Renderer {
         let mut enc = [0u8; 4];
         let mut cursor_pos: Option<(usize, usize)> = None;
         if self.text_input {
-            let line_h = 7usize;
-            let stride = line_h + 1;
-            let visible = (text_rows / stride).max(1).min(total);
-            let start = total.saturating_sub(visible);
+            let ys = self.yscale.max(1);
+            let s = if self.text_size == 0 {
+                (self.rows / (7 * ys)).max(1)
+            } else {
+                self.text_size
+            };
+            let sy = s * ys;
+            let cap_px = (avail / s).max(1);
             let full = self.render_glyph(8).to_string();
-            let active_slots: Vec<usize> = self
-                .vim_source
-                .iter()
-                .map(|&c| Self::glyph_wh(c).0 + 1)
-                .collect();
-            let mut active_scroll = 0usize;
-            let mut rem: usize = active_slots.iter().sum();
-            let max_w = avail.saturating_sub(1);
-            while active_scroll < self.vim_source.len() && rem > max_w {
-                rem = rem.saturating_sub(active_slots[active_scroll]);
-                active_scroll += 1;
+            let make_rows = |chars: &[char]| -> Vec<Vec<usize>> {
+                if chars.is_empty() {
+                    return vec![Vec::new()];
+                }
+                let widths: Vec<usize> =
+                    chars.iter().map(|&c| Self::glyph_wh(c).0).collect();
+                let mut rows = Self::wrap_chars(chars, &widths, 0, cap_px);
+                if rows.is_empty() {
+                    rows.push(Vec::new());
+                }
+                rows
+            };
+            let row_lh = |chars: &[char], row: &[usize]| -> usize {
+                let mut lh = 7usize;
+                for &gi in row {
+                    lh = lh.max(Self::glyph_wh(chars[gi]).1);
+                }
+                lh
+            };
+            let line_height = |chars: &[char], rows: &[Vec<usize>]| -> usize {
+                let mut total = 0usize;
+                for (ri, row) in rows.iter().enumerate() {
+                    if ri > 0 {
+                        total += sy;
+                    }
+                    total += row_lh(chars, row) * sy;
+                }
+                total
+            };
+            let cur_chars = self.vim_target.clone();
+            let cur_rows = make_rows(&cur_chars);
+            let cur_h = line_height(&cur_chars, &cur_rows);
+            let mut rev: Vec<(Vec<char>, usize, bool, usize, Vec<Vec<usize>>)> = vec![(
+                cur_chars,
+                active_no,
+                true,
+                typed,
+                cur_rows,
+            )];
+            let mut used_h = cur_h;
+            if used_h <= text_rows {
+                for idx in (0..self.vim_lines.len()).rev() {
+                    let chars = self.vim_lines[idx].clone();
+                    let rows = make_rows(&chars);
+                    let h = line_height(&chars, &rows);
+                    if used_h + sy + h > text_rows {
+                        break;
+                    }
+                    let number = self
+                        .vim_line_nos
+                        .get(idx)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            active_no.saturating_sub(current_idx - idx).max(1)
+                        });
+                    used_h += sy + h;
+                    rev.push((chars, number, false, usize::MAX, rows));
+                }
             }
-            for r in 0..visible {
-                let idx = start + r;
-                if idx >= total {
-                    break;
+            rev.reverse();
+            let mut flat: Vec<(usize, usize)> = Vec::new();
+            let mut flat_heights: Vec<usize> = Vec::new();
+            for (ei, e) in rev.iter().enumerate() {
+                for (ri, row) in e.4.iter().enumerate() {
+                    flat.push((ei, ri));
+                    flat_heights.push(row_lh(&e.0, row) * sy);
                 }
-                let line_y = r * stride;
-                if line_y >= text_rows {
-                    break;
-                }
-                let is_current = idx == current_idx;
-                let abs_no = if is_current {
-                    active_no
-                } else {
-                    self.vim_line_nos.get(idx).copied().unwrap_or_else(|| {
-                        active_no.saturating_sub(current_idx - idx).max(1)
-                    })
-                };
-                let number = format!("{:>width$}", abs_no, width = num_w);
-                let line_fg = self.vim_row_color(line_y);
-                let mut gx = x_start + 2;
-                for c in number.chars() {
-                    let w = Self::cell_width(c);
-                    if gx + w > x_end {
+            }
+            let cur_ei = rev.len() - 1;
+            let cur_rows_ref = &rev[cur_ei].4;
+            let cur_chars_ref = &rev[cur_ei].0;
+            let mut cursor_ri = cur_rows_ref.len().saturating_sub(1);
+            if typed < cur_chars_ref.len() {
+                for (ri, row) in cur_rows_ref.iter().enumerate() {
+                    if row.iter().any(|&gi| gi >= typed) {
+                        cursor_ri = ri;
                         break;
                     }
-                    let sym = c.encode_utf8(&mut enc);
-                    let modifier = if is_current {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::DIM
-                    };
-                    put_cell(buf, gx, line_y, sym, line_fg, modifier);
-                    gx += w;
                 }
-                let line: &[char] = if is_current {
-                    &self.vim_source
+            }
+            let cur_flat_start = flat.len().saturating_sub(cur_rows_ref.len());
+            let (visible_start, visible_end) = if used_h <= text_rows {
+                (0, flat.len())
+            } else {
+                let cursor_flat = (cur_flat_start + cursor_ri).min(flat.len() - 1);
+                let mut first = cursor_flat;
+                let mut need = flat_heights[first];
+                while first > cur_flat_start {
+                    let prev = first - 1;
+                    if need + sy + flat_heights[prev] > text_rows {
+                        break;
+                    }
+                    need += sy + flat_heights[prev];
+                    first = prev;
+                }
+                (first, cursor_flat + 1)
+            };
+            let mut y = 0usize;
+            for fi in visible_start..visible_end {
+                let (ei, ri) = flat[fi];
+                let (chars, number, is_current, reveal, rows) = &rev[ei];
+                let row = &rows[ri];
+                let lh = row_lh(chars, row);
+                if y >= text_rows {
+                    break;
+                }
+                if ri == 0 {
+                    let line_fg = self.vim_row_color(y);
+                    let mut gx = x_start + 2;
+                    for c in format!("{:>width$}", number, width = num_w).chars() {
+                        let w = Self::cell_width(c);
+                        if gx + w > x_end {
+                            break;
+                        }
+                        let sym = c.encode_utf8(&mut enc);
+                        let modifier = if *is_current {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::DIM
+                        };
+                        put_cell(buf, gx, y, sym, line_fg, modifier);
+                        gx += w;
+                    }
+                }
+                let modifier = if visual && *is_current {
+                    Modifier::REVERSED
                 } else {
-                    &self.vim_lines[idx]
+                    Modifier::empty()
                 };
-                let line_scroll = if is_current { active_scroll } else { 0 };
                 let mut cx = x_text_start;
-                for &c in line.iter().skip(line_scroll) {
-                    let (g, w, h) = Self::resolve_glyph(c);
-                    let lh = h.min(7);
-                    if avail == 0 || cx + w > x_end {
+                let cursor_for_row = *is_current && ri == cursor_ri;
+                for &gi in row {
+                    if *is_current && gi >= *reveal {
                         break;
                     }
-                    let modifier = if visual && is_current {
-                        Modifier::REVERSED
-                    } else {
-                        Modifier::empty()
-                    };
-                    let max_rows = text_rows.saturating_sub(line_y).min(lh);
-                    for gy in 0..max_rows {
-                        let color = self.vim_row_color(line_y + gy);
-                        for px in 0..w {
-                            if cx + px >= x_end {
+                    let c = chars[gi];
+                    let (g, w, _) = Self::resolve_glyph(c);
+                    let gw = w * s;
+                    for py in 0..lh * sy {
+                        let ty = y + py;
+                        if ty >= text_rows || ty >= self.rows {
+                            break;
+                        }
+                        let color = self.vim_row_color(ty);
+                        for px in 0..gw {
+                            let tx = cx + px;
+                            if tx >= x_end {
                                 break;
                             }
-                            if Self::glyph_draw_on(&g, px, gy, w, lh, 1, 1) {
-                                put_cell(buf, cx + px, line_y + gy, &full, color, modifier);
+                            if Self::glyph_draw_on(&g, px, py, w, lh, s, sy) {
+                                put_cell(buf, tx, ty, &full, color, modifier);
                             }
                         }
                     }
-                    cx += w + 1;
+                    cx += (w + 1) * s;
                 }
-                if is_current {
+                if cursor_for_row {
                     let cursor_x = if avail == 0 {
                         x_text_start.saturating_sub(1)
                     } else {
                         cx.min(x_end - 1)
                     };
-                    let cursor_y = (line_y + line_h.saturating_sub(1))
+                    let cursor_y = (y + lh * sy)
+                        .saturating_sub(1)
                         .min(text_rows.saturating_sub(1));
                     cursor_pos = Some((cursor_x, cursor_y));
                 }
+                y += lh * sy + sy;
             }
         } else {
             let start = total.saturating_sub(text_rows);
