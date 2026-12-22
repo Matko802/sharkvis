@@ -2141,7 +2141,6 @@ fn lines_outcome(
     }
 }
 
-#[allow(dead_code)]
 fn run_ordered_parallel(
     jobs: Vec<(&'static str, FetchJob)>,
     prog: &mut Progress,
@@ -2161,6 +2160,7 @@ fn run_ordered_parallel(
     let mut connected = true;
     let mut next = 0usize;
     while next < count {
+        prog.stage(stage_label(labels[next]));
         while pending[next].is_none() && connected {
             match rx.recv() {
                 Ok((idx, out)) => pending[idx] = Some(out),
@@ -2171,7 +2171,6 @@ fn run_ordered_parallel(
             next += 1;
             continue;
         };
-        prog.stage(stage_label(labels[next]));
         prog.next();
         if let Some(lines) = on_result(next, out) {
             return Some(lines);
@@ -2217,31 +2216,57 @@ fn fetch_auto(
     cache_path: &str,
     prog: &mut Progress,
 ) -> (Vec<LyricLine>, bool, String) {
-    let mut contacted = false;
     let providers = provider_names(&opts.provider_order);
-    for name in providers {
-        prog.stage(stage_label(name));
-        let out = if name == "youtube" {
-            fetch_youtube(artist, title, duration, url, art_url, cache_path)
-        } else {
-            crate::providers::fetch_provider(
-                name,
-                artist,
-                title,
-                duration,
-                false,
-                opts,
-            )
-        };
-        prog.next();
-        contacted |= out.contacted;
-        if let Some(lines) = out.lines {
-            if usable_lines(&lines, duration) {
-                return (lines, true, name.to_string());
+    let jobs: Vec<(&'static str, FetchJob)> = providers
+        .iter()
+        .copied()
+        .map(|name| {
+            let artist = artist.to_string();
+            let title = title.to_string();
+            if name == "youtube" {
+                let url = url.to_string();
+                let art_url = art_url.to_string();
+                let cache_path = cache_path.to_string();
+                let job: FetchJob = Box::new(move || {
+                    fetch_youtube(&artist, &title, duration, &url, &art_url, &cache_path)
+                });
+                (name, job)
+            } else {
+                let opts = opts.clone();
+                let job: FetchJob = Box::new(move || {
+                    crate::providers::fetch_provider(
+                        name,
+                        &artist,
+                        &title,
+                        duration,
+                        false,
+                        &opts,
+                    )
+                });
+                (name, job)
             }
-        }
+        })
+        .collect();
+    let mut contacted = false;
+    let mut provider = String::new();
+    let found = run_ordered_parallel(
+        jobs,
+        prog,
+        &mut |idx, out| {
+            contacted |= out.contacted;
+            if let Some(lines) = out.lines {
+                if usable_lines(&lines, duration) {
+                    provider = providers[idx].to_string();
+                    return Some(lines);
+                }
+            }
+            None
+        },
+    );
+    match found {
+        Some(lines) => (lines, true, provider),
+        None => (Vec::new(), contacted, String::new()),
     }
-    (Vec::new(), contacted, String::new())
 }
 
 fn valid_video_id(id: &str) -> Option<String> {
@@ -4162,6 +4187,108 @@ mod reset_tests {
         w.reset();
         assert!(w.key.is_empty());
         assert!(w.lines.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::{run_ordered_parallel, FetchJob, LoadStatus, LyricLine, Progress};
+    use crate::providers::ProviderOutcome;
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn outcome(text: Option<&str>, contacted: bool) -> ProviderOutcome {
+        ProviderOutcome {
+            lines: text.map(|text| {
+                vec![LyricLine {
+                    t: 1.0,
+                    end: None,
+                    text: text.to_string(),
+                    words: Vec::new(),
+                }]
+            }),
+            contacted,
+        }
+    }
+
+    #[test]
+    fn parallel_jobs_run_concurrently_and_keep_provider_order() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let jobs: Vec<(&'static str, FetchJob)> = vec![
+            (
+                "first",
+                Box::new(move || {
+                    let _ = started_tx.send(());
+                    if ack_rx.recv_timeout(Duration::from_millis(1500)).is_ok() {
+                        outcome(Some("first"), true)
+                    } else {
+                        outcome(None, false)
+                    }
+                }),
+            ),
+            (
+                "second",
+                Box::new(move || {
+                    if started_rx.recv_timeout(Duration::from_millis(1500)).is_ok() {
+                        let _ = ack_tx.send(());
+                        outcome(Some("second"), true)
+                    } else {
+                        outcome(None, false)
+                    }
+                }),
+            ),
+        ];
+        let statuses = RefCell::new(Vec::new());
+        let report = |status: LoadStatus| statuses.borrow_mut().push(status);
+        let mut prog = Progress::new(&report, 2);
+        let started = Instant::now();
+        let mut seen = Vec::new();
+        let found = run_ordered_parallel(jobs, &mut prog, &mut |idx, out| {
+            seen.push(idx);
+            if out.contacted {
+                out.lines
+            } else {
+                None
+            }
+        });
+        assert!(started.elapsed() < Duration::from_millis(1000));
+        assert_eq!(seen, vec![0]);
+        assert_eq!(found.unwrap()[0].text, "first");
+        let statuses = statuses.into_inner();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].label, "first");
+        assert_eq!(statuses[0].step, 1);
+        assert_eq!(statuses[0].total, 2);
+    }
+
+    #[test]
+    fn parallel_falls_back_in_order_and_aggregates_contact() {
+        let jobs: Vec<(&'static str, FetchJob)> = vec![
+            ("first", Box::new(|| outcome(None, true))),
+            ("second", Box::new(|| outcome(Some("second"), true))),
+            ("third", Box::new(|| outcome(Some("third"), true))),
+        ];
+        let statuses = RefCell::new(Vec::new());
+        let report = |status: LoadStatus| statuses.borrow_mut().push(status);
+        let mut prog = Progress::new(&report, 3);
+        let mut seen = Vec::new();
+        let mut contacted = false;
+        let found = run_ordered_parallel(jobs, &mut prog, &mut |idx, out| {
+            seen.push(idx);
+            contacted |= out.contacted;
+            out.lines
+        });
+        assert_eq!(seen, vec![0, 1]);
+        assert!(contacted);
+        assert_eq!(found.unwrap()[0].text, "second");
+        let statuses = statuses.into_inner();
+        let labels: Vec<(&str, usize, usize)> = statuses
+            .iter()
+            .map(|status| (status.label.as_str(), status.step, status.total))
+            .collect();
+        assert_eq!(labels, vec![("first", 1, 3), ("second", 2, 3)]);
     }
 }
 
