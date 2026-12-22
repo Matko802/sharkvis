@@ -2215,6 +2215,7 @@ pub struct LyricRow {
     pub lit: usize,
     pub hot_start: usize,
     pub hot_end: usize,
+    pub vim_reveal: usize,
     pub cells: Vec<crate::lyric_anim::AnimCell>,
 }
 
@@ -2226,6 +2227,11 @@ impl LyricRow {
             lit: 0,
             hot_start: usize::MAX,
             hot_end: usize::MAX,
+            vim_reveal: if current {
+                text.chars().count()
+            } else {
+                0
+            },
             cells: Vec::new(),
         }
     }
@@ -2778,10 +2784,15 @@ impl LyricWorker {
                 lit: len,
                 hot_start: usize::MAX,
                 hot_end: usize::MAX,
+                vim_reveal: len,
                 cells: vec![crate::lyric_anim::AnimCell::default(); len],
             };
         }
         let ranges = word_ranges(line);
+        let last_hot = line
+            .words
+            .iter()
+            .rposition(|w| !w.text.trim().is_empty());
         let mut hot: Option<usize> = None;
         for (i, w) in line.words.iter().enumerate() {
             if w.t <= pos && !w.text.trim().is_empty() {
@@ -2811,6 +2822,7 @@ impl LyricWorker {
                     lit: start,
                     hot_start: start,
                     hot_end: end,
+                    vim_reveal: if Some(k) == last_hot { len } else { end },
                     cells,
                 }
             }
@@ -2820,6 +2832,7 @@ impl LyricWorker {
                 lit: 0,
                 hot_start: usize::MAX,
                 hot_end: usize::MAX,
+                vim_reveal: 0,
                 cells,
             },
         }
@@ -3215,6 +3228,7 @@ mod worker_tests {
         assert_eq!(current.lit, "plain line".chars().count());
         assert_eq!(current.hot_start, usize::MAX);
         assert_eq!(current.hot_end, usize::MAX);
+        assert_eq!(current.vim_reveal, "plain line".chars().count());
         assert_eq!(current.cells.len(), "plain line".chars().count());
         assert!(
             current
@@ -3246,10 +3260,15 @@ mod worker_tests {
         assert_eq!(rows[0].text, "one two three");
         assert_eq!(rows[0].lit, 4);
         assert_eq!((rows[0].hot_start, rows[0].hot_end), (4, 7));
+        assert_eq!(rows[0].vim_reveal, 7);
         w.update_pos(10.2);
         let rows = w.display_rows(&track_at(10.2), false);
         assert_eq!(rows[0].lit, 0);
         assert_eq!(rows[0].hot_start, usize::MAX);
+        assert_eq!(rows[0].vim_reveal, 0);
+        w.update_pos(12.2);
+        let rows = w.display_rows(&track_at(12.2), false);
+        assert_eq!(rows[0].vim_reveal, "one two three".chars().count());
     }
 
     #[test]

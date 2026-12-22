@@ -87,6 +87,7 @@ pub struct Renderer {
     pub cursor: Option<(u16, u16)>,
     vim_source: Vec<char>,
     vim_target: Vec<char>,
+    vim_reveal: usize,
     vim_lines: Vec<Vec<char>>,
     vim_line_cur: usize,
     vim_line_seen: bool,
@@ -554,6 +555,7 @@ impl Renderer {
             cursor: None,
             vim_source: Vec::new(),
             vim_target: Vec::new(),
+            vim_reveal: usize::MAX,
             vim_lines: Vec::new(),
             vim_line_cur: 1,
             vim_line_seen: false,
@@ -762,6 +764,7 @@ impl Renderer {
             self.vim_lines.clear();
             self.vim_source.clear();
             self.vim_target.clear();
+            self.vim_reveal = usize::MAX;
             self.vim_line_cur = 1;
             self.vim_line_seen = false;
             self.vim_next_at = None;
@@ -809,6 +812,16 @@ impl Renderer {
             || ((self.beat >= 0.5) != (self.vim_last_beat >= 0.5))
     }
 
+    pub fn set_vim_reveal(&mut self, reveal: usize) {
+        if self.vim_reveal == reveal {
+            return;
+        }
+        self.vim_reveal = reveal;
+        if self.vim_source.len() >= self.vim_target.len().min(self.vim_reveal) {
+            self.vim_next_at = None;
+        }
+    }
+
     fn set_vim_target(&mut self, target: Vec<char>) {
         let line_changed = self.vim_line_no != self.vim_line_cur;
         let target_changed = target != self.vim_target;
@@ -822,6 +835,7 @@ impl Renderer {
         if target_changed {
             self.vim_target = target;
         }
+        self.vim_reveal = usize::MAX;
         self.vim_line_cur = self.vim_line_no;
         self.vim_line_seen = true;
         self.vim_next_at = None;
@@ -862,12 +876,18 @@ impl Renderer {
     }
 
     fn advance_vim(&mut self, now: Instant) {
-        if self.vim_source == self.vim_target {
+        let limit = self.vim_target.len().min(self.vim_reveal);
+        if self.vim_source.len() >= limit {
             self.vim_next_at = None;
             return;
         }
         let Some(due) = self.vim_next_at else {
-            let ms = self.vim_rand_range(60, 130);
+            let ms = if self.vim_source.is_empty() {
+                self.vim_rand_range(60, 130)
+            } else {
+                let last = self.vim_source.last().copied();
+                self.vim_typing_delay(last).as_millis() as u64
+            };
             self.vim_next_at = Some(now + Duration::from_millis(ms));
             return;
         };
@@ -875,10 +895,11 @@ impl Renderer {
             return;
         }
         let idx = self.vim_source.len();
-        if idx < self.vim_target.len() {
+        if idx < limit {
             let c = self.vim_target[idx];
             self.vim_source.push(c);
-            if self.vim_source == self.vim_target {
+            let new_limit = self.vim_target.len().min(self.vim_reveal);
+            if self.vim_source.len() >= new_limit || self.vim_source == self.vim_target {
                 self.vim_next_at = None;
                 return;
             }
@@ -1627,11 +1648,24 @@ impl Renderer {
         let x_text_start = (x_start + gutter_w).min(x_end);
         let avail = x_end.saturating_sub(x_text_start);
         let typed = self.vim_source.len();
-        let scroll = if avail > 0 && typed >= avail {
-            typed - avail + 1
-        } else {
-            0
-        };
+        let typed_width: usize = self
+            .vim_source
+            .iter()
+            .map(|&c| Self::cell_width(c))
+            .sum();
+        let mut scroll = 0usize;
+        if avail > 0 && typed_width >= avail {
+            let need = typed_width - avail + 1;
+            let mut acc = 0usize;
+            while scroll < self.vim_source.len() && acc < need {
+                acc += Self::cell_width(self.vim_source[scroll]);
+                scroll += 1;
+            }
+        }
+        let cursor_col: usize = self.vim_source[scroll..]
+            .iter()
+            .map(|&c| Self::cell_width(c))
+            .sum();
         let visual = self.vim_mode == 2;
         let mut enc = [0u8; 4];
         for r in 0..text_rows {
@@ -1688,7 +1722,7 @@ impl Renderer {
         let cursor_x = if avail == 0 {
             x_text_start.saturating_sub(1)
         } else {
-            (x_text_start + typed.saturating_sub(scroll)).min(x_end - 1)
+            (x_text_start + cursor_col).min(x_end - 1)
         };
         self.cursor = Some((
             cursor_x.min(u16::MAX as usize) as u16,
@@ -2745,6 +2779,64 @@ mod tests {
         let due2 = r.vim_next_at.expect("typing delay scheduled");
         let ms2 = due2.duration_since(due).as_millis();
         assert!((8..=112).contains(&ms2), "typing delay {ms2}ms");
+    }
+
+    #[test]
+    fn vim_word_timed_typing_waits_for_reveal() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.text_vim = true;
+        r.set_anim_cells(&[("one two three".to_string(), true, Vec::new())]);
+        r.set_vim_reveal(0);
+        vim_step(&mut r);
+        assert!(r.vim_source.is_empty());
+        assert!(r.vim_animating());
+        r.set_vim_reveal(3);
+        for _ in 0..3 {
+            vim_step(&mut r);
+        }
+        assert_eq!(r.vim_source, "one".chars().collect::<Vec<_>>());
+        assert!(r.vim_source != r.vim_target);
+        assert!(r.vim_animating());
+        let mut buf = blank(&r);
+        r.draw_vim(0, 80, &mut buf);
+        let row = row_text(&buf, 0);
+        assert!(row.contains("one"));
+        assert!(!row.contains("two"));
+        r.set_vim_reveal(7);
+        for _ in 0..4 {
+            vim_step(&mut r);
+        }
+        assert_eq!(r.vim_source, "one two".chars().collect::<Vec<_>>());
+        let mut buf = blank(&r);
+        r.draw_vim(0, 80, &mut buf);
+        let row = row_text(&buf, 0);
+        assert!(row.contains("one two"));
+        assert!(!row.contains("three"));
+        r.set_vim_reveal("one two three".chars().count());
+        vim_finish(&mut r);
+        assert_eq!(r.vim_source, "one two three".chars().collect::<Vec<_>>());
+        assert!(!r.vim_animating());
+    }
+
+    #[test]
+    fn vim_cursor_counts_wide_character_cells() {
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.text_vim = true;
+        r.set_anim_cells(&[("ab中".to_string(), true, Vec::new())]);
+        vim_finish(&mut r);
+        let mut buf = blank(&r);
+        r.draw_vim(0, 80, &mut buf);
+        assert_eq!(row_text(&buf, 0).find("ab中"), Some(7));
+        assert_eq!(r.cursor, Some((11, 0)));
+        let mut narrow = Renderer::new(10, 12, 2, 1, 8);
+        narrow.text_vim = true;
+        narrow.set_anim_cells(&[("中abc".to_string(), true, Vec::new())]);
+        vim_finish(&mut narrow);
+        let mut buf = blank(&narrow);
+        narrow.draw_vim(0, 12, &mut buf);
+        let top = row_text(&buf, 0);
+        assert_eq!(top.find("abc"), Some(7));
+        assert_eq!(narrow.cursor, Some((10, 0)));
     }
 
     #[test]

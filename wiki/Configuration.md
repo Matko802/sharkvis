@@ -192,7 +192,9 @@ are typed fast at the real terminal cursor with variable delays (pauses
 on spaces, punctuation, and occasional hesitations). When the lyric line
 changes, the previous line stays in the buffer and the new line is typed
 below it; nothing is ever deleted, and the view scrolls to keep the
-cursor line visible. Each beat pulse on the audio swaps the mode
+cursor line visible. When word-level timing is available, words are typed
+when they become active so the line appears word by word in sync with
+the regular lyrics timing. Each beat pulse on the audio swaps the mode
 `INS` → `NOR` → `SEL` and swaps the status bar colors; `SEL` highlights
 the typed line in reverse video. `"vim"` mode does not use the
 big-letter slide or word-sync animations. The settings row shows `Vim`

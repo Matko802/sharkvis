@@ -1309,7 +1309,13 @@ fn main() {
                 .iter()
                 .map(|r| (r.text.clone(), r.current, r.cells.clone()))
                 .collect();
+            let vim_reveal = rows
+                .iter()
+                .find(|r| r.current)
+                .map(|r| r.vim_reveal)
+                .unwrap_or(usize::MAX);
             rnd.set_anim_cells_with_focus(&rich, Some(&focus_offsets));
+            rnd.set_vim_reveal(vim_reveal);
         }
 
         let mut need_draw = force_draw || in_settings;
