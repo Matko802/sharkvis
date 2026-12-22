@@ -1929,43 +1929,7 @@ impl Renderer {
         let x_end = (x_start + region_w).min(cols);
         let full = self.render_glyph(8);
         let boosts = anim_boosts(cells, text);
-        let any_motion = cells.iter().any(|c| {
-            c.lift > 0.02
-                || c.pulse > 0.02
-                || c.active > 0.02
-                || c.shift.abs() > 0.02
-                || c.wobble > 0.01
-                || c.nudge > 0.001
-                || c.particle > 0.01
-        });
-        let max_cell = cells
-            .iter()
-            .map(|c| {
-                0.05 * c.lift.max(0.0)
-                    + 0.035 * c.pulse.max(0.0)
-                    + 0.05 * c.active.max(0.0)
-                    + 0.02 * c.wobble.max(0.0)
-                    + c.nudge.max(0.0)
-                    + 0.45 * c.particle.max(0.0)
-            })
-            .fold(0.0f32, f32::max);
-        let mut max_h = 7usize;
-        for line in &lines {
-            for &ci in line {
-                max_h = max_h.max(heights[ci]);
-            }
-        }
-        let max_dy = if any_motion && max_cell > 0.0 {
-            ((max_h * sy) as f32 * max_cell).round() as usize
-        } else {
-            0
-        };
-        let headroom = max_dy.min(rows.saturating_sub(total_h));
-        let top = if max_dy > 0 {
-            rows.saturating_sub(total_h + headroom) / 2 + headroom
-        } else {
-            rows.saturating_sub(total_h) / 2
-        };
+        let top = rows.saturating_sub(total_h) / 2;
         let mut y0 = top;
         for line in lines.iter() {
             if line.is_empty() {
@@ -3193,6 +3157,39 @@ mod tests {
         let mut moving = blank(&r);
         r.draw_text(0, 80, &mut moving);
         assert!(first_row(&moving) < rest, "active syllable must lift upward");
+    }
+
+    #[test]
+    fn animations_keep_whole_line_baseline_fixed() {
+        let mut r = Renderer::new(40, 80, 2, 1, 8);
+        r.text_left = true;
+        r.text_size = 1;
+        let full = r.render_glyph(8).to_string();
+        let ax = Renderer::glyph_wh('A').0 + 1;
+        let base_cells = vec![AnimCell::default(), AnimCell::default()];
+        r.set_anim_cells(&[("AB".to_string(), true, base_cells.clone())]);
+        let mut still = blank(&r);
+        r.draw_text(0, 80, &mut still);
+        let rows = r.rows;
+        let cols = r.cols;
+        let second_top = |buf: &Buffer| -> usize {
+            (0..rows)
+                .find(|&y| {
+                    (ax..cols)
+                        .any(|x| buf[(x as u16, y as u16)].symbol() == full)
+                })
+                .unwrap_or(usize::MAX)
+        };
+        let base = second_top(&still);
+        assert!(base < rows);
+        let mut moved = base_cells;
+        moved[0].lift = 1.0;
+        moved[0].wobble = 1.0;
+        moved[0].particle = 1.0;
+        r.set_anim_cells(&[("AB".to_string(), true, moved)]);
+        let mut animated = blank(&r);
+        r.draw_text(0, 80, &mut animated);
+        assert_eq!(second_top(&animated), base);
     }
 
     #[test]
