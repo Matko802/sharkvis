@@ -1252,7 +1252,6 @@ fn main() {
         rnd.text_size = cfg.text_size.min(5) as usize;
         rnd.yscale = auto_yscale;
         rnd.text_vim = cfg.text_style == "vim";
-        rnd.text_input = cfg.text_style == "input";
         rnd.vim_line_no = lyric.current_line_number(&track);
         rnd.loading = need_lyrics && lyric.loading();
         if rnd.loading {

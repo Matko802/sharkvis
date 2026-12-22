@@ -600,8 +600,6 @@ pub fn config_load(cfg: &mut Config, path: &str) -> bool {
             match s {
                 "vim" => cfg.text_style = "vim".to_string(),
                 "regular" => cfg.text_style = "regular".to_string(),
-                "input" | "regular_input" | "regular input" | "regular-input"
-                | "regularinput" | "typewriter" => cfg.text_style = "input".to_string(),
                 "big ahh" | "big" | "normal" => cfg.text_style = "regular".to_string(),
                 "small" => cfg.text_style = "vim".to_string(),
                 _ => {}
