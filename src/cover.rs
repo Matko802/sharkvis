@@ -560,7 +560,7 @@ fn metrolist_pair(img: &image::RgbaImage, is_dark: bool) -> Pair {
     let seed = select_artwork_seed(img);
     let scheme = dynamic_scheme(seed, artwork_palette_style(seed), is_dark);
     let primary = MaterialDynamicColors::primary().get_rgb(&scheme);
-    let second = if is_dark {
+    let second = if is_dark || matches!(scheme.variant, Variant::Monochrome) {
         MaterialDynamicColors::primary_container().get_rgb(&scheme)
     } else {
         MaterialDynamicColors::on_primary_container().get_rgb(&scheme)
