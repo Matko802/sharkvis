@@ -184,17 +184,19 @@ It only applies to lines with word-level timing and can be cycled in
 settings with the `lyrics animation` row. In `"regular"` text, empty
 placeholder and `No Lyrics` rows do not animate.
 
-`"vim"` text shows the current lyric line in a fake vim buffer:
-line-number gutter, `~` fill rows, and a status bar with the mode,
-`lyrics.txt`, provider, line/column, and `All`. The line is typed at the
-real terminal cursor with human-like variable delays (pauses on spaces,
-punctuation, and occasional hesitations). When the lyric line changes,
-the old line is deleted character by character before the new line is
-typed. Each beat pulse on the audio swaps the mode `INSERT` → `NORMAL`
-→ `VISUAL` and swaps the status bar colors; `VISUAL` highlights the
-typed line in reverse video. Empty lines clear the buffer. `"vim"` mode
-does not use the big-letter slide or word-sync animations. The settings
-row shows `Vim` and `Regular`.
+`"vim"` text types lyric lines into a Helix-style buffer layout:
+right-aligned line-number gutter, relative line numbers outside insert
+mode, and a bottom status bar with mode (`INS`/`NOR`/`SEL`),
+`lyrics.txt`, `[+]`, `1 sel`, cursor line/column, and provider. Lines
+are typed fast at the real terminal cursor with variable delays (pauses
+on spaces, punctuation, and occasional hesitations). When the lyric line
+changes, the previous line stays in the buffer and the new line is typed
+below it; nothing is ever deleted, and the view scrolls to keep the
+cursor line visible. Each beat pulse on the audio swaps the mode
+`INS` → `NOR` → `SEL` and swaps the status bar colors; `SEL` highlights
+the typed line in reverse video. `"vim"` mode does not use the
+big-letter slide or word-sync animations. The settings row shows `Vim`
+and `Regular`.
 
 ## Lyrics
 
