@@ -1675,11 +1675,7 @@ impl Renderer {
             }
             let distance = current_idx - idx;
             let abs_no = self.vim_line_no.saturating_sub(distance).max(1);
-            let display_no = if self.vim_mode != 0 && distance > 0 {
-                distance
-            } else {
-                abs_no
-            };
+            let display_no = if distance > 0 { distance } else { abs_no };
             let number = format!("{:>width$}", display_no, width = num_w);
             let mut gx = x_start + 2;
             for c in number.chars() {
@@ -2975,7 +2971,7 @@ mod tests {
     }
 
     #[test]
-    fn vim_relative_numbers_in_normal_mode() {
+    fn vim_relative_numbers_stay_stable_across_modes() {
         let mut r = Renderer::new(10, 40, 2, 1, 8);
         r.text_vim = true;
         r.vim_line_no = 7;
@@ -2984,20 +2980,17 @@ mod tests {
         r.vim_line_no = 8;
         r.set_anim_cells(&[("second".to_string(), true, Vec::new())]);
         vim_finish(&mut r);
-        r.vim_mode = 1;
-        let mut buf = blank(&r);
-        r.draw_vim(0, 40, &mut buf);
-        let prev = row_text(&buf, 0);
-        let cur = row_text(&buf, 1);
-        assert_eq!(prev.find("first"), Some(7));
-        assert!(prev[..7].trim().ends_with('1'));
-        assert_eq!(cur.find("second"), Some(7));
-        assert!(cur[..7].trim().ends_with('8'));
-        r.vim_mode = 0;
-        let mut buf = blank(&r);
-        r.draw_vim(0, 40, &mut buf);
-        assert!(row_text(&buf, 0)[..7].trim().ends_with('7'));
-        assert!(row_text(&buf, 1)[..7].trim().ends_with('8'));
+        for mode in [0usize, 1, 2, 0] {
+            r.vim_mode = mode;
+            let mut buf = blank(&r);
+            r.draw_vim(0, 40, &mut buf);
+            let prev = row_text(&buf, 0);
+            let cur = row_text(&buf, 1);
+            assert_eq!(prev.find("first"), Some(7));
+            assert!(prev[..7].trim().ends_with('1'));
+            assert_eq!(cur.find("second"), Some(7));
+            assert!(cur[..7].trim().ends_with('8'));
+        }
     }
 
     #[test]

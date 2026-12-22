@@ -185,9 +185,11 @@ settings with the `lyrics animation` row. In `"regular"` text, empty
 placeholder and `No Lyrics` rows do not animate.
 
 `"vim"` text types lyric lines into a Helix-style buffer layout:
-right-aligned line-number gutter, relative line numbers outside insert
-mode, and a bottom status bar with mode (`INS`/`NOR`/`SEL`),
-`lyrics.txt`, `[+]`, `1 sel`, cursor line/column, and provider. Lines
+right-aligned line-number gutter with relative numbers around the
+current line (current line absolute), and a bottom status bar with mode
+(`INS`/`NOR`/`SEL`), `lyrics.txt`, `[+]`, `1 sel`, cursor line/column,
+and provider. Line numbers stay relative to the current line even while
+beat swaps cycle the mode, so the gutter does not flicker. Lines
 are typed fast at the real terminal cursor with variable delays (pauses
 on spaces, punctuation, and occasional hesitations). When the lyric line
 changes, the previous line stays in the buffer and the new line is typed
