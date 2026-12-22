@@ -137,7 +137,7 @@ gradient from `gradient_low` (left) to `gradient_high` (right).
 
 | Key | Notes |
 |-----|-------|
-| `chars` | Glyph ramp, low to high, shared by every mode: bar symbols, wave and oscilloscope trace cells, big lyric fill, and loading indicators (tools like jefetch mimic these with `chars=sharkvis`) |
+| `chars` | Glyph ramp, low to high, shared by every mode: bar symbols, wave amplitude and oscilloscope trace cells, big lyric fill from bottom to top, and loading indicators (tools like jefetch mimic these with `chars=sharkvis`) |
 | `text_align` | `"left"` or `"center"` |
 | `text_size` | `1`–`5` scales the letters, `0` means auto fit. An explicit size keeps its scale and slides the visible window with the currently sung word when taller or wider than the screen |
 | `text_style` | `"regular"` block letters (default) or `"vim"` plain terminal text with a typewriter effect and fake vim UI. Legacy `"big ahh"`/`"normal"` map to `"regular"` and `"small"` maps to `"vim"` |

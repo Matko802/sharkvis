@@ -400,6 +400,21 @@ impl Renderer {
         self.glyphs[idx as usize].as_str()
     }
 
+    fn glyph_level(&self, t: f64) -> &str {
+        let gi = (t.clamp(0.0, 1.0) * 7.0).round() as i32 + 1;
+        self.render_glyph(gi)
+    }
+
+    fn row_glyph(&self, y: usize) -> &str {
+        let rows = self.rows;
+        if rows <= 1 {
+            return self.render_glyph(8);
+        }
+        let y = y.min(rows - 1);
+        let t = (rows - 1 - y) as f64 / (rows - 1) as f64;
+        self.glyph_level(t)
+    }
+
     pub fn set_glyphs(&mut self, src: Option<&[u8]>) {
         let src = match src {
             Some(s) if !s.is_empty() => s,
@@ -1927,7 +1942,6 @@ impl Renderer {
             total_h += Self::line_height(line, &heights) * sy;
         }
         let x_end = (x_start + region_w).min(cols);
-        let full = self.render_glyph(8);
         let boosts = anim_boosts(cells, text);
         let top = rows.saturating_sub(total_h) / 2;
         let mut y0 = top;
@@ -1998,6 +2012,10 @@ impl Renderer {
                         }
                         let base_col = self.row_col[base_y as usize];
                         let base_fg = highlight_color(base_col, boost);
+                        let total_y = (lh * sy).max(2);
+                        let local_y = (gr * sy + pr) as f64;
+                        let t = 1.0 - local_y / (total_y - 1) as f64;
+                        let glyph = self.glyph_level(t);
                         for px in 0..box_w {
                             let py = gr * sy + pr;
                             let on = Self::glyph_draw_on(g, px, py, *w, lh, s, sy);
@@ -2029,7 +2047,7 @@ impl Renderer {
                                 }
                                 let pboost = (boost + remain * 0.35).clamp(0.0, 0.88);
                                 let fg = highlight_color(base_col, pboost);
-                                put_cell(buf, xd as usize, yd as usize, full, fg, modifier);
+                                put_cell(buf, xd as usize, yd as usize, glyph, fg, modifier);
                             } else {
                                 let xd = x0 + px as i32 + dx;
                                 let yd = base_y + dy;
@@ -2040,7 +2058,7 @@ impl Renderer {
                                 {
                                     continue;
                                 }
-                                put_cell(buf, xd as usize, yd as usize, full, base_fg, modifier);
+                                put_cell(buf, xd as usize, yd as usize, glyph, base_fg, modifier);
                             }
                         }
                     }
@@ -2243,10 +2261,11 @@ impl Renderer {
             pr = Some(yr);
         }
 
-        let glyph = self.render_glyph(8);
         for y in 0..self.rows {
             let yy = y as i64;
             let colr = self.row_col[y];
+            let t = 0.5 - (yy as f64 - center) / (height.max(1.0) * 2.0);
+            let glyph = self.glyph_level(t);
             for c in 0..ncol {
                 if (yy >= self.sc_lo[c] && yy <= self.sc_hi[c])
                     || (yy >= self.sc_lo2[c] && yy <= self.sc_hi2[c])
@@ -2355,9 +2374,9 @@ impl Renderer {
         }
 
         let x_end = (x_start + region_w).min(cols);
-        let glyph = self.render_glyph(8);
         for y in 0..rows {
             let colr = self.row_col[y];
+            let glyph = self.row_glyph(y);
             for x in x_start..x_end {
                 let idx = y * cols + x;
                 if idx < self.osc_glow.len() && self.osc_glow[idx] != 0 {
@@ -2493,6 +2512,21 @@ mod tests {
         out
     }
 
+    fn is_charset_glyph(glyphs: &[String], sym: &str) -> bool {
+        glyphs.iter().any(|g| g.as_str() == sym)
+    }
+
+    fn distinct_charset_glyphs(glyphs: &[String], buf: &Buffer) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        for c in buf.content.iter() {
+            let sym = c.symbol();
+            if is_charset_glyph(glyphs, sym) {
+                seen.insert(sym.to_string());
+            }
+        }
+        seen.len()
+    }
+
     #[test]
     fn block_font_shapes() {
         assert_eq!(Renderer::block_glyph('A'), [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]);
@@ -2566,10 +2600,15 @@ mod tests {
         r.feed(Some(&l), Some(&rr), n);
         let mut buf = blank(&r);
         r.draw_wave(0, 80, &mut buf);
-        let glyph = r.render_glyph(8).to_string();
         assert!(
-            buf.content.iter().any(|c| c.symbol() == glyph),
+            buf.content
+                .iter()
+                .any(|c| is_charset_glyph(&r.glyphs, c.symbol())),
             "snapshot must paint cells"
+        );
+        assert!(
+            distinct_charset_glyphs(&r.glyphs, &buf) >= 2,
+            "wave must use several charset glyphs"
         );
         let mut buf2 = blank(&r);
         r.draw_wave(0, 80, &mut buf2);
@@ -2609,8 +2648,10 @@ mod tests {
         r.feed(Some(&l), Some(&rr), n);
         let mut buf = blank(&r);
         r.draw_wave(0, 80, &mut buf);
-        let glyph = r.render_glyph(8).to_string();
-        assert!(buf.content.iter().any(|c| c.symbol() == glyph));
+        assert!(buf
+            .content
+            .iter()
+            .any(|c| is_charset_glyph(&r.glyphs, c.symbol())));
         let loud: Vec<f64> = r.sm_l.clone();
         assert!(loud.iter().any(|&v| v.abs() > 0.01));
         let zeros = vec![0.0; n];
@@ -2629,25 +2670,57 @@ mod tests {
     }
 
     #[test]
+    fn oscilloscope_uses_charset_glyphs() {
+        use std::f64::consts::PI;
+        let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.mode = RenderMode::Oscilloscope;
+        r.set_wave(48000);
+        r.set_glyphs(Some("░▒▓█".as_bytes()));
+        let n = 2048;
+        let mut l = vec![0.0; n];
+        let mut rr = vec![0.0; n];
+        for i in 0..n {
+            let t = 2.0 * PI * 440.0 * i as f64 / 48000.0;
+            l[i] = t.sin();
+            rr[i] = t.cos();
+        }
+        r.feed(Some(&l), Some(&rr), n);
+        let mut buf = blank(&r);
+        r.draw_oscilloscope(0, 80, &mut buf);
+        assert!(buf
+            .content
+            .iter()
+            .any(|c| is_charset_glyph(&r.glyphs, c.symbol())));
+        assert!(
+            distinct_charset_glyphs(&r.glyphs, &buf) >= 2,
+            "oscilloscope must use several charset glyphs"
+        );
+    }
+
+    #[test]
     fn text_draws_letters() {
         let mut r = Renderer::new(24, 80, 2, 1, 8);
+        r.set_glyphs(Some("░▒▓█".as_bytes()));
         r.set_text("AB");
         r.grad_lo = 0x000000;
         r.grad_hi = 0xffffff;
         let mut buf = blank(&r);
         r.draw_text(0, 80, &mut buf);
-        let full = r.render_glyph(8).to_string();
         let mut seen = false;
         for y in 0..r.rows {
             for x in 0..r.cols {
                 let c = &buf[(x as u16, y as u16)];
-                if c.symbol() == full {
+                if is_charset_glyph(&r.glyphs, c.symbol()) {
                     assert_eq!(c.fg, r.row_col[y]);
                     seen = true;
                 }
             }
         }
-        assert!(seen, "lit letters must draw full blocks with row colors");
+        assert!(seen, "lit letters must draw charset glyphs with row colors");
+        assert!(
+            distinct_charset_glyphs(&r.glyphs, &buf) >= 2,
+            "lyrics must use several charset glyphs"
+        );
     }
 
     #[test]
@@ -3134,13 +3207,13 @@ mod tests {
         r.set_text("A");
         let mut still = blank(&r);
         r.draw_text(0, 80, &mut still);
-        let full = r.render_glyph(8).to_string();
+        let glyphs = r.glyphs.clone();
         let rows = r.rows;
         let cols = r.cols;
         let first_row = |buf: &Buffer| -> usize {
             for y in 0..rows {
                 for x in 0..cols {
-                    if buf[(x as u16, y as u16)].symbol() == full {
+                    if is_charset_glyph(&glyphs, buf[(x as u16, y as u16)].symbol()) {
                         return y;
                     }
                 }
@@ -3164,7 +3237,7 @@ mod tests {
         let mut r = Renderer::new(40, 80, 2, 1, 8);
         r.text_left = true;
         r.text_size = 1;
-        let full = r.render_glyph(8).to_string();
+        let glyphs = r.glyphs.clone();
         let ax = Renderer::glyph_wh('A').0 + 1;
         let base_cells = vec![AnimCell::default(), AnimCell::default()];
         r.set_anim_cells(&[("AB".to_string(), true, base_cells.clone())]);
@@ -3175,8 +3248,9 @@ mod tests {
         let second_top = |buf: &Buffer| -> usize {
             (0..rows)
                 .find(|&y| {
-                    (ax..cols)
-                        .any(|x| buf[(x as u16, y as u16)].symbol() == full)
+                    (ax..cols).any(|x| {
+                        is_charset_glyph(&glyphs, buf[(x as u16, y as u16)].symbol())
+                    })
                 })
                 .unwrap_or(usize::MAX)
         };
@@ -3199,13 +3273,12 @@ mod tests {
         r.grad_hi = 0xffffff;
         r.text_size = 1;
         r.set_anim_cells(&[("A".to_string(), true, vec![AnimCell::default()])]);
-        let full = r.render_glyph(8).to_string();
         let mut solid = blank(&r);
         r.draw_text(0, 80, &mut solid);
         let solid_pixels = solid
             .content
             .iter()
-            .filter(|c| c.symbol() == full)
+            .filter(|c| is_charset_glyph(&r.glyphs, c.symbol()))
             .count();
         assert!(solid_pixels > 0);
         let particle = AnimCell {
@@ -3220,7 +3293,7 @@ mod tests {
         let dust_pixels = dusty
             .content
             .iter()
-            .filter(|c| c.symbol() == full)
+            .filter(|c| is_charset_glyph(&r.glyphs, c.symbol()))
             .count();
         assert!(dust_pixels < solid_pixels);
     }
@@ -3317,10 +3390,13 @@ mod tests {
     fn big_text_keeps_sung_letters_normal_weight() {
         let mut r = Renderer::new(40, 80, 2, 1, 8);
         r.text_size = 3;
-        let full = r.render_glyph(8).to_string();
+        let glyphs = r.glyphs.clone();
         for ch in ["I", "A", "中", "é"] {
             let count = |buf: &Buffer| {
-                buf.content.iter().filter(|c| c.symbol() == full).count()
+                buf.content
+                    .iter()
+                    .filter(|c| is_charset_glyph(&glyphs, c.symbol()))
+                    .count()
             };
             r.set_text(ch);
             r.set_anim_cells(&[(
@@ -3347,7 +3423,7 @@ mod tests {
             assert!(
                 lit.content
                     .iter()
-                    .filter(|c| c.symbol() == full)
+                    .filter(|c| is_charset_glyph(&glyphs, c.symbol()))
                     .all(|c| c.modifier == Modifier::empty()),
                 "sung letter {} must not be bold",
                 ch
@@ -3409,9 +3485,10 @@ mod tests {
         r.set_text("中文");
         let mut buf = blank(&r);
         r.draw_text(0, 80, &mut buf);
-        let full = r.render_glyph(8).to_string();
         assert!(
-            buf.content.iter().any(|c| c.symbol() == full),
+            buf.content
+                .iter()
+                .any(|c| is_charset_glyph(&r.glyphs, c.symbol())),
             "CJK fallback must light pixels"
         );
     }
