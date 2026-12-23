@@ -418,6 +418,7 @@ impl Renderer {
     fn ramp_glyph(&self, t: f64, progress: f64) -> &str {
         let base = t.clamp(0.0, 1.0);
         let factor = progress.clamp(0.0, 1.0);
+        let factor = factor * factor;
         self.glyph_level(base + factor * (1.0 - base))
     }
 

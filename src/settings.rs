@@ -628,7 +628,7 @@ impl SettingsUi {
                             cfg.gradient_high = stash.hi.clone();
                         }
                     }
-                    1 => cfg.colors = "jefetch".to_string(),
+                    1 => cfg.colors = "system".to_string(),
                     _ => cfg.colors = "mpris".to_string(),
                 }
                 *changed |= CH_LAYOUT;
@@ -1466,7 +1466,7 @@ fn format_value(cfg: &Config, id: usize) -> String {
         }
         S_GRAD => format!("{}", cfg.gradient_amt),
         S_COLORS => match colors_mode(&cfg.colors) {
-            1 => "jefetch".to_string(),
+            1 => "system".to_string(),
             2 => "mpris".to_string(),
             _ => "custom".to_string(),
         },
@@ -1709,7 +1709,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.mode = "bars".to_string();
         assert!(SettingsUi::visible_rows(&cfg).contains(&S_GLO));
-        for mode in ["jefetch", "mpris"] {
+        for mode in ["system", "mpris"] {
             cfg.colors = mode.to_string();
             let rows = SettingsUi::visible_rows(&cfg);
             assert!(!rows.contains(&S_GLO) && !rows.contains(&S_GHI), "{}", mode);
@@ -1717,14 +1717,14 @@ mod tests {
             assert_eq!(
                 rows.contains(&S_GRAD),
                 mode == "mpris",
-                "jefetch keeps two fixed colors; {} gradient row",
+                "system keeps two fixed colors; {} gradient row",
                 mode
             );
         }
     }
 
     #[test]
-    fn colors_cycle_custom_jefetch_mpris() {
+    fn colors_cycle_custom_system_mpris() {
         let mut cfg = Config::default();
         cfg.gradient_low = "112233".to_string();
         cfg.gradient_high = "445566".to_string();

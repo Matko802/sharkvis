@@ -192,7 +192,7 @@ pub fn colors_mode(colors: &str) -> u8 {
         .chars()
         .take_while(|c| !c.is_whitespace() && *c != ',')
         .collect();
-    if tok.eq_ignore_ascii_case("jefetch") {
+    if tok.eq_ignore_ascii_case("system") {
         1
     } else if tok.eq_ignore_ascii_case("mpris") {
         2
@@ -856,7 +856,7 @@ mod tests {
                 "color_mode": "256",
                 "gradient_low": "red",
                 "gradient_high": "#00ff00",
-                "colors": "jefetch",
+                "colors": "system",
                 "gradient": 50
             },
             "visualizer": {
@@ -886,7 +886,7 @@ mod tests {
 
         assert_eq!(c.gradient_low, "red");
         assert_eq!(c.gradient_high, "#00ff00");
-        assert_eq!(c.colors, "jefetch");
+        assert_eq!(c.colors, "system");
         assert_eq!(c.gradient_amt, 50);
         assert_eq!(c.mode, "wave");
         assert_eq!(c.scroll_anim, "top");
@@ -996,7 +996,7 @@ mod tests {
         let mut c = Config::default();
         c.gradient_low = "red".to_string();
         c.gradient_high = "#00ff00".to_string();
-        c.colors = "jefetch".to_string();
+        c.colors = "system".to_string();
         c.gradient_amt = 42;
         c.method = "auto".to_string();
         c.scroll_anim = "top".to_string();
@@ -1015,7 +1015,7 @@ mod tests {
 
         assert_eq!(c2.gradient_low, "red");
         assert_eq!(c2.gradient_high, "#00ff00");
-        assert_eq!(c2.colors, "jefetch");
+        assert_eq!(c2.colors, "system");
         assert_eq!(c2.gradient_amt, 42);
         assert_eq!(c2.method, "auto");
         assert_eq!(c2.scroll_anim, "top");
@@ -1129,8 +1129,9 @@ mod tests {
     fn colors_mode_tokens() {
         assert_eq!(colors_mode(""), 0);
         assert_eq!(colors_mode("custom"), 0);
-        assert_eq!(colors_mode("jefetch"), 1);
-        assert_eq!(colors_mode("JEFETCH"), 1);
+        assert_eq!(colors_mode("system"), 1);
+        assert_eq!(colors_mode("SYSTEM"), 1);
+        assert_eq!(colors_mode("jefetch"), 0);
         assert_eq!(colors_mode("mpris"), 2);
         assert_eq!(colors_mode("MPRIS"), 2);
         assert_eq!(colors_mode("mpris, trailing"), 2);
@@ -1142,11 +1143,11 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("config.jsonc");
         let mut c = Config::default();
-        c.colors = "jefetch".to_string();
+        c.colors = "system".to_string();
 
         std::fs::write(
             &path,
-            r#"{"color": {"colors": "jefetch", "gradient_low": "red", "gradient_high": "lime"}}"#,
+            r#"{"color": {"colors": "system", "gradient_low": "red", "gradient_high": "lime"}}"#,
         )
         .unwrap();
         assert!(reload_colors(&mut c, path.to_str().unwrap()));

@@ -78,13 +78,13 @@ panel save automatically when you close it.
 |-----|-------|
 | `color_mode` | `"24bit"` or `"256"` |
 | `gradient_low` / `gradient_high` | Hex colors, low end to high end |
-| `gradient` | How many distinct colors the blend may use, `1`–`256` (custom and `mpris`; hidden and fixed at `2` in `jefetch` mode) |
-| `colors` | Source of the gradient ends: `""`/`"custom"`, `"jefetch"`, or `"mpris"` |
+| `gradient` | How many distinct colors the blend may use, `1`–`256` (custom and `mpris`; hidden and fixed at `2` in `system` mode) |
+| `colors` | Source of the gradient ends: `""`/`"custom"`, `"system"`, or `"mpris"` |
 
 `colors` picks where the gradient ends come from at runtime:
 
 - custom (default): always `gradient_low` / `gradient_high`.
-- `jefetch`: follow the pair
+- `system`: follow the pair
   [jefetch](https://github.com/Matko802/jefetch) publishes to
   `$XDG_RUNTIME_DIR/sharkvis/logo_colors` — the first and last colors of
   its own logo, not whatever scheme it is currently following. When the
@@ -92,7 +92,7 @@ panel save automatically when you close it.
   jefetch does not need to be running. This mode always renders just
   those two colors with no blend, and the settings panel hides the
   `gradient` row while it is selected. Switching to `custom` or `mpris`
-  and back returns to the same jefetch pair. While this mode is active
+  and back returns to the same published pair. While this mode is active
   jefetch leaves its own logo in its normal theme colors, so only the
   sharkvis visualizer picks up the pair.
 - `mpris`: gradient ends derived from the playing track's album cover
@@ -111,7 +111,7 @@ panel save automatically when you close it.
   colorless covers. Unreadable art is retried instead of being
   remembered as missing. Whenever playback is paused or stopped, or
   there is no usable cover (no art URL, or an image that yields no
-  colors), it uses the jefetch colors — the published pair or the
+  colors), it uses the system colors — the published pair or the
   built-in pair when jefetch is not running — with no blend. Switching
   to a track without art, or pausing, drops back to those fallback
   colors instead of the previous cover's.
@@ -121,7 +121,7 @@ indexes ramp across the 256-color palette between the two ends (per
 `gradient`), instead of stepping straight from one color to the other.
 This applies to custom and `mpris` sources; in `256` mode intermediate
 bars step through palette entries, in `24bit` they blend in truecolor.
-`jefetch` mode always uses exactly two colors.
+`system` mode always uses exactly two colors.
 
 ## Visualizer
 
