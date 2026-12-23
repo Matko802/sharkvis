@@ -419,13 +419,13 @@ impl Renderer {
         let base = t.clamp(0.0, 1.0);
         let amount = self.charset_fade.min(100) as f64 / 100.0;
         let factor = if amount <= 0.0 || region_w <= 1 {
-            1.0
+            0.0
         } else {
             let rel = x.saturating_sub(x_start).min(region_w - 1) as f64
                 / (region_w - 1) as f64;
-            (1.0 - amount) + amount * rel
+            amount * rel
         };
-        self.glyph_level(base * factor)
+        self.glyph_level(base + factor * (1.0 - base))
     }
 
     pub fn set_glyphs(&mut self, src: Option<&[u8]>) {
@@ -2717,11 +2717,13 @@ mod tests {
     fn charset_fade_ramps_left_to_right() {
         let mut r = Renderer::new(10, 20, 1, 1, 8);
         r.set_glyphs(Some("▁▂▃▄▅▆▇█".as_bytes()));
-        assert_eq!(r.faded_glyph(1.0, 19, 0, 20), "█");
+        assert_eq!(r.faded_glyph(0.0, 19, 0, 20), "▁");
         r.charset_fade = 100;
-        assert_eq!(r.faded_glyph(1.0, 0, 0, 20), "▁");
+        assert_eq!(r.faded_glyph(0.0, 0, 0, 20), "▁");
+        assert_eq!(r.faded_glyph(0.0, 19, 0, 20), "█");
+        assert_eq!(r.faded_glyph(0.0, 10, 0, 20), "▅");
+        assert_eq!(r.faded_glyph(1.0, 0, 0, 20), "█");
         assert_eq!(r.faded_glyph(1.0, 19, 0, 20), "█");
-        assert_eq!(r.faded_glyph(1.0, 10, 0, 20), "▅");
     }
 
     #[test]
