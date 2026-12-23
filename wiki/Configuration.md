@@ -185,7 +185,7 @@ animation style: `apple` (default heavy-word lift, pulse, and glow with
 wipe), `braccato` (syllable swipe, wave lift, wobble shift, and long-word
 glow), `expressive` (per-glyph wipe, wobble, nudge, and glow), `pixels`
 (pixelated particle assembly for the active word, with upcoming words
-pixelated until they resolve into letters),
+scattered as pixels until they resolve into letters),
 `simple` (wipe only), and `none` (no word animation).
 It only applies to lines with word-level timing and can be cycled in
 settings with the `lyrics animation` row. In `"regular"` text, empty

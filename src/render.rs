@@ -405,14 +405,6 @@ impl Renderer {
         self.render_glyph(gi)
     }
 
-    fn pixel_glyph(&self) -> &str {
-        self.glyphs
-            .iter()
-            .find(|g| !g.trim().is_empty())
-            .map(|g| g.as_str())
-            .unwrap_or(" ")
-    }
-
     fn row_level(&self, y: usize) -> f64 {
         let rows = self.rows;
         if rows <= 1 {
@@ -2038,19 +2030,15 @@ impl Renderer {
                         let total_y = (lh * sy).max(2);
                         let local_y = (gr * sy + pr) as f64;
                         let t = 1.0 - local_y / (total_y - 1) as f64;
-                        let glyph = if cell.pixelated > 0.001 {
-                            self.pixel_glyph()
-                        } else {
-                            self.glyph_level(t)
-                        };
+                        let glyph = self.glyph_level(t);
                         for px in 0..box_w {
                             let py = gr * sy + pr;
                             let on = Self::glyph_draw_on(g, px, py, *w, lh, s, sy);
                             if !on {
                                 continue;
                             }
+                            let gx = px / s.max(1);
                             if cell.particle > 0.001 {
-                                let gx = px / s.max(1);
                                 let q = 1.0 - cell.particle.clamp(0.0, 1.0);
                                 let appear = particle_unit(ci, gx, gr, 0x1357_9BDF) * 0.62;
                                 if q < appear {
@@ -2075,6 +2063,25 @@ impl Renderer {
                                 let pboost = (boost + remain * 0.35).clamp(0.0, 0.88);
                                 let fg = highlight_color(base_col, pboost);
                                 put_cell(buf, xd as usize, yd as usize, glyph, fg, modifier);
+                            } else if cell.pixelated > 0.001 {
+                                let appear = particle_unit(ci, gx, gr, 0x1357_9BDF) * 0.62;
+                                if appear > 0.31 {
+                                    continue;
+                                }
+                                let dir_x = particle_unit(ci, gx, gr, 0x2468_ACE1) * 2.0 - 1.0;
+                                let dir_y = particle_unit(ci, gx, gr, 0x9753_1ECA) * 2.0 - 1.0;
+                                let off_x = (dir_x * 2.2).round() as i32 * s as i32;
+                                let off_y = (dir_y * 1.4).round() as i32 * sy as i32;
+                                let xd = x0 + px as i32 + dx + off_x;
+                                let yd = base_y + dy + off_y;
+                                if xd < x_start as i32
+                                    || xd >= x_end as i32
+                                    || yd < 0
+                                    || yd >= rows as i32
+                                {
+                                    continue;
+                                }
+                                put_cell(buf, xd as usize, yd as usize, glyph, base_fg, modifier);
                             } else {
                                 let xd = x0 + px as i32 + dx;
                                 let yd = base_y + dy;
@@ -3372,7 +3379,7 @@ mod tests {
     }
 
     #[test]
-    fn pixels_style_pixelates_upcoming_letters_until_lit() {
+    fn pixels_style_scatters_upcoming_letters_until_lit() {
         let mut r = Renderer::new(40, 80, 2, 1, 8);
         r.text_size = 3;
         r.set_glyphs(Some("▁▂▃▄▅▆▇█".as_bytes()));
@@ -3392,7 +3399,6 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(!upcoming_glyphs.is_empty());
-        assert!(upcoming_glyphs.iter().all(|s| *s == "▁"));
         assert!(upcoming
             .content
             .iter()
@@ -3411,7 +3417,7 @@ mod tests {
             .filter(|c| is_charset_glyph(&r.glyphs, c.symbol()))
             .map(|c| c.symbol())
             .collect();
-        assert_eq!(lit_glyphs.len(), upcoming_glyphs.len());
+        assert!(lit_glyphs.len() > upcoming_glyphs.len());
         assert!(lit_glyphs.iter().any(|s| *s == "█"));
     }
 
