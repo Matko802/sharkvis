@@ -48,6 +48,7 @@ pub(crate) struct AnimCell {
     pub nudge: f32,
     pub word_glow: f32,
     pub particle: f32,
+    pub pixelated: f32,
 }
 
 impl Default for AnimCell {
@@ -66,6 +67,7 @@ impl Default for AnimCell {
             nudge: 0.0,
             word_glow: 0.0,
             particle: 0.0,
+            pixelated: 0.0,
         }
     }
 }
@@ -1432,6 +1434,7 @@ fn expressive_cells(
                 nudge,
                 word_glow,
                 particle: 0.0,
+                pixelated: 0.0,
             };
         }
     }
@@ -1583,7 +1586,14 @@ fn pixels_cells(
     pos_ms: i64,
 ) -> Vec<AnimCell> {
     let n = main.len();
-    let mut cells = vec![AnimCell::with_state(STATE_UNLIT); n];
+    let mut cells = vec![
+        AnimCell {
+            state: STATE_UNLIT,
+            pixelated: 1.0,
+            ..AnimCell::default()
+        };
+        n
+    ];
     let mut cursor = 0usize;
     let mut prev_end_ms: Option<i64> = None;
     for word in reconstructed {
@@ -1799,6 +1809,7 @@ impl LineAnim {
                         nudge: 0.0,
                         word_glow: 0.0,
                         particle: 0.0,
+                        pixelated: 0.0,
                     };
                 }
                 continue;
@@ -1861,6 +1872,7 @@ impl LineAnim {
                     nudge: 0.0,
                     word_glow: 0.0,
                     particle: 0.0,
+                    pixelated: 0.0,
                 };
             }
         }
@@ -2195,10 +2207,12 @@ mod tests {
         let before = line_cells_style(&l, 0.5, AnimStyle::Pixels);
         assert!(before.iter().all(|c| c.state == STATE_UNLIT));
         assert!(before.iter().all(|c| c.particle == 0.0));
+        assert!(before.iter().all(|c| c.pixelated >= 0.99));
 
         let start = line_cells_style(&l, 1.0, AnimStyle::Pixels);
         assert!(start[0..3].iter().all(|c| c.state == STATE_LIT && c.glow > 0.0));
         assert!(start[0..3].iter().all(|c| c.particle > 0.99));
+        assert!(start[0..3].iter().all(|c| c.pixelated == 0.0));
 
         let active = line_cells_style(&l, 1.3, AnimStyle::Pixels);
         assert!(active[0..3].iter().all(|c| c.state == STATE_LIT && c.glow > 0.0));
@@ -2206,6 +2220,7 @@ mod tests {
         assert!(active[0].particle < active[2].particle);
         assert_eq!(active[4].state, STATE_UNLIT);
         assert_eq!(active[4].particle, 0.0);
+        assert!(active[4..].iter().all(|c| c.pixelated >= 0.99));
         assert!(active.iter().all(|c| {
             c.grow == 0.0
                 && c.lift == 0.0
@@ -2226,5 +2241,6 @@ mod tests {
         let done = line_cells_style(&l, 2.5, AnimStyle::Pixels);
         assert!(done.iter().all(|c| c.state == STATE_LIT));
         assert!(done.iter().all(|c| c.glow == 0.0 && c.particle == 0.0));
+        assert!(done.iter().all(|c| c.pixelated == 0.0));
     }
 }

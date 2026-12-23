@@ -170,7 +170,7 @@ fn contrast_fg(c: Color) -> Color {
 }
 
 fn cell_modifier(cell: AnimCell) -> Modifier {
-    if cell.state == STATE_UNLIT {
+    if cell.state == STATE_UNLIT && cell.pixelated <= 0.001 {
         return Modifier::DIM;
     }
     Modifier::empty()
@@ -403,6 +403,14 @@ impl Renderer {
     fn glyph_level(&self, t: f64) -> &str {
         let gi = (t.clamp(0.0, 1.0) * 7.0).round() as i32 + 1;
         self.render_glyph(gi)
+    }
+
+    fn pixel_glyph(&self) -> &str {
+        self.glyphs
+            .iter()
+            .find(|g| !g.trim().is_empty())
+            .map(|g| g.as_str())
+            .unwrap_or(" ")
     }
 
     fn row_level(&self, y: usize) -> f64 {
@@ -2030,7 +2038,11 @@ impl Renderer {
                         let total_y = (lh * sy).max(2);
                         let local_y = (gr * sy + pr) as f64;
                         let t = 1.0 - local_y / (total_y - 1) as f64;
-                        let glyph = self.glyph_level(t);
+                        let glyph = if cell.pixelated > 0.001 {
+                            self.pixel_glyph()
+                        } else {
+                            self.glyph_level(t)
+                        };
                         for px in 0..box_w {
                             let py = gr * sy + pr;
                             let on = Self::glyph_draw_on(g, px, py, *w, lh, s, sy);
@@ -3357,6 +3369,50 @@ mod tests {
             .filter(|c| is_charset_glyph(&r.glyphs, c.symbol()))
             .count();
         assert!(dust_pixels < solid_pixels);
+    }
+
+    #[test]
+    fn pixels_style_pixelates_upcoming_letters_until_lit() {
+        let mut r = Renderer::new(40, 80, 2, 1, 8);
+        r.text_size = 3;
+        r.set_glyphs(Some("▁▂▃▄▅▆▇█".as_bytes()));
+        r.set_text("A");
+        let pixel = AnimCell {
+            state: STATE_UNLIT,
+            pixelated: 1.0,
+            ..AnimCell::default()
+        };
+        r.set_anim_cells(&[("A".to_string(), true, vec![pixel])]);
+        let mut upcoming = blank(&r);
+        r.draw_text(0, 80, &mut upcoming);
+        let upcoming_glyphs: Vec<&str> = upcoming
+            .content
+            .iter()
+            .filter(|c| is_charset_glyph(&r.glyphs, c.symbol()))
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!upcoming_glyphs.is_empty());
+        assert!(upcoming_glyphs.iter().all(|s| *s == "▁"));
+        assert!(upcoming
+            .content
+            .iter()
+            .filter(|c| is_charset_glyph(&r.glyphs, c.symbol()))
+            .all(|c| c.modifier == Modifier::empty()));
+        r.set_anim_cells(&[(
+            "A".to_string(),
+            true,
+            vec![AnimCell::with_state(STATE_LIT)],
+        )]);
+        let mut lit = blank(&r);
+        r.draw_text(0, 80, &mut lit);
+        let lit_glyphs: Vec<&str> = lit
+            .content
+            .iter()
+            .filter(|c| is_charset_glyph(&r.glyphs, c.symbol()))
+            .map(|c| c.symbol())
+            .collect();
+        assert_eq!(lit_glyphs.len(), upcoming_glyphs.len());
+        assert!(lit_glyphs.iter().any(|s| *s == "█"));
     }
 
     #[test]
