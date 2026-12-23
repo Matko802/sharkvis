@@ -1343,6 +1343,12 @@ fn main() {
             } else if rnd.mode == RenderMode::Lyrics {
                 need_draw = rnd.lyrics_scrolling() || rnd.vim_animating();
                 if !need_draw
+                    && rnd.lyrics_smoke_animating()
+                    && last_static_draw.elapsed() >= Duration::from_millis(80)
+                {
+                    need_draw = true;
+                }
+                if !need_draw
                     && rnd.loading
                     && last_static_draw.elapsed() >= Duration::from_millis(120)
                 {

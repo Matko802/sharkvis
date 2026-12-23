@@ -107,6 +107,7 @@ pub struct Renderer {
     pub lyric_provider: String,
     pub yscale: usize,
     spin_t0: Option<std::time::Instant>,
+    smoke_t0: Instant,
 }
 
 fn put_cell(buf: &mut Buffer, x: usize, y: usize, symbol: &str, fg: Color, modifier: Modifier) {
@@ -405,6 +406,14 @@ impl Renderer {
         self.render_glyph(gi)
     }
 
+    fn fog_color(&self) -> Color {
+        if self.color_256 {
+            Color::Indexed(240)
+        } else {
+            Color::Rgb(88, 88, 88)
+        }
+    }
+
     fn row_level(&self, y: usize) -> f64 {
         let rows = self.rows;
         if rows <= 1 {
@@ -634,6 +643,7 @@ impl Renderer {
             lyric_provider: String::new(),
             yscale: 1,
             spin_t0: None,
+            smoke_t0: Instant::now(),
         };
         r.set_glyphs(None);
         r
@@ -834,6 +844,14 @@ impl Renderer {
 
     pub fn lyrics_scrolling(&self) -> bool {
         !self.text_vim && !self.text_instant && self.transition.is_some()
+    }
+
+    pub fn lyrics_smoke_animating(&self) -> bool {
+        self.text_cells.iter().any(|c| c.pixelated > 0.001)
+            || self
+                .transition
+                .as_ref()
+                .is_some_and(|tr| tr.cells.iter().any(|c| c.pixelated > 0.001))
     }
 
     pub fn vim_animating(&self) -> bool {
@@ -1948,6 +1966,8 @@ impl Renderer {
         }
         let mut cursor: Option<(usize, usize)> = None;
         let sy = s * ys;
+        let smoke_amp_x = ((s as f32) * 0.35).max(1.0);
+        let smoke_amp_y = ((sy as f32) * 0.30).max(1.0);
         let mut heights = vec![7usize; m];
         for (i, c) in text.iter().enumerate() {
             heights[i] = Self::glyph_wh(*c).1;
@@ -1958,6 +1978,8 @@ impl Renderer {
         }
         let x_end = (x_start + region_w).min(cols);
         let boosts = anim_boosts(cells, text);
+        let smoke_t = self.smoke_t0.elapsed().as_secs_f32();
+        let fog = self.fog_color();
         let top = rows.saturating_sub(total_h) / 2;
         let mut y0 = top;
         for line in lines.iter() {
@@ -2068,10 +2090,17 @@ impl Renderer {
                                 if appear > 0.31 {
                                     continue;
                                 }
+                                let phase =
+                                    particle_unit(ci, gx, gr, 0x51ED_7A11) * std::f32::consts::TAU;
+                                let rate = 0.55 + particle_unit(ci, gx, gr, 0xC2B2_AE3D) * 0.65;
+                                let sway = (smoke_t * rate + phase).sin();
+                                let bob = (smoke_t * rate * 0.73 + phase * 1.61).cos();
                                 let dir_x = particle_unit(ci, gx, gr, 0x2468_ACE1) * 2.0 - 1.0;
                                 let dir_y = particle_unit(ci, gx, gr, 0x9753_1ECA) * 2.0 - 1.0;
-                                let off_x = (dir_x * 2.2).round() as i32 * s as i32;
-                                let off_y = (dir_y * 1.4).round() as i32 * sy as i32;
+                                let off_x = (dir_x * 2.2).round() as i32 * s as i32
+                                    + (sway * smoke_amp_x).round() as i32;
+                                let off_y = (dir_y * 1.4).round() as i32 * sy as i32
+                                    + (bob * smoke_amp_y).round() as i32;
                                 let xd = x0 + px as i32 + dx + off_x;
                                 let yd = base_y + dy + off_y;
                                 if xd < x_start as i32
@@ -2081,7 +2110,7 @@ impl Renderer {
                                 {
                                     continue;
                                 }
-                                put_cell(buf, xd as usize, yd as usize, glyph, base_fg, modifier);
+                                put_cell(buf, xd as usize, yd as usize, glyph, fog, modifier);
                             } else {
                                 let xd = x0 + px as i32 + dx;
                                 let yd = base_y + dy;
@@ -3390,6 +3419,7 @@ mod tests {
             ..AnimCell::default()
         };
         r.set_anim_cells(&[("A".to_string(), true, vec![pixel])]);
+        assert!(r.lyrics_smoke_animating());
         let mut upcoming = blank(&r);
         r.draw_text(0, 80, &mut upcoming);
         let upcoming_glyphs: Vec<&str> = upcoming
@@ -3403,7 +3433,7 @@ mod tests {
             .content
             .iter()
             .filter(|c| is_charset_glyph(&r.glyphs, c.symbol()))
-            .all(|c| c.modifier == Modifier::empty()));
+            .all(|c| c.modifier == Modifier::empty() && c.fg == Color::Rgb(88, 88, 88)));
         r.set_anim_cells(&[(
             "A".to_string(),
             true,
@@ -3419,6 +3449,30 @@ mod tests {
             .collect();
         assert!(lit_glyphs.len() > upcoming_glyphs.len());
         assert!(lit_glyphs.iter().any(|s| *s == "█"));
+    }
+
+    #[test]
+    fn pixels_style_smoke_drifts_over_time() {
+        let mut r = Renderer::new(40, 80, 2, 1, 8);
+        r.text_size = 3;
+        r.set_glyphs(Some("▁▂▃▄▅▆▇█".as_bytes()));
+        r.set_text("A");
+        let pixel = AnimCell {
+            state: STATE_UNLIT,
+            pixelated: 1.0,
+            ..AnimCell::default()
+        };
+        r.set_anim_cells(&[("A".to_string(), true, vec![pixel])]);
+        r.smoke_t0 = Instant::now() - Duration::from_millis(1000);
+        let mut first = blank(&r);
+        r.draw_text(0, 80, &mut first);
+        r.smoke_t0 = Instant::now() - Duration::from_millis(7000);
+        let mut second = blank(&r);
+        r.draw_text(0, 80, &mut second);
+        let snapshot = |buf: &Buffer| -> Vec<String> {
+            (0..r.rows).map(|y| row_text(buf, y)).collect()
+        };
+        assert_ne!(snapshot(&first), snapshot(&second));
     }
 
     #[test]
