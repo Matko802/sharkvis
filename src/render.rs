@@ -415,17 +415,32 @@ impl Renderer {
         (rows - 1 - y) as f64 / (rows - 1) as f64
     }
 
-    fn faded_glyph(&self, t: f64, x: usize, x_start: usize, region_w: usize) -> &str {
+    fn ramp_glyph(&self, t: f64, progress: f64) -> &str {
         let base = t.clamp(0.0, 1.0);
         let amount = self.charset_fade.min(100) as f64 / 100.0;
-        let factor = if amount <= 0.0 || region_w <= 1 {
+        let factor = amount * progress.clamp(0.0, 1.0);
+        self.glyph_level(base + factor * (1.0 - base))
+    }
+
+    fn faded_glyph(&self, t: f64, x: usize, x_start: usize, region_w: usize) -> &str {
+        let progress = if region_w <= 1 {
             0.0
         } else {
-            let rel = x.saturating_sub(x_start).min(region_w - 1) as f64
-                / (region_w - 1) as f64;
-            amount * rel
+            x.saturating_sub(x_start).min(region_w - 1) as f64
+                / (region_w - 1) as f64
         };
-        self.glyph_level(base + factor * (1.0 - base))
+        self.ramp_glyph(t, progress)
+    }
+
+    fn wave_progress(rel: f64) -> f64 {
+        (2.0 * (rel.clamp(0.0, 1.0) - 0.5).abs()).clamp(0.0, 1.0)
+    }
+
+    fn edge_progress(x_rel: f64, y_rel: f64) -> f64 {
+        let x = x_rel.clamp(0.0, 1.0);
+        let y = y_rel.clamp(0.0, 1.0);
+        let edge = x.min(1.0 - x).min(y).min(1.0 - y).clamp(0.0, 0.5);
+        1.0 - 2.0 * edge
     }
 
     pub fn set_glyphs(&mut self, src: Option<&[u8]>) {
@@ -2284,7 +2299,12 @@ impl Renderer {
                 if (yy >= self.sc_lo[c] && yy <= self.sc_hi[c])
                     || (yy >= self.sc_lo2[c] && yy <= self.sc_hi2[c])
                 {
-                    let glyph = self.faded_glyph(t, x_start + c, x_start, region_w);
+                    let rel = if ncol <= 1 {
+                        0.5
+                    } else {
+                        c as f64 / (ncol - 1) as f64
+                    };
+                    let glyph = self.ramp_glyph(t, Self::wave_progress(rel));
                     put_cell(buf, x_start + c, y, glyph, colr, Modifier::empty());
                 }
             }
@@ -2395,7 +2415,17 @@ impl Renderer {
             for x in x_start..x_end {
                 let idx = y * cols + x;
                 if idx < self.osc_glow.len() && self.osc_glow[idx] != 0 {
-                    let glyph = self.faded_glyph(t, x, x_start, region_w);
+                    let x_rel = if region_w <= 1 {
+                        0.5
+                    } else {
+                        (x - x_start) as f64 / (region_w - 1) as f64
+                    };
+                    let y_rel = if rows <= 1 {
+                        0.5
+                    } else {
+                        y as f64 / (rows - 1) as f64
+                    };
+                    let glyph = self.ramp_glyph(t, Self::edge_progress(x_rel, y_rel));
                     put_cell(buf, x, y, glyph, colr, Modifier::empty());
                 }
             }
@@ -2711,6 +2741,33 @@ mod tests {
             distinct_charset_glyphs(&r.glyphs, &buf) >= 2,
             "oscilloscope must use several charset glyphs"
         );
+    }
+
+    #[test]
+    fn charset_fade_mirrors_wave_and_scope_edges() {
+        assert_eq!(Renderer::wave_progress(0.0), 1.0);
+        assert_eq!(Renderer::wave_progress(0.25), 0.5);
+        assert_eq!(Renderer::wave_progress(0.5), 0.0);
+        assert_eq!(Renderer::wave_progress(0.75), 0.5);
+        assert_eq!(Renderer::wave_progress(1.0), 1.0);
+        assert_eq!(Renderer::edge_progress(0.0, 0.0), 1.0);
+        assert_eq!(Renderer::edge_progress(0.5, 0.5), 0.0);
+        assert_eq!(Renderer::edge_progress(0.0, 0.5), 1.0);
+        assert_eq!(Renderer::edge_progress(1.0, 0.5), 1.0);
+        assert_eq!(Renderer::edge_progress(0.5, 0.0), 1.0);
+        assert_eq!(Renderer::edge_progress(0.5, 1.0), 1.0);
+        let mut r = Renderer::new(10, 20, 1, 1, 8);
+        r.set_glyphs(Some("▁▂▃▄▅▆▇█".as_bytes()));
+        assert_eq!(r.ramp_glyph(0.0, 1.0), "▁");
+        assert_eq!(r.ramp_glyph(0.5, 1.0), "▅");
+        r.charset_fade = 50;
+        assert_eq!(r.ramp_glyph(0.0, 1.0), "▅");
+        assert_eq!(r.ramp_glyph(0.0, 0.0), "▁");
+        r.charset_fade = 100;
+        assert_eq!(r.ramp_glyph(0.0, 1.0), "█");
+        assert_eq!(r.ramp_glyph(0.0, 0.0), "▁");
+        assert_eq!(r.ramp_glyph(0.5, 0.0), "▅");
+        assert_eq!(r.ramp_glyph(0.5, 1.0), "█");
     }
 
     #[test]
