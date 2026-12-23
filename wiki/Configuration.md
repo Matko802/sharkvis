@@ -42,8 +42,7 @@ panel save automatically when you close it.
         "text_size": 1,
         "text_style": "regular",
         "offset_ms": 0,
-        "chars": "▁▂▃▄▅▆▇█",
-        "charset_fade": 0
+        "chars": "▁▂▃▄▅▆▇█"
     },
     "lyrics": {
         "folder": "~/Music",
@@ -139,7 +138,6 @@ gradient from `gradient_low` (left) to `gradient_high` (right).
 | Key | Notes |
 |-----|-------|
 | `chars` | Glyph ramp, low to high, shared by every mode: bar symbols, wave amplitude and oscilloscope trace cells, big lyric fill from bottom to top, and loading indicators (tools like jefetch mimic these with `chars=sharkvis`) |
-| `charset_fade` | `0`–`100`, default `0`. Controls how strongly the glyph ramp removes low-end glyphs from the left toward the highest glyph on the right for bars and lyrics; wave mirrors that ramp from both horizontal sides inward (highest glyph at the sides, normal ramp at the center), and oscilloscope mirrors it inward from all four sides |
 | `text_align` | `"left"` or `"center"` |
 | `text_size` | `1`–`5` scales the letters, `0` means auto fit. An explicit size keeps its scale and slides the visible window with the currently sung word when taller or wider than the screen |
 | `text_style` | `"regular"` block letters (default) or `"vim"` plain terminal text with a typewriter effect and fake vim UI. Legacy `"big ahh"`/`"normal"` map to `"regular"` and `"small"` maps to `"vim"` |
@@ -157,12 +155,6 @@ cycles built-in presets (`blocks`, `half`, `shades`, `braille`,
 the built-in charset editor: type to insert symbols, use ←/→/Home/End and
 Backspace/Delete to edit (up to 64 characters), then Enter to save or
 Esc to cancel. Saving an empty charset restores the default blocks.
-The `charset fade` slider beneath it controls how much the charset ramp
-converges from the full low-to-high range on the left to only the highest
-glyph on the right. Wave uses the same ramp mirrored inward from both
-horizontal sides, and oscilloscope mirrors it inward from all four sides.
-At `0` every mode keeps its normal glyphs; raising the slider removes the
-lower glyphs until only the highest glyph remains at the faded edges or right side.
 The settings panel always slides open and closed from the left with a
 short eased animation.
 The Audio section only appears in modes that visualize audio (`bars`,
