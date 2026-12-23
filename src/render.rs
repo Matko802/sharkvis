@@ -690,6 +690,7 @@ impl Renderer {
         }
     }
 
+    #[cfg(test)]
     pub fn set_anim_cells(&mut self, entries: &[(String, bool, Vec<AnimCell>)]) {
         self.set_anim_cells_with_focus(entries, None);
     }
@@ -1707,7 +1708,6 @@ impl Renderer {
         let typed = self.vim_source.len();
         let visual = self.vim_mode == 2;
         let mut enc = [0u8; 4];
-        let mut cursor_pos: Option<(usize, usize)> = None;
         let start = total.saturating_sub(text_rows);
         let current_row = current_idx - start;
         let typed_width: usize = self
@@ -1784,13 +1784,10 @@ impl Renderer {
         } else {
             (x_text_start + cursor_col).min(x_end - 1)
         };
-        cursor_pos = Some((cursor_x, current_row));
-        self.cursor = cursor_pos.map(|(x, y)| {
-            (
-                x.min(u16::MAX as usize) as u16,
-                y.min(u16::MAX as usize) as u16,
-            )
-        });
+        self.cursor = Some((
+            cursor_x.min(u16::MAX as usize) as u16,
+            current_row.min(u16::MAX as usize) as u16,
+        ));
         if has_status {
             let y = rows - 1;
             let (bar_bg, block_bg) = match self.vim_mode {

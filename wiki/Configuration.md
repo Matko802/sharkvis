@@ -182,7 +182,7 @@ easing over 320 ms: `scroll_anim: "left"` scrolls horizontally left,
 without that animation. `lyrics_anim` controls the word-synced lyric
 animation style: `apple` (default heavy-word lift, pulse, and glow with
 wipe), `braccato` (syllable swipe, wave lift, wobble shift, and long-word
-glow), `expressive` (per-glyph wipe, wobble, nudge, and glow), `omarchy`
+glow), `expressive` (per-glyph wipe, wobble, nudge, and glow), `pixels`
 (pixelated particle assembly for the active word, with upcoming words
 dim), `simple` (wipe only), and `none` (no word animation).
 It only applies to lines with word-level timing and can be cycled in
@@ -243,7 +243,7 @@ forces a fresh check.
 | Key | Notes |
 |-----|-------|
 | `folder` | Where your local `.lrc` files live |
-| `lyrics_anim` | Word-synced animation style: `apple` (default), `braccato`, `expressive`, `omarchy`, `simple`, or `none` |
+| `lyrics_anim` | Word-synced animation style: `apple` (default), `braccato`, `expressive`, `pixels`, `simple`, or `none` |
 | `prefer_word_synced` | Enable word-level display and animation when lyrics include word timing (default `true`) |
 | `provider_order` | Ordered list of lyric providers, most preferred first. Default: `lyprio`, `betterlyrics`, `lrcred`, `unison`, `lrclib`, `kugou`, `paxsenix`, `limusic`, `simpmusic`, `musixmatch`, `youtube`. Missing providers are appended in that canonical order. All 11 providers, including `youtube`, can be reordered freely from position 1 to 11. In settings, expand the `lyrics order` row with Enter or a click to show provider rows, reorder them with ←/→, then collapse the row again with Enter, a click, or ← |
 | `offset_ms` | Nudge sync, `-10000`–`10000` |

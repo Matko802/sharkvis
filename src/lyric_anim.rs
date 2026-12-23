@@ -9,7 +9,7 @@ pub(crate) enum AnimStyle {
     Apple,
     Braccato,
     Expressive,
-    Omarchy,
+    Pixels,
     Simple,
     None,
 }
@@ -21,8 +21,8 @@ impl AnimStyle {
             AnimStyle::Braccato
         } else if s.eq_ignore_ascii_case("expressive") {
             AnimStyle::Expressive
-        } else if s.eq_ignore_ascii_case("omarchy") {
-            AnimStyle::Omarchy
+        } else if s.eq_ignore_ascii_case("pixels") {
+            AnimStyle::Pixels
         } else if s.eq_ignore_ascii_case("simple") {
             AnimStyle::Simple
         } else if s.eq_ignore_ascii_case("none") {
@@ -1577,7 +1577,7 @@ fn braccato_cells(
     cells
 }
 
-fn omarchy_cells(
+fn pixels_cells(
     main: &[char],
     reconstructed: &[ReconstructedWord],
     pos_ms: i64,
@@ -1668,7 +1668,7 @@ pub(crate) fn prepare_line(line: &LyricLine, style: AnimStyle) -> LineAnim {
     anim.reconstructed = reconstruct_words(&anim.aligned, &anim.main);
     if style == AnimStyle::Expressive
         || style == AnimStyle::Braccato
-        || style == AnimStyle::Omarchy
+        || style == AnimStyle::Pixels
     {
         return anim;
     }
@@ -1719,8 +1719,8 @@ impl LineAnim {
         if style == AnimStyle::Braccato {
             return braccato_cells(&self.aligned, &self.reconstructed, n, pos_ms);
         }
-        if style == AnimStyle::Omarchy {
-            return omarchy_cells(&self.main, &self.reconstructed, pos_ms);
+        if style == AnimStyle::Pixels {
+            return pixels_cells(&self.main, &self.reconstructed, pos_ms);
         }
         let aligned = &self.aligned;
         let start_x = &self.start_x;
@@ -1868,6 +1868,7 @@ impl LineAnim {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn line_cells_style(line: &LyricLine, pos: f64, style: AnimStyle) -> Vec<AnimCell> {
     prepare_line(line, style).cells(pos)
 }
@@ -2092,7 +2093,7 @@ mod tests {
         assert_eq!(AnimStyle::from_str("apple"), AnimStyle::Apple);
         assert_eq!(AnimStyle::from_str("BRACCATO"), AnimStyle::Braccato);
         assert_eq!(AnimStyle::from_str(" expressive "), AnimStyle::Expressive);
-        assert_eq!(AnimStyle::from_str("OMARCHY"), AnimStyle::Omarchy);
+        assert_eq!(AnimStyle::from_str("PIXELS"), AnimStyle::Pixels);
         assert_eq!(AnimStyle::from_str("simple"), AnimStyle::Simple);
         assert_eq!(AnimStyle::from_str("NONE"), AnimStyle::None);
         assert_eq!(AnimStyle::from_str("unknown"), AnimStyle::Apple);
@@ -2183,7 +2184,7 @@ mod tests {
     }
 
     #[test]
-    fn omarchy_style_assembles_active_word_from_pixel_particles() {
+    fn pixels_style_assembles_active_word_from_pixel_particles() {
         let l = line(
             "one two",
             vec![
@@ -2191,15 +2192,15 @@ mod tests {
                 word(1.6, 2.4, "two", false),
             ],
         );
-        let before = line_cells_style(&l, 0.5, AnimStyle::Omarchy);
+        let before = line_cells_style(&l, 0.5, AnimStyle::Pixels);
         assert!(before.iter().all(|c| c.state == STATE_UNLIT));
         assert!(before.iter().all(|c| c.particle == 0.0));
 
-        let start = line_cells_style(&l, 1.0, AnimStyle::Omarchy);
+        let start = line_cells_style(&l, 1.0, AnimStyle::Pixels);
         assert!(start[0..3].iter().all(|c| c.state == STATE_LIT && c.glow > 0.0));
         assert!(start[0..3].iter().all(|c| c.particle > 0.99));
 
-        let active = line_cells_style(&l, 1.3, AnimStyle::Omarchy);
+        let active = line_cells_style(&l, 1.3, AnimStyle::Pixels);
         assert!(active[0..3].iter().all(|c| c.state == STATE_LIT && c.glow > 0.0));
         assert!(active[0..3].iter().any(|c| c.particle > 0.0 && c.particle < 1.0));
         assert!(active[0].particle < active[2].particle);
@@ -2218,11 +2219,11 @@ mod tests {
                 && c.word_glow == 0.0
         }));
 
-        let next = line_cells_style(&l, 1.8, AnimStyle::Omarchy);
+        let next = line_cells_style(&l, 1.8, AnimStyle::Pixels);
         assert!(next[0..3].iter().all(|c| c.state == STATE_LIT && c.glow == 0.0 && c.particle == 0.0));
         assert!(next[4..7].iter().all(|c| c.state == STATE_LIT && c.glow > 0.0 && c.particle < 1.0));
 
-        let done = line_cells_style(&l, 2.5, AnimStyle::Omarchy);
+        let done = line_cells_style(&l, 2.5, AnimStyle::Pixels);
         assert!(done.iter().all(|c| c.state == STATE_LIT));
         assert!(done.iter().all(|c| c.glow == 0.0 && c.particle == 0.0));
     }

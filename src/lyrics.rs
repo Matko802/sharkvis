@@ -2077,6 +2077,7 @@ pub(crate) fn usable_lines(lines: &[LyricLine], _duration: f64) -> bool {
     !texts.is_empty() && !texts.iter().all(|text| placeholder_lyric(text))
 }
 
+#[cfg(test)]
 fn quality_bonus(lines: &[LyricLine], duration: f64) -> i64 {
     if lines.is_empty() {
         return -10000;
