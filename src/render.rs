@@ -82,6 +82,7 @@ pub struct Renderer {
     pub text_left: bool,
     pub text_size: usize,
     pub text_vim: bool,
+    pub charset_fade: u32,
     pub beat: f64,
     pub vim_line_no: usize,
     pub cursor: Option<(u16, u16)>,
@@ -405,14 +406,26 @@ impl Renderer {
         self.render_glyph(gi)
     }
 
-    fn row_glyph(&self, y: usize) -> &str {
+    fn row_level(&self, y: usize) -> f64 {
         let rows = self.rows;
         if rows <= 1 {
-            return self.render_glyph(8);
+            return 1.0;
         }
         let y = y.min(rows - 1);
-        let t = (rows - 1 - y) as f64 / (rows - 1) as f64;
-        self.glyph_level(t)
+        (rows - 1 - y) as f64 / (rows - 1) as f64
+    }
+
+    fn faded_glyph(&self, t: f64, x: usize, x_start: usize, region_w: usize) -> &str {
+        let base = t.clamp(0.0, 1.0);
+        let amount = self.charset_fade.min(100) as f64 / 100.0;
+        let factor = if amount <= 0.0 || region_w <= 1 {
+            1.0
+        } else {
+            let rel = x.saturating_sub(x_start).min(region_w - 1) as f64
+                / (region_w - 1) as f64;
+            1.0 - amount * rel
+        };
+        self.glyph_level(base * factor)
     }
 
     pub fn set_glyphs(&mut self, src: Option<&[u8]>) {
@@ -588,6 +601,7 @@ impl Renderer {
             text_left: false,
             text_size: 1,
             text_vim: false,
+            charset_fade: 0,
             beat: 0.0,
             vim_line_no: 1,
             cursor: None,
@@ -2015,7 +2029,6 @@ impl Renderer {
                         let total_y = (lh * sy).max(2);
                         let local_y = (gr * sy + pr) as f64;
                         let t = 1.0 - local_y / (total_y - 1) as f64;
-                        let glyph = self.glyph_level(t);
                         for px in 0..box_w {
                             let py = gr * sy + pr;
                             let on = Self::glyph_draw_on(g, px, py, *w, lh, s, sy);
@@ -2047,6 +2060,8 @@ impl Renderer {
                                 }
                                 let pboost = (boost + remain * 0.35).clamp(0.0, 0.88);
                                 let fg = highlight_color(base_col, pboost);
+                                let glyph =
+                                    self.faded_glyph(t, xd as usize, x_start, region_w);
                                 put_cell(buf, xd as usize, yd as usize, glyph, fg, modifier);
                             } else {
                                 let xd = x0 + px as i32 + dx;
@@ -2058,6 +2073,8 @@ impl Renderer {
                                 {
                                     continue;
                                 }
+                                let glyph =
+                                    self.faded_glyph(t, xd as usize, x_start, region_w);
                                 put_cell(buf, xd as usize, yd as usize, glyph, base_fg, modifier);
                             }
                         }
@@ -2146,7 +2163,8 @@ impl Renderer {
                     gi = 8;
                 }
                 if gi > 0 {
-                    let glyph = self.render_glyph(gi);
+                    let t = (gi as f64 - 1.0) / 7.0;
+                    let glyph = self.faded_glyph(t, col, x_start, region_w);
                     let mut wvis = region_end - col;
                     if wvis > bw {
                         wvis = bw;
@@ -2265,11 +2283,11 @@ impl Renderer {
             let yy = y as i64;
             let colr = self.row_col[y];
             let t = 0.5 - (yy as f64 - center) / (height.max(1.0) * 2.0);
-            let glyph = self.glyph_level(t);
             for c in 0..ncol {
                 if (yy >= self.sc_lo[c] && yy <= self.sc_hi[c])
                     || (yy >= self.sc_lo2[c] && yy <= self.sc_hi2[c])
                 {
+                    let glyph = self.faded_glyph(t, x_start + c, x_start, region_w);
                     put_cell(buf, x_start + c, y, glyph, colr, Modifier::empty());
                 }
             }
@@ -2376,10 +2394,11 @@ impl Renderer {
         let x_end = (x_start + region_w).min(cols);
         for y in 0..rows {
             let colr = self.row_col[y];
-            let glyph = self.row_glyph(y);
+            let t = self.row_level(y);
             for x in x_start..x_end {
                 let idx = y * cols + x;
                 if idx < self.osc_glow.len() && self.osc_glow[idx] != 0 {
+                    let glyph = self.faded_glyph(t, x, x_start, region_w);
                     put_cell(buf, x, y, glyph, colr, Modifier::empty());
                 }
             }
@@ -2695,6 +2714,17 @@ mod tests {
             distinct_charset_glyphs(&r.glyphs, &buf) >= 2,
             "oscilloscope must use several charset glyphs"
         );
+    }
+
+    #[test]
+    fn charset_fade_ramps_left_to_right() {
+        let mut r = Renderer::new(10, 20, 1, 1, 8);
+        r.set_glyphs(Some("▁▂▃▄▅▆▇█".as_bytes()));
+        assert_eq!(r.faded_glyph(1.0, 19, 0, 20), "█");
+        r.charset_fade = 100;
+        assert_eq!(r.faded_glyph(1.0, 0, 0, 20), "█");
+        assert_eq!(r.faded_glyph(1.0, 19, 0, 20), "▁");
+        assert_eq!(r.faded_glyph(1.0, 10, 0, 20), "▄");
     }
 
     #[test]

@@ -35,7 +35,8 @@ const S_CH: usize = 14;
 const S_CHARSET: usize = 15;
 const S_TEXTSIZE: usize = 16;
 const S_STYLE: usize = 17;
-const S_PROVIDER_BASE: usize = 18;
+const S_CHARSET_FADE: usize = 18;
+const S_PROVIDER_BASE: usize = 19;
 const S_OFFSET: usize = S_PROVIDER_BASE + crate::lyrics::ALL_PROVIDERS.len();
 const S_COLORS: usize = S_OFFSET + 1;
 const S_ALIGN: usize = S_OFFSET + 2;
@@ -69,6 +70,7 @@ const LABELS: [&str; S_COUNT] = [
     "charset",
     "text size",
     "text style",
+    "charset fade",
     "lyprio",
     "betterlyrics",
     "lrcred",
@@ -348,6 +350,7 @@ fn progress(cfg: &Config, id: usize) -> Option<f64> {
             freq_frac(cfg.higher_cutoff)
         }
         S_GRAD => ((cfg.gradient_amt as f64 - 1.0) / 255.0).clamp(0.0, 1.0),
+        S_CHARSET_FADE => (cfg.charset_fade as f64 / 100.0).clamp(0.0, 1.0),
         S_OFFSET => ((cfg.lyric_offset_ms as f64 + 10000.0) / 20000.0).clamp(0.0, 1.0),
         S_TEXTSIZE => (cfg.text_size as f64 / 5.0).clamp(0.0, 1.0),
         _ => return None,
@@ -702,6 +705,13 @@ impl SettingsUi {
                     *changed |= CH_LAYOUT;
                 }
             }
+            S_CHARSET_FADE => {
+                let v = clamp_l(cfg.charset_fade as i64 + dir * 5, 0, 100);
+                if v as u32 != cfg.charset_fade {
+                    cfg.charset_fade = v as u32;
+                    *changed |= CH_LAYOUT;
+                }
+            }
             id if is_provider_id(id) => {
                 let Some(pos) = provider_position(cfg, id) else {
                     return;
@@ -782,12 +792,12 @@ impl SettingsUi {
             colors.push(S_GHI);
             colors.push(S_GLO);
         }
-        let mut layout = vec![S_CHARSET];
+        let mut layout = vec![S_CHARSET, S_CHARSET_FADE];
         let mut audio = vec![S_RATE, S_CH];
         let mut lyrics = Vec::new();
         match cfg.mode.as_str() {
             "bars" => {
-                layout = vec![S_BARS, S_BARW, S_SPACING, S_CHARSET];
+                layout = vec![S_BARS, S_BARW, S_SPACING, S_CHARSET, S_CHARSET_FADE];
                 audio.extend_from_slice(&[S_SENS, S_AUTO, S_NOISE, S_LOW, S_HIGH]);
             }
             "lyrics" | "text" => {
@@ -1504,6 +1514,7 @@ fn format_value(cfg: &Config, id: usize) -> String {
             Some(name) => name.to_string(),
             None => String::from_utf8_lossy(&cfg.chars).into_owned(),
         },
+        S_CHARSET_FADE => format!("{}", cfg.charset_fade),
         S_TEXTSIZE => {
             if cfg.text_size == 0 {
                 "auto".to_string()
@@ -1698,7 +1709,11 @@ mod tests {
                 .iter()
                 .find(|(name, _)| *name == "Layout")
                 .expect("layout section");
-            assert!(layout.1.contains(&S_CHARSET), "{}", mode);
+            assert!(
+                layout.1.contains(&S_CHARSET) && layout.1.contains(&S_CHARSET_FADE),
+                "{}",
+                mode
+            );
             let has_audio = sections.iter().any(|(name, _)| *name == "Audio");
             assert_eq!(has_audio, mode != "lyrics" && mode != "text", "{}", mode);
         }
@@ -1780,6 +1795,24 @@ mod tests {
         ui.sel = S_MODE;
         ui.key(&mut cfg, key(KeyCode::Down), &mut 0);
         assert!(ui.nav_ids(&cfg).contains(&ui.sel));
+    }
+
+    #[test]
+    fn charset_fade_slider_clamps_and_updates() {
+        let mut cfg = Config::default();
+        let mut changed = 0;
+        assert_eq!(format_value(&cfg, S_CHARSET_FADE), "0");
+        SettingsUi::adjust(&mut cfg, S_CHARSET_FADE, -1, &mut changed);
+        assert_eq!(cfg.charset_fade, 0);
+        SettingsUi::adjust(&mut cfg, S_CHARSET_FADE, 1, &mut changed);
+        assert_eq!(cfg.charset_fade, 5);
+        assert_eq!(format_value(&cfg, S_CHARSET_FADE), "5");
+        assert_ne!(changed & CH_LAYOUT, 0);
+        for _ in 0..30 {
+            SettingsUi::adjust(&mut cfg, S_CHARSET_FADE, 1, &mut changed);
+        }
+        assert_eq!(cfg.charset_fade, 100);
+        assert_eq!(format_value(&cfg, S_CHARSET_FADE), "100");
     }
 
     #[test]

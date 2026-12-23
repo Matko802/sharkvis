@@ -447,6 +447,7 @@ fn apply_settings(
     let m = if cfg.mode.is_empty() { "bars" } else { cfg.mode.as_str() };
     rnd.set_mode(Renderer::mode_parse(m));
     rnd.set_glyphs(Some(&cfg.chars));
+    rnd.charset_fade = cfg.charset_fade;
     rnd.set_wave(cfg.sample_rate);
     rnd.set_scroll_anim(&cfg.scroll_anim);
     rnd.clear();
@@ -525,6 +526,9 @@ fn clamp_cfg(cfg: &mut Config) {
     }
     if cfg.gradient_amt > 256 {
         cfg.gradient_amt = 256;
+    }
+    if cfg.charset_fade > 100 {
+        cfg.charset_fade = 100;
     }
     if cfg.channels < 1 {
         cfg.channels = 1;
@@ -704,6 +708,7 @@ fn main() {
     let m = if cfg.mode.is_empty() { "bars" } else { cfg.mode.as_str() };
     rnd.set_mode(Renderer::mode_parse(m));
     rnd.set_glyphs(Some(&cfg.chars));
+    rnd.charset_fade = cfg.charset_fade;
     rnd.set_wave(cfg.sample_rate);
     rnd.set_scroll_anim(&cfg.scroll_anim);
     let mut auto_yscale = yscale_for(1);

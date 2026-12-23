@@ -93,6 +93,7 @@ pub struct Config {
     pub lyprio_key: String,
     pub mpris_players: String,
     pub chars: Vec<u8>,
+    pub charset_fade: u32,
 }
 
 impl Default for Config {
@@ -134,6 +135,7 @@ impl Default for Config {
             lyprio_key: String::new(),
             mpris_players: String::new(),
             chars: DEFAULT_CHARS.to_vec(),
+            charset_fade: 0,
         }
     }
 }
@@ -626,6 +628,11 @@ pub fn config_load(cfg: &mut Config, path: &str) -> bool {
         if let Some(s) = vis.get("chars").and_then(|v| v.as_str()) {
             cfg.chars = s.as_bytes().to_vec();
         }
+        if let Some(v) = vis.get("charset_fade") {
+            if let Some(n) = v.as_i64() {
+                cfg.charset_fade = n.clamp(0, 100) as u32;
+            }
+        }
     }
     true
 }
@@ -741,7 +748,11 @@ pub fn config_save(cfg: &Config, path: &str) -> bool {
         }
         out.push_str(&String::from_utf8_lossy(&esc));
     }
-    out.push_str("\"\n");
+    out.push_str("\",\n");
+    out.push_str(&format!(
+        "        \"charset_fade\": {}\n",
+        cfg.charset_fade
+    ));
     out.push_str("    },\n");
     out.push_str("    \"lyrics\": {\n");
     out.push_str(&format!(
@@ -862,7 +873,7 @@ mod tests {
             "visualizer": {
                 "mode": "wave", "scroll_anim": "top", "text_align": "left", "text_size": 3,
                 "text_style": "small", "provider": "lrclib", "offset_ms": -250,
-                "chars": "ab"
+                "chars": "ab", "charset_fade": 35
             },
             "lyrics": {"folder": "/tmp/x", "provider_order": ["betterlyrics", "lrclib"], "prefer_word_synced": true, "lyrics_anim": "expressive", "lyprio_url": "https://x", "lyprio_key": "k"},
             "mpris": {"players": "a,b"}
@@ -903,6 +914,7 @@ mod tests {
         assert_eq!(c.provider_order.len(), crate::lyrics::ALL_PROVIDERS.len());
         assert_eq!(c.lyric_offset_ms, -250);
         assert_eq!(c.chars, b"ab");
+        assert_eq!(c.charset_fade, 35);
         assert_eq!(c.lyrics_folder, "/tmp/x");
         assert!(c.prefer_word_synced);
         assert_eq!(c.lyrics_anim, "expressive");
@@ -1006,6 +1018,7 @@ mod tests {
         c.lyprio_url = "https://x".to_string();
         c.lyprio_key = "k".to_string();
         c.chars = "x\"y\\z".as_bytes().to_vec();
+        c.charset_fade = 40;
         let path =
             std::env::temp_dir().join(format!("sharkvis-rt-{}.jsonc", std::process::id()));
         let ps = path.to_string_lossy().into_owned();
@@ -1037,6 +1050,7 @@ mod tests {
         assert_eq!(c2.lyprio_url, "https://x");
         assert_eq!(c2.lyprio_key, "k");
         assert_eq!(c2.chars, "x\"y\\z".as_bytes());
+        assert_eq!(c2.charset_fade, 40);
         let _ = std::fs::remove_file(&path);
     }
 
