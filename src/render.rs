@@ -423,7 +423,7 @@ impl Renderer {
         } else {
             let rel = x.saturating_sub(x_start).min(region_w - 1) as f64
                 / (region_w - 1) as f64;
-            1.0 - amount * rel
+            (1.0 - amount) + amount * rel
         };
         self.glyph_level(base * factor)
     }
@@ -2719,9 +2719,9 @@ mod tests {
         r.set_glyphs(Some("▁▂▃▄▅▆▇█".as_bytes()));
         assert_eq!(r.faded_glyph(1.0, 19, 0, 20), "█");
         r.charset_fade = 100;
-        assert_eq!(r.faded_glyph(1.0, 0, 0, 20), "█");
-        assert_eq!(r.faded_glyph(1.0, 19, 0, 20), "▁");
-        assert_eq!(r.faded_glyph(1.0, 10, 0, 20), "▄");
+        assert_eq!(r.faded_glyph(1.0, 0, 0, 20), "▁");
+        assert_eq!(r.faded_glyph(1.0, 19, 0, 20), "█");
+        assert_eq!(r.faded_glyph(1.0, 10, 0, 20), "▅");
     }
 
     #[test]
