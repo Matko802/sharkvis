@@ -405,14 +405,31 @@ impl Renderer {
         self.render_glyph(gi)
     }
 
-    fn row_glyph(&self, y: usize) -> &str {
+    fn row_level(&self, y: usize) -> f64 {
         let rows = self.rows;
         if rows <= 1 {
-            return self.render_glyph(8);
+            return 1.0;
         }
         let y = y.min(rows - 1);
-        let t = (rows - 1 - y) as f64 / (rows - 1) as f64;
-        self.glyph_level(t)
+        let level = (rows - 1 - y) as f64 / (rows - 1) as f64;
+        1.0 - (2.0 * level - 1.0).abs()
+    }
+
+    fn ramp_glyph(&self, t: f64, progress: f64) -> &str {
+        let base = t.clamp(0.0, 1.0);
+        let factor = progress.clamp(0.0, 1.0);
+        self.glyph_level(base + factor * (1.0 - base))
+    }
+
+    fn wave_progress(rel: f64) -> f64 {
+        (2.0 * (rel.clamp(0.0, 1.0) - 0.5).abs()).clamp(0.0, 1.0)
+    }
+
+    fn edge_progress(x_rel: f64, y_rel: f64) -> f64 {
+        let x = x_rel.clamp(0.0, 1.0);
+        let y = y_rel.clamp(0.0, 1.0);
+        let edge = x.min(1.0 - x).min(y).min(1.0 - y).clamp(0.0, 0.5);
+        1.0 - 2.0 * edge
     }
 
     pub fn set_glyphs(&mut self, src: Option<&[u8]>) {
@@ -2261,12 +2278,17 @@ impl Renderer {
         for y in 0..self.rows {
             let yy = y as i64;
             let colr = self.row_col[y];
-            let t = 0.5 - (yy as f64 - center) / (height.max(1.0) * 2.0);
-            let glyph = self.glyph_level(t);
+            let t = self.row_level(y);
             for c in 0..ncol {
                 if (yy >= self.sc_lo[c] && yy <= self.sc_hi[c])
                     || (yy >= self.sc_lo2[c] && yy <= self.sc_hi2[c])
                 {
+                    let rel = if ncol <= 1 {
+                        0.5
+                    } else {
+                        c as f64 / (ncol - 1) as f64
+                    };
+                    let glyph = self.ramp_glyph(t, Self::wave_progress(rel));
                     put_cell(buf, x_start + c, y, glyph, colr, Modifier::empty());
                 }
             }
@@ -2373,10 +2395,21 @@ impl Renderer {
         let x_end = (x_start + region_w).min(cols);
         for y in 0..rows {
             let colr = self.row_col[y];
-            let glyph = self.row_glyph(y);
+            let t = self.row_level(y);
+            let y_rel = if rows <= 1 {
+                0.5
+            } else {
+                y as f64 / (rows - 1) as f64
+            };
             for x in x_start..x_end {
                 let idx = y * cols + x;
                 if idx < self.osc_glow.len() && self.osc_glow[idx] != 0 {
+                    let x_rel = if region_w <= 1 {
+                        0.5
+                    } else {
+                        (x - x_start) as f64 / (region_w - 1) as f64
+                    };
+                    let glyph = self.ramp_glyph(t, Self::edge_progress(x_rel, y_rel));
                     put_cell(buf, x, y, glyph, colr, Modifier::empty());
                 }
             }
@@ -2579,6 +2612,36 @@ mod tests {
         assert!(Renderer::mode_parse("text") == RenderMode::Lyrics);
         assert!(Renderer::mode_parse("wave") == RenderMode::Wave);
         assert!(Renderer::mode_parse("nope") == RenderMode::Bars);
+    }
+
+    #[test]
+    fn centered_row_glyphs_run_from_last_to_first() {
+        let mut r = Renderer::new(5, 10, 1, 1, 8);
+        r.set_glyphs(Some("abcde".as_bytes()));
+        assert_eq!(r.glyph_level(r.row_level(0)), "a");
+        assert_eq!(r.glyph_level(r.row_level(2)), "e");
+        assert_eq!(r.glyph_level(r.row_level(4)), "a");
+    }
+
+    #[test]
+    fn wave_and_scope_shade_from_edges_inward() {
+        assert_eq!(Renderer::wave_progress(0.0), 1.0);
+        assert_eq!(Renderer::wave_progress(0.25), 0.5);
+        assert_eq!(Renderer::wave_progress(0.5), 0.0);
+        assert_eq!(Renderer::wave_progress(0.75), 0.5);
+        assert_eq!(Renderer::wave_progress(1.0), 1.0);
+        assert_eq!(Renderer::edge_progress(0.0, 0.0), 1.0);
+        assert_eq!(Renderer::edge_progress(0.5, 0.5), 0.0);
+        assert_eq!(Renderer::edge_progress(0.0, 0.5), 1.0);
+        assert_eq!(Renderer::edge_progress(1.0, 0.5), 1.0);
+        assert_eq!(Renderer::edge_progress(0.5, 0.0), 1.0);
+        assert_eq!(Renderer::edge_progress(0.5, 1.0), 1.0);
+        let mut r = Renderer::new(10, 20, 1, 1, 8);
+        r.set_glyphs(Some("▁▂▃▄▅▆▇█".as_bytes()));
+        assert_eq!(r.ramp_glyph(0.0, 1.0), "█");
+        assert_eq!(r.ramp_glyph(0.0, 0.0), "▁");
+        assert_eq!(r.ramp_glyph(0.5, 0.0), "▅");
+        assert_eq!(r.ramp_glyph(0.5, 1.0), "█");
     }
 
     #[test]

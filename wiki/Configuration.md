@@ -142,6 +142,11 @@ gradient from `gradient_low` (left) to `gradient_high` (right).
 | `text_size` | `1`–`5` scales the letters, `0` means auto fit. An explicit size keeps its scale and slides the visible window with the currently sung word when taller or wider than the screen |
 | `text_style` | `"regular"` block letters (default) or `"vim"` plain terminal text with a typewriter effect and fake vim UI. Legacy `"big ahh"`/`"normal"` map to `"regular"` and `"small"` maps to `"vim"` |
 
+Wave and oscilloscope always shade the glyph ramp inward from their edges:
+wave mirrors from both horizontal sides, and oscilloscope mirrors from all
+four sides. The center keeps a vertical ramp from the last glyph at the middle
+row to the first glyph at the top and bottom.
+
 `scroll_anim` controls how lyric lines scroll: `left` (default) slides
 horizontally, `top` slides vertically upward, and `instant` switches lines
 without the slide transition. It only affects lyrics; the settings panel
