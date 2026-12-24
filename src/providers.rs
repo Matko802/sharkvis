@@ -7,8 +7,13 @@ use serde_json::Value;
 use crate::crypto::{base64_decode, hex_lower, hmac_sha256};
 use crate::lyrics::{
     artist_aliases, decode_entities, distribute_plain, finalize_lines, levenshtein, normalize_name,
-    parse_inline_words, parse_lrc, parse_ttml, parse_ttml_plain, ranked_video_ids, sanitize_query,
-    url_encode, FetchOpts, LyricLine, LyricWord,
+    parse_lrc, parse_ttml, ranked_video_ids, sanitize_query, url_encode, FetchOpts, LyricLine,
+    LyricWord,
+};
+use crate::lyrics_mlx::{
+    enhanced_lrc_to_mlx, is_mlx_format, limusic_to_mlx, lrc_to_mlx, lyricsfile_to_mlx,
+    parse_mlx_lines, parse_ttml_to_mlx, plain_to_mlx, remove_lyprio_intro_header,
+    unison_lrc_to_mlx, unison_plain_to_mlx, TtmlOptions,
 };
 use crate::mpris::cmd_out;
 
@@ -140,6 +145,7 @@ fn get(url: &str, headers: &[(&str, &str)]) -> Option<(u16, String)> {
     curl(&args, 20000)
 }
 
+#[cfg(test)]
 fn tag_time(s: &str) -> Option<f64> {
     let s = s.trim();
     let (min, rest) = s.split_once(':')?;
@@ -147,188 +153,14 @@ fn tag_time(s: &str) -> Option<f64> {
     Some(min.parse::<f64>().ok()? * 60.0 + sec)
 }
 
-fn parse_word_tags(
-    body: &str,
-    line_start: Option<f64>,
-    line_end: Option<f64>,
-) -> (String, Vec<LyricWord>) {
-    let parsed = parse_inline_words(body, line_start, line_end, true, true);
-    let words = if parsed.saw { parsed.words } else { Vec::new() };
-    (parsed.display, words)
-}
-
-fn strip_legacy_markers(body: &str) -> (String, bool) {
-    let mut out = String::new();
-    let mut background = false;
-    let mut rest = body;
-    while let Some(pos) = rest.find('{') {
-        let Some(end) = rest[pos..].find('}') else {
-            break;
-        };
-        let tag = &rest[pos + 1..pos + end];
-        if tag == "bg" || tag == "agent:bg" {
-            background = true;
-        } else if !tag.starts_with("agent:") {
-            out.push_str(&rest[..pos + 1]);
-            rest = &rest[pos + 1..];
-            continue;
-        }
-        out.push_str(&rest[..pos]);
-        rest = &rest[pos + end + 1..];
-    }
-    out.push_str(rest);
-    let trimmed = out.trim_start();
-    let (prefix, after) = match trimmed.split_once(':') {
-        Some((p, r))
-            if p == "bg"
-                || p.strip_prefix('v').is_some_and(|d| {
-                    !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
-                }) =>
-        {
-            (Some(p), r.trim_start())
-        }
-        _ => (None, trimmed),
-    };
-    if prefix == Some("bg") {
-        background = true;
-    }
-    (after.to_string(), background)
-}
-
 fn parse_elrc(text: &str) -> Vec<LyricLine> {
-    let mut offset = 0.0;
-    let mut out = Vec::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if !line.starts_with('[') {
-            continue;
-        }
-        let Some(close) = line.find(']') else {
-            continue;
-        };
-        let tag = &line[1..close];
-        if tag.starts_with("offset:") {
-            offset = tag[7..].trim().parse::<f64>().unwrap_or(0.0) / 1000.0;
-            continue;
-        }
-        let (start_tag, end_tag) = match tag.split_once('~') {
-            Some((a, b)) => (a, Some(b)),
-            None => (tag, None),
-        };
-        let Some(raw_t) = tag_time(start_tag) else {
-            continue;
-        };
-        let raw_end = end_tag.and_then(tag_time).filter(|e| *e > raw_t);
-        let (body, background) = strip_legacy_markers(&line[close + 1..]);
-        if background {
-            continue;
-        }
-        let (display, mut words) = parse_word_tags(&body, Some(raw_t), raw_end);
-        if display.is_empty() {
-            continue;
-        }
-        let t = raw_t + offset;
-        let end = raw_end.map(|e| e + offset).filter(|e| *e > t);
-        for w in &mut words {
-            let raw_end_valid = w.end.is_finite() && w.end > w.t;
-            w.t += offset;
-            w.end = if raw_end_valid { w.end + offset } else { 0.0 };
-        }
-        out.push(LyricLine { t, end, text: display, words });
-    }
-    out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
-    finalize_lines(&mut out);
-    out
+    enhanced_lrc_to_mlx(text, "", "", "")
+        .map(|mlx| parse_mlx_lines(&mlx))
+        .unwrap_or_default()
 }
 
 fn lyprio_json_i64(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
-}
-
-fn parse_mlx_json(text: &str) -> Vec<LyricLine> {
-    let Ok(root) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
-    if root.get("version").and_then(lyprio_json_i64) != Some(2) {
-        return Vec::new();
-    }
-    let Some(raw_lines) = root.get("lines").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for line in raw_lines {
-        if line
-            .get("background")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let start_ms = line.get("startMs").and_then(lyprio_json_i64);
-        let t = start_ms.unwrap_or(0) as f64 / 1000.0;
-        let end = start_ms
-            .and_then(|_| line.get("endMs").and_then(lyprio_json_i64))
-            .map(|ms| ms as f64 / 1000.0)
-            .filter(|e| *e > t);
-        let mut words = Vec::new();
-        let mut raw_display = String::new();
-        if let Some(arr) = line.get("words").and_then(Value::as_array) {
-            for w in arr {
-                let Some(raw) = w.get("text").and_then(Value::as_str) else {
-                    continue;
-                };
-                let trailing_space = raw.ends_with(' ');
-                let clean = if trailing_space {
-                    &raw[..raw.len() - 1]
-                } else {
-                    raw
-                };
-                let word_text = clean.trim();
-                raw_display.push_str(raw);
-                if word_text.is_empty() {
-                    continue;
-                }
-                let wt = w
-                    .get("startMs")
-                    .and_then(lyprio_json_i64)
-                    .unwrap_or(start_ms.unwrap_or(0)) as f64
-                    / 1000.0;
-                let we = w.get("endMs").and_then(lyprio_json_i64).unwrap_or(0) as f64 / 1000.0;
-                words.push(LyricWord {
-                    t: wt,
-                    end: if we > wt { we } else { 0.0 },
-                    text: word_text.to_string(),
-                    trailing_space,
-                });
-            }
-        }
-        let mut display = line
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if display.is_empty() {
-            display = raw_display
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-        }
-        if display.is_empty() {
-            continue;
-        }
-        out.push(LyricLine {
-            t,
-            end,
-            text: display,
-            words,
-        });
-    }
-    out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
-    finalize_lines(&mut out);
-    decode_mlx_entities(&mut out);
-    out
 }
 
 fn decode_mlx_entities(lines: &mut [LyricLine]) {
@@ -341,229 +173,9 @@ fn decode_mlx_entities(lines: &mut [LyricLine]) {
 }
 
 fn parse_mlx(text: &str) -> Vec<LyricLine> {
-    if text.trim_start().starts_with('{') {
-        return parse_mlx_json(text);
-    }
-    let mut out = Vec::new();
-    let mut in_lyrics = false;
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with("//") {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let section = &line[1..line.len() - 1];
-            if section.eq_ignore_ascii_case("lyrics") {
-                in_lyrics = true;
-                continue;
-            }
-            if [
-                "meta",
-                "song",
-                "agents",
-                "agentcolors",
-                "romanlyrics",
-                "roman_lyrics",
-                "translatedlyrics",
-                "translated_lyrics",
-                "colors",
-                "songparts",
-                "song_parts",
-            ]
-            .iter()
-            .any(|name| section.eq_ignore_ascii_case(name))
-            {
-                in_lyrics = false;
-                continue;
-            }
-        }
-        if !in_lyrics {
-            continue;
-        }
-        if line.starts_with('[') {
-            let Some(close) = line.find(']') else {
-                continue;
-            };
-            let tag = &line[1..close];
-            let tag_lower = tag.to_ascii_lowercase();
-            if tag_lower.starts_with("part")
-                || tag_lower.starts_with("songpart")
-                || tag_lower.starts_with("bg:")
-            {
-                continue;
-            }
-            let timing = tag.split('|').next().unwrap_or(tag);
-            let (start, end_tag) = match timing.split_once('~') {
-                Some((a, b)) => (a, Some(b)),
-                None => (timing, None),
-            };
-            if let Some(t) = tag_time(start) {
-                let end = end_tag.and_then(tag_time).filter(|e| *e > t);
-                let (mut body, background) = strip_legacy_markers(&line[close + 1..]);
-                if background {
-                    continue;
-                }
-                if let Some(pos) = body.find("[bg:") {
-                    body.truncate(pos);
-                }
-                let (display, words) = parse_word_tags(&body, Some(t), end);
-                if !display.is_empty() {
-                    out.push(LyricLine { t, end, text: display, words });
-                }
-                continue;
-            }
-            if ["ar:", "al:", "ti:", "au:", "by:", "re:", "ve:", "length:", "offset:"]
-                .iter()
-                .any(|prefix| tag_lower.starts_with(prefix))
-            {
-                continue;
-            }
-        }
-        let (mut body, background) = strip_legacy_markers(line);
-        if background {
-            continue;
-        }
-        if let Some(pos) = body.find("[bg:") {
-            body.truncate(pos);
-        }
-        let (display, words) = parse_word_tags(&body, None, None);
-        if !display.is_empty() {
-            let t = words.first().map(|w| w.t).unwrap_or(0.0);
-            out.push(LyricLine {
-                t,
-                end: None,
-                text: display,
-                words,
-            });
-        }
-    }
-    out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
-    finalize_lines(&mut out);
-    decode_mlx_entities(&mut out);
-    out
-}
-
-fn yaml_hex(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, digits: usize) -> Option<u32> {
-    let mut value = 0u32;
-    for _ in 0..digits {
-        let digit = chars.next()?.to_digit(16)?;
-        value = (value << 4) | digit;
-    }
-    Some(value)
-}
-
-fn yaml_scalar(raw: &str) -> String {
-    let s = raw.trim();
-    if let Some(rest) = s.strip_prefix('\'') {
-        let mut out = String::new();
-        let mut chars = rest.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    chars.next();
-                    out.push('\'');
-                } else {
-                    break;
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        return out;
-    }
-    if let Some(rest) = s.strip_prefix('"') {
-        let mut out = String::new();
-        let mut chars = rest.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '"' {
-                break;
-            }
-            if c != '\\' {
-                out.push(c);
-                continue;
-            }
-            let Some(e) = chars.next() else {
-                break;
-            };
-            match e {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                '0' => out.push('\0'),
-                'b' => out.push('\u{8}'),
-                'f' => out.push('\u{c}'),
-                'x' => {
-                    if let Some(ch) = yaml_hex(&mut chars, 2).and_then(char::from_u32) {
-                        out.push(ch);
-                    }
-                }
-                'u' => {
-                    if let Some(ch) = yaml_hex(&mut chars, 4).and_then(char::from_u32) {
-                        out.push(ch);
-                    }
-                }
-                'U' => {
-                    if let Some(ch) = yaml_hex(&mut chars, 8).and_then(char::from_u32) {
-                        out.push(ch);
-                    }
-                }
-                _ => {
-                    out.push('\\');
-                    out.push(e);
-                }
-            }
-        }
-        return out;
-    }
-    let mut end = s.len();
-    let mut prev_space = true;
-    for (i, c) in s.char_indices() {
-        if c == '#' && prev_space {
-            end = i;
-            break;
-        }
-        prev_space = c.is_whitespace();
-    }
-    s[..end].trim().to_string()
-}
-
-fn yaml_i64(raw: &str) -> Option<i64> {
-    yaml_scalar(raw).trim().parse().ok()
-}
-
-fn yaml_bool(raw: &str) -> Option<bool> {
-    match yaml_scalar(raw).trim().to_ascii_lowercase().as_str() {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
-}
-
-fn yaml_entry(s: &str) -> Option<(&str, &str)> {
-    let (key, value) = s.split_once(':')?;
-    let key = key.trim();
-    if key.is_empty() {
-        return None;
-    }
-    Some((key, value))
-}
-
-fn yaml_list_item(s: &str) -> Option<&str> {
-    let rest = s.strip_prefix('-')?;
-    if rest.is_empty() {
-        return Some("");
-    }
-    if !rest.chars().next().is_some_and(char::is_whitespace) {
-        return None;
-    }
-    Some(rest.trim_start())
-}
-
-fn yaml_indent(s: &str) -> usize {
-    s.bytes().take_while(|b| *b == b' ').count()
+    let mut lines = parse_mlx_lines(text);
+    decode_mlx_entities(&mut lines);
+    lines
 }
 
 fn lr_is_word_char(c: char) -> bool {
@@ -1010,295 +622,10 @@ fn artist_matches_candidate(
     })
 }
 
-#[derive(Default)]
-struct LyricsFileWord {
-    text: Option<String>,
-    start_ms: Option<i64>,
-    end_ms: Option<i64>,
-}
-
-#[derive(Default)]
-struct LyricsFileLine {
-    text: Option<String>,
-    start_ms: Option<i64>,
-    end_ms: Option<i64>,
-    words: Vec<LyricsFileWord>,
-}
-
-fn apply_lyricsfile_word(word: &mut LyricsFileWord, key: &str, value: &str) {
-    match key {
-        "text" => word.text = Some(yaml_scalar(value)),
-        "start_ms" => word.start_ms = yaml_i64(value),
-        "end_ms" => word.end_ms = yaml_i64(value),
-        _ => {}
-    }
-}
-
-fn apply_lyricsfile_line(line: &mut LyricsFileLine, key: &str, value: &str) {
-    match key {
-        "text" => line.text = Some(yaml_scalar(value)),
-        "start_ms" => line.start_ms = yaml_i64(value),
-        "end_ms" => line.end_ms = yaml_i64(value),
-        _ => {}
-    }
-}
-
-fn flush_lyricsfile_word(
-    word: &mut Option<LyricsFileWord>,
-    line: &mut Option<LyricsFileLine>,
-) {
-    if let Some(word) = word.take() {
-        if let Some(line) = line.as_mut() {
-            line.words.push(word);
-        }
-    }
-}
-
-fn flush_lyricsfile_line(
-    line: &mut Option<LyricsFileLine>,
-    lines: &mut Vec<LyricsFileLine>,
-) {
-    if let Some(line) = line.take() {
-        lines.push(line);
-    }
-}
-
 fn parse_lyricsfile(text: &str) -> Vec<LyricLine> {
-    enum Section {
-        None,
-        Metadata,
-        Lines,
-        Other,
-    }
-
-    let mut section = Section::None;
-    let mut raw_lines = Vec::new();
-    let mut cur_line: Option<LyricsFileLine> = None;
-    let mut cur_word: Option<LyricsFileWord> = None;
-    let mut in_words = false;
-    let mut words_key_indent = 0usize;
-    let mut line_item_indent: Option<usize> = None;
-    let mut version: Option<String> = None;
-    let mut instrumental = false;
-    let mut block_indent: Option<usize> = None;
-
-    for raw in text.lines() {
-        let trimmed = raw.trim();
-        let indent = yaml_indent(raw);
-        if let Some(base) = block_indent {
-            if trimmed.is_empty() {
-                continue;
-            }
-            if indent > base {
-                continue;
-            }
-            block_indent = None;
-        }
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if indent == 0 && (trimmed == "---" || trimmed == "...") {
-            continue;
-        }
-        if indent == 0 && yaml_list_item(trimmed).is_none() {
-            flush_lyricsfile_word(&mut cur_word, &mut cur_line);
-            flush_lyricsfile_line(&mut cur_line, &mut raw_lines);
-            in_words = false;
-            let Some((key, value)) = yaml_entry(trimmed) else {
-                section = Section::Other;
-                continue;
-            };
-            match key {
-                "version" => {
-                    version = Some(yaml_scalar(value));
-                    section = Section::Other;
-                }
-                "metadata" => {
-                    section = Section::Metadata;
-                }
-                "lines" => {
-                    let value = value.trim();
-                    if value.is_empty() || value.starts_with('#') {
-                        section = Section::Lines;
-                    } else {
-                        section = Section::Other;
-                    }
-                }
-                _ => {
-                    section = Section::Other;
-                    let value = value.trim();
-                    if value.starts_with('|') || value.starts_with('>') {
-                        block_indent = Some(indent);
-                    }
-                }
-            }
-            continue;
-        }
-        match section {
-            Section::Metadata => {
-                if let Some((key, value)) = yaml_entry(trimmed) {
-                    if key == "instrumental" {
-                        instrumental = yaml_bool(value).unwrap_or(false);
-                    }
-                }
-            }
-            Section::Lines => {
-                if let Some(item) = yaml_list_item(trimmed) {
-                    if in_words && line_item_indent.is_some_and(|base| indent > base) {
-                        flush_lyricsfile_word(&mut cur_word, &mut cur_line);
-                        let mut word = LyricsFileWord::default();
-                        if let Some((key, value)) = yaml_entry(item) {
-                            apply_lyricsfile_word(&mut word, key, value);
-                        }
-                        cur_word = Some(word);
-                    } else {
-                        flush_lyricsfile_word(&mut cur_word, &mut cur_line);
-                        flush_lyricsfile_line(&mut cur_line, &mut raw_lines);
-                        in_words = false;
-                        line_item_indent = Some(indent);
-                        let mut line = LyricsFileLine::default();
-                        if let Some((key, value)) = yaml_entry(item) {
-                            if key == "words" {
-                                let value = value.trim();
-                                if !value.starts_with("[]") {
-                                    in_words = true;
-                                    words_key_indent = indent + 2;
-                                }
-                            } else {
-                                apply_lyricsfile_line(&mut line, key, value);
-                            }
-                        }
-                        cur_line = Some(line);
-                    }
-                } else if let Some((key, value)) = yaml_entry(trimmed) {
-                    if in_words && cur_word.is_some() && indent > words_key_indent {
-                        if let Some(word) = cur_word.as_mut() {
-                            apply_lyricsfile_word(word, key, value);
-                        }
-                    } else if key == "words" {
-                        flush_lyricsfile_word(&mut cur_word, &mut cur_line);
-                        let value = value.trim();
-                        if !value.starts_with("[]") {
-                            in_words = true;
-                            words_key_indent = indent;
-                        } else {
-                            in_words = false;
-                        }
-                    } else {
-                        if in_words {
-                            flush_lyricsfile_word(&mut cur_word, &mut cur_line);
-                            in_words = false;
-                        }
-                        if let Some(line) = cur_line.as_mut() {
-                            apply_lyricsfile_line(line, key, value);
-                        }
-                    }
-                }
-            }
-            Section::None | Section::Other => {}
-        }
-    }
-    flush_lyricsfile_word(&mut cur_word, &mut cur_line);
-    flush_lyricsfile_line(&mut cur_line, &mut raw_lines);
-
-    if version.as_deref() != Some("1.0") || instrumental {
-        return Vec::new();
-    }
-
-    let mut timed_lines: Vec<(i64, LyricsFileLine)> = raw_lines
-        .into_iter()
-        .filter_map(|line| line.start_ms.map(|start| (start, line)))
-        .collect();
-    timed_lines.sort_by_key(|(start, _)| *start);
-    let mut out = Vec::new();
-    for (start_ms, line) in timed_lines {
-        let line_end = line.end_ms.filter(|ms| *ms >= start_ms);
-        let timed_words: Vec<&LyricsFileWord> = line
-            .words
-            .iter()
-            .filter(|word| {
-                word.text
-                    .as_deref()
-                    .is_some_and(|text| !text.is_empty())
-                    && word.start_ms.is_some()
-            })
-            .collect();
-        let mut words: Vec<LyricWord> = Vec::new();
-        let mut min_word_start = i64::MAX;
-        let mut max_word_end = i64::MIN;
-        for (index, word) in timed_words.iter().enumerate() {
-            let raw = word.text.as_deref().unwrap();
-            if raw
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_whitespace())
-                && !words.is_empty()
-            {
-                if let Some(previous) = words.last_mut() {
-                    previous.trailing_space = true;
-                }
-            }
-            if raw.chars().all(|c| c.is_whitespace()) {
-                continue;
-            }
-            let word_start = word.start_ms.unwrap();
-            let end_ms = word
-                .end_ms
-                .filter(|ms| *ms >= word_start)
-                .or_else(|| {
-                    timed_words
-                        .get(index + 1)
-                        .and_then(|next| next.start_ms)
-                        .filter(|ms| *ms > word_start)
-                })
-                .or_else(|| line_end.filter(|ms| *ms > word_start))
-                .unwrap_or(word_start + 500);
-            min_word_start = min_word_start.min(word_start);
-            max_word_end = max_word_end.max(end_ms);
-            words.push(LyricWord {
-                t: word_start as f64 / 1000.0,
-                end: end_ms as f64 / 1000.0,
-                text: raw.trim().to_string(),
-                trailing_space: raw.chars().last().is_some_and(|c| c.is_whitespace()),
-            });
-        }
-        let text = line.text.unwrap_or_default().trim().to_string();
-        if !words.is_empty() {
-            let mut display = String::new();
-            for word in &words {
-                display.push_str(&word.text);
-                if word.trailing_space {
-                    display.push(' ');
-                }
-            }
-            let display = display.trim().to_string();
-            let start = start_ms.min(min_word_start);
-            let end = line_end.unwrap_or(0).max(max_word_end);
-            out.push(LyricLine {
-                t: start as f64 / 1000.0,
-                end: Some(end as f64 / 1000.0),
-                text: display,
-                words,
-            });
-        } else if text.is_empty() {
-            continue;
-        } else if let Some(end_ms) = line_end {
-            out.push(LyricLine {
-                t: start_ms as f64 / 1000.0,
-                end: Some(end_ms as f64 / 1000.0),
-                text,
-                words: Vec::new(),
-            });
-        } else {
-            out.push(LyricLine {
-                t: start_ms as f64 / 1000.0,
-                end: None,
-                text,
-                words: Vec::new(),
-            });
-        }
-    }
-    out
+    lyricsfile_to_mlx(text, None, None, None)
+        .map(|mlx| parse_mlx_lines(&mlx))
+        .unwrap_or_default()
 }
 
 fn parse_timed_or_plain(text: &str, duration: f64) -> (Vec<LyricLine>, bool) {
@@ -1315,7 +642,13 @@ fn parse_timed_or_plain(text: &str, duration: f64) -> (Vec<LyricLine>, bool) {
     (distribute_plain(plain, duration).unwrap_or_default(), true)
 }
 
-fn parse_any(format: &str, text: &str, duration: f64) -> (Vec<LyricLine>, bool) {
+fn parse_any(
+    format: &str,
+    text: &str,
+    duration: f64,
+    title: &str,
+    artist: &str,
+) -> (Vec<LyricLine>, bool) {
     match format.to_ascii_lowercase().as_str() {
         "ttml" => {
             let lines = parse_ttml(text);
@@ -1334,7 +667,8 @@ fn parse_any(format: &str, text: &str, duration: f64) -> (Vec<LyricLine>, bool) 
             }
         }
         "lrc" => {
-            let lines = parse_lrc(text);
+            let mlx = unison_lrc_to_mlx(text, title, artist, false, None, None, None);
+            let lines = parse_mlx_lines(&mlx);
             if lines.is_empty() {
                 parse_timed_or_plain(text, duration)
             } else {
@@ -1342,11 +676,22 @@ fn parse_any(format: &str, text: &str, duration: f64) -> (Vec<LyricLine>, bool) 
             }
         }
         "elrc" => {
-            let lines = parse_elrc(text);
+            let lines = enhanced_lrc_to_mlx(text, title, artist, "Unison")
+                .map(|mlx| parse_mlx_lines(&mlx))
+                .unwrap_or_default();
             if lines.is_empty() {
                 parse_timed_or_plain(text, duration)
             } else {
                 (lines, false)
+            }
+        }
+        "plain" => {
+            let mlx = unison_plain_to_mlx(text, title, artist, false, None, None, None);
+            let lines = parse_mlx_lines(&mlx);
+            if lines.is_empty() {
+                parse_timed_or_plain(text, duration)
+            } else {
+                (lines, true)
             }
         }
         _ => parse_timed_or_plain(text, duration),
@@ -1701,35 +1046,7 @@ fn lyprio_artists_match(requested: &str, result: &str) -> bool {
 }
 
 fn mlx_song_artist(text: &str) -> Option<String> {
-    if text.trim_start().starts_with('{') {
-        let root: Value = serde_json::from_str(text).ok()?;
-        return root
-            .get("song")?
-            .get("artist")?
-            .as_str()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-    }
-    let mut section = String::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].to_ascii_lowercase();
-            continue;
-        }
-        if section != "song" {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("artist") {
-                let v = v.trim();
-                if !v.is_empty() {
-                    return Some(v.to_string());
-                }
-            }
-        }
-    }
-    None
+    crate::lyrics_mlx::mlx_song_artist_without_offset(text)
 }
 
 fn lyprio_result_names_artist(artist: &str, format: &str, lyrics: &str) -> bool {
@@ -1743,76 +1060,7 @@ fn lyprio_result_names_artist(artist: &str, format: &str, lyrics: &str) -> bool 
 }
 
 fn lyprio_is_mlx_format(text: &str) -> bool {
-    if text.len() > 8 * 1024 * 1024 {
-        return false;
-    }
-    let trimmed = text.trim_start();
-    let has_header = trimmed.starts_with('{')
-        || trimmed.starts_with("[meta]")
-        || text
-            .lines()
-            .any(|line| line.trim().eq_ignore_ascii_case("[lyrics]"));
-    has_header && !parse_mlx(text).is_empty()
-}
-
-fn lyprio_norm_text(text: &str) -> String {
-    text.trim()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
-fn remove_lyprio_intro_header(
-    mut lines: Vec<LyricLine>,
-    title: &str,
-    artist: &str,
-) -> Vec<LyricLine> {
-    let normalized_title = lyprio_norm_text(title);
-    let normalized_artist = lyprio_norm_text(artist);
-    if normalized_title.is_empty() || normalized_artist.is_empty() {
-        return lines;
-    }
-    let Some(index) = lines.iter().position(|l| !l.text.trim().is_empty()) else {
-        return lines;
-    };
-    if !lines[index].words.is_empty() {
-        return lines;
-    }
-    let text = lyprio_norm_text(&lines[index].text);
-    let matches = [" - ", " – ", " — "].iter().any(|separator| {
-        text == format!("{}{}{}", normalized_title, separator, normalized_artist)
-            || text == format!("{}{}{}", normalized_artist, separator, normalized_title)
-    });
-    if !matches
-        || !lines
-            .iter()
-            .enumerate()
-            .skip(index + 1)
-            .any(|(_, line)| !line.text.trim().is_empty())
-    {
-        return lines;
-    }
-    lines.remove(index);
-    lines
-}
-
-fn parse_lrc_like_metrolist(text: &str) -> Vec<LyricLine> {
-    let mut lines = parse_lrc(text);
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('[') {
-            continue;
-        }
-        lines.push(LyricLine {
-            t: 0.0,
-            end: None,
-            text: line.to_string(),
-            words: Vec::new(),
-        });
-    }
-    lines.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
-    lines
+    is_mlx_format(text)
 }
 
 fn lyprio_result_to_lines(
@@ -1827,58 +1075,62 @@ fn lyprio_result_to_lines(
     if content.is_empty() {
         return None;
     }
-    let (lines, plain) = match format.to_ascii_lowercase().as_str() {
+    let lower = format.to_ascii_lowercase();
+    let (mlx, plain) = match lower.as_str() {
         "mlx" => {
             if !lyprio_is_mlx_format(content) {
                 return None;
             }
-            (parse_mlx(content), false)
+            (content.to_string(), false)
         }
         "ttml" => {
-            let mut lines = parse_ttml(content);
-            if lines.is_empty() {
-                lines = parse_ttml_plain(content);
-            }
-            if lines.is_empty() {
+            let opts = TtmlOptions {
+                title,
+                artist,
+                source: "Lyprio",
+                ignore_retiming: false,
+                source_id: None,
+                lyrics_curator: None,
+                lyrics_curator_id: None,
+                configured_translation_language: None,
+            };
+            let mlx = parse_ttml_to_mlx(content, &opts);
+            if parse_mlx_lines(&mlx).is_empty() {
                 return None;
             }
-            (lines, false)
+            (mlx, false)
         }
         "lrc" => {
-            let lines = if sync_quality(sync_type) == 2 {
-                let enhanced = parse_elrc(content);
-                if enhanced.is_empty() {
-                    parse_lrc_like_metrolist(content)
-                } else {
-                    enhanced
-                }
+            let mlx = if sync_quality(sync_type) == 2 {
+                enhanced_lrc_to_mlx(content, title, artist, "Lyprio")
+                    .filter(|mlx| !parse_mlx_lines(mlx).is_empty())
+                    .or_else(|| {
+                        lrc_to_mlx(content, Some(title), Some(artist), "Lyprio", None)
+                    })
             } else {
-                parse_lrc_like_metrolist(content)
-            };
-            if lines.is_empty() {
+                lrc_to_mlx(content, Some(title), Some(artist), "Lyprio", None)
+            }?;
+            if parse_mlx_lines(&mlx).is_empty() {
                 return None;
             }
-            (lines, false)
+            (mlx, false)
         }
         "plain" => {
-            let lines: Vec<LyricLine> = content
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(|line| LyricLine {
-                    t: 0.0,
-                    end: None,
-                    text: line.trim_end().to_string(),
-                    words: Vec::new(),
-                })
-                .collect();
-            if lines.is_empty() {
+            let mlx = plain_to_mlx(content, Some(title), Some(artist), "Lyprio");
+            if parse_mlx_lines(&mlx).is_empty() {
                 return None;
             }
-            (lines, true)
+            (mlx, true)
         }
         _ => return None,
     };
-    let lines = remove_lyprio_intro_header(lines, title, artist);
+    let mlx = remove_lyprio_intro_header(&mlx, title, artist);
+    let mut lines = if lower == "mlx" {
+        parse_mlx(&mlx)
+    } else {
+        parse_mlx_lines(&mlx)
+    };
+    finalize_lines(&mut lines);
     if lines.is_empty() {
         return None;
     }
@@ -2685,7 +1937,12 @@ fn lrcred_lookup(
     }
 }
 
-fn unison_request(url: &str, duration: f64) -> Option<(Vec<LyricLine>, bool)> {
+fn unison_request(
+    url: &str,
+    duration: f64,
+    title: &str,
+    artist: &str,
+) -> Option<(Vec<LyricLine>, bool)> {
     let (status, body) = get(url, &[("Accept", "application/json")])?;
     if !(200..300).contains(&status) {
         return None;
@@ -2697,7 +1954,7 @@ fn unison_request(url: &str, duration: f64) -> Option<(Vec<LyricLine>, bool)> {
     let data = v.get("data")?;
     let lyrics = data.get("lyrics").and_then(|l| l.as_str())?;
     let format = data.get("format").and_then(|f| f.as_str()).unwrap_or("");
-    let (lines, plain) = parse_any(format, lyrics, duration);
+    let (lines, plain) = parse_any(format, lyrics, duration, title, artist);
     if lines.is_empty() {
         None
     } else {
@@ -2713,7 +1970,7 @@ fn fetch_unison(artist: &str, title: &str, duration: f64, video_id: &str) -> Pro
             url_encode(video_id.trim())
         );
         contacted = true;
-        if let Some((lines, _)) = unison_request(&url, duration) {
+        if let Some((lines, _)) = unison_request(&url, duration, title, artist) {
             return ProviderOutcome {
                 lines: Some(lines),
                 contacted: true,
@@ -2740,7 +1997,7 @@ fn unison_lookup(artist: &str, title: &str, duration: f64) -> ProviderOutcome {
     if duration > 0.0 {
         url.push_str(&format!("&duration={}", duration as i64));
     }
-    match unison_request(&url, duration) {
+    match unison_request(&url, duration, title, artist) {
         Some((lines, _)) => ProviderOutcome {
             lines: Some(lines),
             contacted: true,
@@ -3434,184 +2691,15 @@ fn fetch_simpmusic(artist: &str, title: &str, duration: f64, opts: &FetchOpts) -
     none(contacted)
 }
 
-struct LimusicWordRaw {
-    text: String,
-    start: i64,
-    end: i64,
-    bg: bool,
-}
-
-fn limusic_opt_i64(obj: &Value, key: &str) -> Result<Option<i64>, ()> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_i64().map(Some).ok_or(()),
-    }
-}
-
-fn limusic_req_i64(obj: &Value, key: &str) -> Result<i64, ()> {
-    obj.get(key).and_then(Value::as_i64).ok_or(())
-}
-
-fn limusic_opt_str<'a>(obj: &'a Value, key: &str) -> Result<Option<&'a str>, ()> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_str().map(Some).ok_or(()),
-    }
-}
-
-fn limusic_words(v: &Value, key: &str) -> Result<Vec<LimusicWordRaw>, ()> {
-    let Some(field) = v.get(key) else {
-        return Ok(Vec::new());
-    };
-    if field.is_null() {
-        return Ok(Vec::new());
-    }
-    let arr = field.as_array().ok_or(())?;
-    let mut out = Vec::with_capacity(arr.len());
-    for w in arr {
-        if !w.is_object() {
-            return Err(());
-        }
-        let text = w.get("text").and_then(Value::as_str).ok_or(())?;
-        let start = limusic_req_i64(w, "start_ms")?;
-        let end = limusic_req_i64(w, "end_ms")?;
-        let bg = match w.get("bg") {
-            None => false,
-            Some(x) => x.as_bool().ok_or(())?,
-        };
-        out.push(LimusicWordRaw {
-            text: text.to_string(),
-            start,
-            end,
-            bg,
-        });
-    }
-    Ok(out)
-}
-
-fn limusic_line_words(words: &[LimusicWordRaw], bg: bool) -> (String, Vec<LyricWord>) {
-    let selected: Vec<&LimusicWordRaw> = words.iter().filter(|w| w.bg == bg).collect();
-    let raw: String = selected.iter().map(|w| w.text.as_str()).collect();
-    let display = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out = Vec::new();
-    for w in selected {
-        let clean = w.text.trim();
-        if clean.is_empty() {
-            continue;
-        }
-        out.push(LyricWord {
-            t: w.start as f64 / 1000.0,
-            end: w.end as f64 / 1000.0,
-            text: clean.to_string(),
-            trailing_space: false,
-        });
-    }
-    (display, out)
-}
-
 fn parse_limusic(body: &str, video_id: &str) -> Option<Vec<LyricLine>> {
-    let root: Value = serde_json::from_str(body).ok()?;
-    if !root.is_object() {
-        return None;
+    let mlx = limusic_to_mlx(body, video_id, "", "", false)?;
+    let mut lines = parse_mlx_lines(&mlx);
+    finalize_lines(&mut lines);
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines)
     }
-    if root.get("video_id").and_then(Value::as_str) != Some(video_id) {
-        return None;
-    }
-    let instrumental = match root.get("instrumental") {
-        None => false,
-        Some(v) => v.as_bool()?,
-    };
-    if instrumental {
-        return None;
-    }
-    let raw_lines = root.get("lines")?.as_array()?;
-    if raw_lines.is_empty() {
-        return None;
-    }
-    let mut out = Vec::new();
-    for line in raw_lines {
-        if !line.is_object() {
-            return None;
-        }
-        let text = line.get("text").and_then(Value::as_str)?;
-        let line_start = limusic_opt_i64(line, "time_ms").ok()?;
-        let line_end = limusic_opt_i64(line, "end_time_ms").ok()?;
-        let words = limusic_words(line, "words").ok()?;
-        let roman_words = limusic_words(line, "romanized_words").ok()?;
-        let _romanized = limusic_opt_str(line, "romanized").ok()?;
-        let start = line_start.or_else(|| words.iter().map(|w| w.start).min());
-        let end = line_end.or_else(|| words.iter().map(|w| w.end).max());
-        if start.is_none() && text.trim().is_empty() {
-            continue;
-        }
-        if let Some(s) = start {
-            if s < 0 || end.is_some_and(|e| e < s) {
-                return None;
-            }
-        }
-        if words.iter().any(|w| w.start < 0 || w.end < w.start) {
-            return None;
-        }
-        if roman_words.iter().any(|w| w.start < 0 || w.end < w.start) {
-            return None;
-        }
-        let Some(s) = start else {
-            out.push(LyricLine {
-                t: 0.0,
-                end: None,
-                text: text.trim().to_string(),
-                words: Vec::new(),
-            });
-            continue;
-        };
-        let t = s as f64 / 1000.0;
-        let Some(e) = end else {
-            let display = text.trim();
-            if display.is_empty() {
-                continue;
-            }
-            out.push(LyricLine {
-                t,
-                end: None,
-                text: display.to_string(),
-                words: Vec::new(),
-            });
-            continue;
-        };
-        let line_end_s = e as f64 / 1000.0;
-        if words.is_empty() {
-            let display = text.trim();
-            if display.is_empty() {
-                continue;
-            }
-            out.push(LyricLine {
-                t,
-                end: Some(line_end_s),
-                text: display.to_string(),
-                words: Vec::new(),
-            });
-            continue;
-        }
-        let (mut display, mut lyric_words) = limusic_line_words(&words, false);
-        if display.is_empty() {
-            (display, lyric_words) = limusic_line_words(&words, true);
-        }
-        if display.is_empty() {
-            continue;
-        }
-        out.push(LyricLine {
-            t,
-            end: Some(line_end_s),
-            text: display,
-            words: lyric_words,
-        });
-    }
-    if out.is_empty() {
-        return None;
-    }
-    out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
-    finalize_lines(&mut out);
-    Some(out)
 }
 
 fn fetch_paxsenix(

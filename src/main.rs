@@ -23,6 +23,7 @@ mod dsp;
 mod fft;
 mod lyric_anim;
 mod lyrics;
+mod lyrics_mlx;
 mod mpris;
 mod musixmatch;
 mod palette;
